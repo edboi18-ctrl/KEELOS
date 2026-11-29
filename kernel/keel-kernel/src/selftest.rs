@@ -2412,8 +2412,8 @@ fn phase3_kernel_memory(t: &mut Runner) {
     const PROGRAM: &[u8] = b"/test/kmemhog";
     const LIMIT: usize = 2048;
     const MARGIN: i64 = 2048;
-    const MODES: [&str; 9] = [
-        "stream1", "stream4k", "pipe", "dgram", "epoll", "maps", "procs", "threads", "pty",
+    const MODES: [&str; 10] = [
+        "stream1", "stream4k", "pipe", "dgram", "epoll", "maps", "procs", "threads", "pty", "churn",
     ];
     let Ok(file) = fs::read_file(PROGRAM) else {
         t.check("compartment.kernel_memory", false, "reading kmemhog");
@@ -2480,9 +2480,12 @@ fn phase3_kernel_memory(t: &mut Runner) {
             c.processes()
         );
         // The budget was filled at least a quarter (the pty pairs stop at
-        // the system's PTY_MAX first), and within its limit.
+        // the system's PTY_MAX first), and within its limit. `churn` keeps
+        // nothing alive, so fills nothing: it checks only what the system
+        // lost (Phase 3 audit 2, G1).
+        let least = if mode == "churn" { 1 } else { LIMIT / 4 };
         let ok = full
-            && (LIMIT / 4..=LIMIT).contains(&used)
+            && (least..=LIMIT).contains(&used)
             && lost <= LIMIT as i64 + MARGIN
             && other == Some((0, None))
             && c.processes() == 0
@@ -2495,7 +2498,7 @@ fn phase3_kernel_memory(t: &mut Runner) {
     t.check(
         "compartment.kernel_memory",
         ok,
-        "socket queues (small and page-sized writes), pipes, datagrams and epoll registrations, each filled by 4 processes, count against their compartment's 8 MiB memory limit: the system loses at most that and a margin, another program still runs, and after a kill and the purge of ended compartments (socket rings included) every charge is back",
+        "socket queues (small and page-sized writes), pipes, datagrams, epoll registrations, mappings, processes, threads and pty pairs, each filled by 4 processes, count against their compartment's 8 MiB memory limit: the system loses at most that and a margin, another program still runs, and after a kill and the purge of ended compartments (socket rings included) every charge is back; making and closing 80,000 sockets loses no more than the margin",
     );
     if !ok {
         kprintln!("  kernel memory: {failed:?}");

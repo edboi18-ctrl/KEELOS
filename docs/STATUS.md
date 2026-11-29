@@ -306,6 +306,18 @@ fixes (F-0015, kernel memory charged to compartments, ADR 0048; F-0016,
 FIFO pipes per compartment, ADR 0049) were merged to `main`, run 11 passed
 all eight shards again on the merge commit.
 
+The second Phase 3 audit (`docs/PHASE3-AUDIT-2.md`) found the phase not
+yet clear: three more ways to hold kernel memory past a compartment's
+limit (G1 to G3) and five smaller items. Fixed so far:
+- G1 (F-0017): closed sockets kept their heap blocks through the
+  registry's weak references; the `churn` mode of
+  `compartment.kernel_memory` covers it.
+- G4 (F-0018): sendmsg's control data is capped at `optmem_max` (128
+  KiB), ENOBUFS beyond, as Linux.
+- G5: the `threads` mode's threads sleep instead of spinning, so it no
+  longer times out under TCG.
+- G8: `host.procprobe` takes program paths up to PATH_MAX.
+
 ## Test results (local, QEMU 8.2.2 TCG, OVMF, Ubuntu 24.04)
 
 - `cargo xtask test`: 9 in-kernel tests pass, `KEEL P0 OK` on serial and

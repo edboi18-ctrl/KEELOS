@@ -177,8 +177,10 @@ could still hold much more than its memory limit. Now charged too:
 
 ### keel-rt: a thread that spins
 
-`sys::spawn_spinning_thread` makes a thread with clone that runs only
-`pause; jmp` for ever, never Rust code, so the test can make threads
+`sys::spawn_spinning_thread` made a thread with clone that ran only
+`pause; jmp` for ever, never Rust code (since the second audit,
+`sys::spawn_sleeping_thread`, whose thread sleeps in poll instead; see
+below), so the test can make threads
 without a thread library. Its assembly and reasoning are in
 `user/keel-rt/src/sys.rs`:
 - the system-call convention, and clone's x86-64 argument order (Linux
@@ -208,6 +210,41 @@ Mutations, each caught by its mode:
 | a new process's structure and first thread not charged | `procs`: 5,197 frames lost |
 | VMAs not charged | `maps`: 11,056 frames lost |
 | pty pairs not charged | `pty`: the budget not filled (188 frames used) |
+
+## Amended: the second Phase 3 audit (G1, G5)
+
+`docs/PHASE3-AUDIT-2.md` re-checked this ADR. Two fixes here:
+
+- **G1, the registry (F-0017).** The registry of sockets held a `Weak`
+  for every socket ever made, pruned only by the purge. A `Weak` keeps
+  the allocation, so each closed socket's heap block stayed, charged to
+  no one: 200 MiB from 400,000 sockets in an 8 MiB compartment. Now:
+  - the registry is a map by inode number, and `Drop for Socket` removes
+    its entry;
+  - `purge_ended` upgrades under the registry's lock but filters and drops
+    outside it, since dropping the last reference runs that `Drop`;
+  - `INFLIGHT` removes a compartment's entry when its count reaches zero.
+- **The heap keeps small pages.** `hal::heap` never gives a small size
+  class's pages back to the frame allocator. So any uncharged kernel
+  allocation that peaks becomes a permanent loss to its size class. Every
+  object a compartment can multiply is now charged while it lives, so the
+  peak is bounded by the limit. What the heap keeps after it is reused for
+  later allocations of the same size (the modes below lose about the same
+  each time they run).
+- **G5, the `threads` mode.** About 120 threads that spun shared the
+  compartment's CPU share with the children still finishing, which then
+  took more than the 120-second window under TCG. They now sleep in
+  `poll(NULL, 0, -1)` (`sys::spawn_sleeping_thread`). They cost what a
+  spinning thread costs, and the mode now ends in seconds.
+
+A tenth mode, `churn`: each of 4 children makes and closes 20,000 stream
+socket pairs, none left alive. It must fill no budget, and the system must
+lose at most the limit and the margin:
+
+| Mode | Budget used | Frames the system lost |
+| --- | --- | --- |
+| `churn` | 188 | 170 (21,797 with the registry entry kept) |
+| `threads` | 2041 | 2012 |
 
 ## Not yet covered
 

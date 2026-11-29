@@ -13,7 +13,9 @@
 //! - `maps`: single-page mappings, alternately readable and not, so no two
 //!   merge, each a VMA of its own;
 //! - `procs`: forked processes, each sleeping;
-//! - `threads`: threads that spin;
+//! - `threads`: threads that sleep;
+//! - `churn`: stream socket pairs made and closed, 20,000 times, none
+//!   left alive (Phase 3 audit 2, G1);
 //! - `pty`: pty pairs, opened from `/dev/ptmx`.
 //!
 //! Then it leaves a ring behind: a socket sent over itself and closed,
@@ -117,7 +119,16 @@ fn child(mode: &[u8], index: u8) -> ! {
                 break;
             }
         },
-        b"threads" => while sys::spawn_spinning_thread() > 0 {},
+        b"threads" => while sys::spawn_sleeping_thread() > 0 {},
+        b"churn" => {
+            for _ in 0..20_000u32 {
+                let Some(sv) = socketpair(SOCK_STREAM) else {
+                    break;
+                };
+                sys::close(sv[0]);
+                sys::close(sv[1]);
+            }
+        }
         b"pty" => while sys::openat(AT_FDCWD, c"/dev/ptmx", sys::O_RDWR, 0) >= 0 {},
         _ => {
             // Epoll: 500 pipes (1000 descriptors) registered in as many

@@ -662,14 +662,46 @@ fn datagrams() -> i32 {
     0
 }
 
+/// Control data longer than `optmem_max` is ENOBUFS before it is read:
+/// `____sys_sendmsg` takes a buffer past its on-stack one from
+/// `sock_kmalloc`, which refuses a size not below `optmem_max` (Linux
+/// v6.12 `net/socket.c`, `net/core/sock.c`; the default is 128 KiB,
+/// `net/core/net_namespace.c`), and a length past INT_MAX is ENOBUFS
+/// first. Measured on Linux 6.18, as root and as nobody: with an
+/// unreadable address, 131071 bytes are EFAULT, 131072 and up ENOBUFS.
+/// (A host that raised `optmem_max` would fail 82.) Phase 3 audit 2, G4.
+fn control_limits() -> i32 {
+    const ENOBUFS: i64 = -105;
+    const EFAULT: i64 = -14;
+    let Some((a, b)) = pair(STREAM) else {
+        return 80;
+    };
+    // An address in the first page: never mapped.
+    let bad = 8u64;
+    if sys::sendmsg_control_at(a, bad, 131_071) != EFAULT {
+        return 81;
+    }
+    if sys::sendmsg_control_at(a, bad, 131_072) != ENOBUFS {
+        return 82;
+    }
+    for len in [1u64 << 30, i32::MAX as u64, 1 << 31, u64::MAX] {
+        if sys::sendmsg_control_at(a, bad, len) != ENOBUFS {
+            return 83;
+        }
+    }
+    sys::close(a);
+    sys::close(b);
+    0
+}
+
 fn main(_: &Startup) -> i32 {
-    for part in [rights_part, credentials, datagrams] {
+    for part in [rights_part, credentials, datagrams, control_limits] {
         let failed = part();
         if failed != 0 {
             return failed;
         }
     }
-    sys::write(1, b"scmprobe: 70 checks passed\n");
+    sys::write(1, b"scmprobe: 73 checks passed\n");
     0
 }
 

@@ -428,22 +428,24 @@ pub fn clone_refused(flags: u64) -> i64 {
     call6(nr::CLONE, [flags, 0, 0, 0, 0, 0])
 }
 
-/// Starts a thread in this process that does nothing but spin, for tests
+/// Starts a thread in this process that does nothing but sleep, for tests
 /// of what threads cost (ADR 0048). It shares this process's memory but
 /// never runs Rust code and never touches memory, so it cannot disturb
-/// anything; it ends with the process (SIGKILL ends every thread). The new
-/// thread's TID, or -errno.
-pub fn spawn_spinning_thread() -> i64 {
+/// anything; it ends with the process (SIGKILL ends every thread). It
+/// sleeps rather than spins so that many of them do not take the
+/// compartment's CPU share from its other processes (Phase 3 audit 2,
+/// G5). The new thread's TID, or -errno.
+pub fn spawn_sleeping_thread() -> i64 {
     // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
     // CLONE_SYSVSEM (Linux v6.12 `include/uapi/linux/sched.h`): a thread,
     // as musl's pthread_create makes, less the TLS and TID options.
     const FLAGS: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000 | 0x4_0000;
     let ret: i64;
     // Reasoning:
-    // - The x86-64 system-call convention: RAX holds the number (clone is
-    //   56, `arch/x86/entry/syscalls/syscall_64.tbl`) and the arguments go
-    //   in RDI, RSI, RDX, R10, R8, R9; `syscall` overwrites RCX and R11
-    //   (`arch/x86/entry/entry_64.S`).
+    // - The x86-64 system-call convention: RAX holds the number and the
+    //   arguments go in RDI, RSI, RDX, R10, R8, R9; `syscall` overwrites
+    //   RCX and R11 (`arch/x86/entry/entry_64.S`). Numbers from
+    //   `arch/x86/entry/syscalls/syscall_64.tbl`: clone 56, poll 7.
     // - clone's arguments on x86-64, which sets no CLONE_BACKWARDS option
     //   (`kernel/fork.c`): flags, newsp, parent_tid, child_tid, tls. Here:
     //   the flags, a new stack pointer of 0 (the child never uses its
@@ -451,21 +453,33 @@ pub fn spawn_spinning_thread() -> i64 {
     //   does not touch), and no TID pointers or TLS.
     // - Both threads return from the same `syscall`: the child with RAX 0,
     //   the parent with the child's TID (or -errno). `test rax, rax` and
-    //   `jnz 3f` send the parent past the loop; the child falls into
-    //   `pause` (a spin-loop hint, allowed in user mode: Intel SDM Vol. 2B,
-    //   "PAUSE") and `jmp 2b` for ever, reading and writing no memory.
-    // SAFETY: the child thread executes only the three instructions of the
-    // loop: it never returns into Rust, uses no stack and touches no
-    // memory, so sharing this process's memory cannot break any Rust
-    // invariant. The parent continues as after any system call, with RCX
-    // and R11 declared clobbered; no argument is a pointer.
+    //   `jnz 3f` send the parent past the loop.
+    // - The child loops on poll(NULL, 0, -1): no descriptors and no
+    //   timeout, so it sleeps until a signal (poll(2); `fs/select.c`
+    //   `SYSCALL_DEFINE3(poll, ..., int, timeout_msecs)`: the timeout is
+    //   the low 32 bits, and `mov edx, -1` sets them to -1). With nfds 0
+    //   nothing is read or written at the NULL pointer. A 32-bit `mov` or
+    //   `xor` zero-extends into the whole register (Intel SDM Vol. 1,
+    //   3.4.1.1), so RDI and RSI are 0. Each pass resets RAX, RDI, RSI and
+    //   RDX, since the call returns its result in RAX; if poll ever
+    //   returns (a signal handled), it simply sleeps again.
+    // SAFETY: the child thread executes only the loop: it never returns
+    // into Rust, uses no stack and touches no memory, so sharing this
+    // process's memory cannot break any Rust invariant. The parent
+    // continues as after any system call, with RCX and R11 declared
+    // clobbered and RDX, RDI and RSI as declared inputs it does not need
+    // back; no argument is a pointer.
     unsafe {
         core::arch::asm!(
             "syscall",
             "test rax, rax",
             "jnz 3f",
             "2:",
-            "pause",
+            "mov eax, 7",
+            "xor edi, edi",
+            "xor esi, esi",
+            "mov edx, -1",
+            "syscall",
             "jmp 2b",
             "3:",
             inlateout("rax") 56i64 => ret,
@@ -1970,6 +1984,16 @@ pub fn sendmsg_full(
         hdr[5] = c.len() as u64;
     }
     call3(46, fd as u64, hdr.as_ptr() as u64, u64::from(flags))
+}
+
+/// sendmsg(2) of one byte with control data given only by its address and
+/// length, which need not be valid: for tests of how the length is
+/// checked before anything is read.
+pub fn sendmsg_control_at(fd: i32, control: u64, controllen: u64) -> i64 {
+    let byte = *b"x";
+    let iov = [byte.as_ptr() as u64, 1];
+    let hdr = [0, 0, iov.as_ptr() as u64, 1, control, controllen, 0u64];
+    call3(46, fd as u64, hdr.as_ptr() as u64, 0)
 }
 
 /// What recvmsg wrote back: the result, msg_namelen, msg_controllen and

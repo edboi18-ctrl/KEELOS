@@ -18,7 +18,60 @@ audit (`docs/PHASE1-AUDIT-2.md`, A1), which reproduced it. F-0012 was
 found on 2026-11-28 while writing the escape suite (P3-S8, ADR 0047),
 and F-0013 and F-0014 the same day by the in-compartment fuzzer's CI
 runs. F-0015 is the Phase 3 audit's finding E1 (`docs/PHASE3-AUDIT.md`).
-F-0016 was found on 2026-11-29 while designing F-0015's fix.
+F-0016 was found on 2026-11-29 while designing F-0015's fix. F-0017 and
+F-0018 are the second Phase 3 audit's findings G1 and G4
+(`docs/PHASE3-AUDIT-2.md`).
+
+### F-0018: sendmsg allocated up to 2 GiB for control data
+
+Found 2026-11-29 by the second Phase 3 audit (G4), by reading the code.
+
+Cause. sendmsg refused only a `msg_controllen` past INT_MAX, then
+allocated a zeroed buffer of the caller's length before reading the
+control data into it. That buffer was charged to no one, and a large
+heap allocation takes its frames without respecting the reserve. Where
+they are not there, the allocation fails and the kernel panics (F-0011's
+failure mode).
+
+Fix. As Linux v6.12 (`____sys_sendmsg` in `net/socket.c`, whose
+`sock_kmalloc` in `net/core/sock.c` refuses a size not below
+`optmem_max`, 128 KiB by default in `net/core/net_namespace.c`): a
+length of 128 KiB or more is ENOBUFS before anything is allocated or
+read. Measured on Linux 6.18, as root and as nobody: with an unreadable
+address, 131,071 bytes are EFAULT and 131,072 and up ENOBUFS.
+
+Regression test: `user/tests/scmprobe` (under Linux, `host.scmprobe`,
+and on Keel, `exec.socket_messages`) checks both sides of the boundary
+and lengths up to `u64::MAX`. With the old check, Keel's run fails
+(exit 82: 131,072 bytes were EFAULT).
+
+### F-0017: a closed socket's memory stayed allocated
+
+Found 2026-11-29 by the second Phase 3 audit (G1), with a proof of
+concept. A compartment limited to 8 MiB made and closed 400,000 sockets
+and cost the system 51,397 frames (200 MiB). Those frames did not come
+back.
+
+Cause. ADR 0048's registry of sockets held a weak reference to each, and
+removed dead ones only when a compartment was made. A `Weak` keeps the
+`Arc`'s allocation (Rust's `std::sync::Weak`: "a Weak reference does
+prevent the allocation itself (the backing store) from being
+deallocated"). So a closed socket gave its charge back but kept its heap
+block, charged to no one. And the heap never gives a small size class's
+pages back, so even the purge returned almost nothing.
+
+Fix (ADR 0048, amended):
+- The registry is keyed by socket and each socket removes its own entry
+  when it drops.
+- The purge drops the sockets it looked at outside the registry's lock,
+  since a drop now takes it.
+- The table of descriptors in flight drops a compartment's entry when its
+  count reaches zero.
+
+Regression test: `compartment.kernel_memory`'s `churn` mode. Four
+children each make and close 20,000 socket pairs; the system may lose at
+most the limit and the margin. It loses 170 frames; without the removal
+on drop, 21,797.
 
 ### F-0016: a FIFO in a shared image was a channel between compartments
 

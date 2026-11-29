@@ -41,8 +41,14 @@ fn ino(b: &[u8; 144]) -> u64 {
     u64::from_le_bytes(b[8..16].try_into().unwrap_or([0; 8]))
 }
 
+/// PATH_MAX, a path's longest length with its NUL (Linux v6.12
+/// `include/uapi/linux/limits.h`): this program's own path, which the
+/// checks of `exe` copy, can be that long however deep the checkout is
+/// (Phase 3 audit 2, G8).
+const PATH_MAX: usize = 4096;
+
 /// A path built from pieces, NUL-terminated, in `buf`.
-fn path<'a>(buf: &'a mut [u8; 128], pieces: &[&[u8]]) -> &'a CStr {
+fn path<'a, const N: usize>(buf: &'a mut [u8; N], pieces: &[&[u8]]) -> &'a CStr {
     let mut at = 0;
     for p in pieces {
         buf[at..at + p.len()].copy_from_slice(p);
@@ -103,7 +109,7 @@ fn main(startup: &Startup) -> i32 {
     if sys::stat(c"/proc", &mut st) != 0 || mode(&st) & S_IFMT != S_IFDIR {
         return 1;
     }
-    let mut link = [0u8; 256];
+    let mut link = [0u8; PATH_MAX];
     if sys::readlink(c"/proc", &mut link) != EINVAL {
         return 2;
     }
@@ -138,7 +144,7 @@ fn main(startup: &Startup) -> i32 {
             }
         }
         let mut prog = [0u8; 144];
-        let mut mb = [0u8; 128];
+        let mut mb = [0u8; PATH_MAX];
         if sys::stat(path(&mut mb, &[me]), &mut prog) != 0
             || sys::stat(c"/proc/self/exe", &mut st) != 0
         {
