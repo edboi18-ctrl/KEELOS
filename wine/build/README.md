@@ -69,3 +69,9 @@ pinned file. That is deliberate: renew the pins on purpose,
 review the diff of `packages.lock` (which packages changed and why), and
 commit it. The lock was made on 2026-11-23 and matches the versions CI's
 `wine-image` run 4 installed.
+
+Renewals:
+- **2026-11-29:** zstd-libs 1.5.7-r2 to 1.6.0-r1. Alpine replaced it in
+  3.24-stable on 2026-11-24 ("main/zstd: security upgrade to 1.6.0"),
+  and `wine-image` run 9 failed to fetch the old file. The other 38 pins
+  are unchanged.
