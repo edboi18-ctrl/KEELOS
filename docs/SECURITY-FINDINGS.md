@@ -17,7 +17,58 @@ kind, was found the same day by CI. F-0011 was found by the second Phase 1
 audit (`docs/PHASE1-AUDIT-2.md`, A1), which reproduced it. F-0012 was
 found on 2026-11-28 while writing the escape suite (P3-S8, ADR 0047),
 and F-0013 and F-0014 the same day by the in-compartment fuzzer's CI
-runs.
+runs. F-0015 is the Phase 3 audit's finding E1 (`docs/PHASE3-AUDIT.md`).
+
+### F-0015: kernel memory a compartment's programs held was charged to no one
+
+Found 2026-11-28 by the Phase 3 audit (E1, blocking), with a proof of
+concept. A compartment limited to 8 MiB held 3.1 GiB of socket data (15
+children, 206 MiB each), and `compartment.under_load` failed.
+
+Cause. A compartment's memory budget counted only user pages and page
+tables. The kernel heap holding socket queues and pipe buffers was
+charged to no one, and its frames bypassed the user reserve. Driven
+further:
+- free memory reaches the kernel's reserve;
+- every compartment's calls are ENOMEM;
+- an allocation that cannot fail panics the kernel (F-0011's failure,
+  through an uncharged path).
+
+Writing the fix found two more ways:
+- **1-byte writes:** a stream's room counted bytes, not each part's
+  bookkeeping. 1-byte writes could hold about 20 MiB per socket, a
+  hundred times SO_SNDBUF.
+- **Rings:** a socket sent over itself and closed keeps its queue for
+  ever (no descriptor garbage collector, ADR 0028), beyond the
+  compartment's life, so repeated launches could leak without limit.
+
+Fix (ADR 0048):
+- **One limit:** kernel memory held for a compartment's objects is
+  charged, in bytes and frame by frame, to the same budget as its user
+  pages, so the manifest's one memory limit bounds both. The objects:
+  sockets and their queued parts, pipes and their buffers, epoll
+  instances and registrations, eventfds.
+- **truesize:** a queued part costs its bytes and 768, Linux's measured
+  truesize, against SO_SNDBUF as well as the budget.
+- **Refusals:** past the budget, each call answers ENOMEM, as Linux's
+  accounted allocations do at a memory cgroup's limit.
+- **Rings:** the queues of sockets whose compartment has no process left
+  are emptied whenever a compartment is made, which frees every ring.
+
+Regression test: `compartment.kernel_memory` runs `user/tests/kmemhog` in
+each of five modes in a fresh 8 MiB compartment (1-byte and 4096-byte
+stream writes, pipes, datagrams, epoll registrations). Each mode's 4
+children fill their kind of object until refused, and each leaves a
+ring. Each mode must:
+- keep the budget within its limit;
+- make the system lose at most the limit and a margin (measured: 753 to
+  1921 frames, against 79,506 with charging removed);
+- leave another program able to run;
+- after the kill and the purge, give back every charge and frame.
+
+Still uncharged, and bounded by other limits (ADR 0048, "Not yet
+covered"): mappings, threads' kernel stacks, process structures,
+terminal buffers.
 
 ### F-0014: SIGKILL did not end a process waiting with no timeout
 

@@ -230,6 +230,13 @@ impl<F, X> Queue<F, X> {
         self.parts.is_empty()
     }
 
+    /// The memory the queue holds, Linux's `truesize` (ADR 0048): each
+    /// part's whole buffer, read or not, and `overhead` for its
+    /// bookkeeping. A stream sender's room is its send buffer less this.
+    pub fn weight(&self, overhead: usize) -> usize {
+        self.parts.iter().map(|p| p.data.len() + overhead).sum()
+    }
+
     /// Parts waiting (a datagram socket's queue length, for
     /// `max_dgram_qlen`).
     pub fn count(&self) -> usize {

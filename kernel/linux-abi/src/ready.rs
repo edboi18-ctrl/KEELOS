@@ -106,13 +106,16 @@ static FIFOS: IrqMutex<alloc::collections::BTreeMap<Ino, alloc::sync::Weak<IrqMu
 /// this open's count taken back. Every open wakes waiters on the other
 /// side (`wake_up_partner`).
 pub fn open_fifo(p: &ProcessRef, node: Ino, flags: u64) -> Result<Object, Errno> {
+    // A FIFO's pipe is made by its first opener, and charged to that
+    // compartment (ADR 0048); unused if the pipe is there already.
+    let held = crate::process::kernel_hold(p, PIPE_OBJECT_BYTES)?;
     let pipe = {
         let mut fifos = FIFOS.lock();
         fifos.retain(|_, w| w.strong_count() > 0);
         match fifos.get(&node).and_then(alloc::sync::Weak::upgrade) {
             Some(pipe) => pipe,
             None => {
-                let pipe = Arc::new(IrqMutex::new(Pipe::fifo()));
+                let pipe = Arc::new(IrqMutex::new(Pipe::fifo().charged(held)));
                 fifos.insert(node, Arc::downgrade(&pipe));
                 pipe
             }
@@ -227,6 +230,8 @@ pub fn open_fifo(p: &ProcessRef, node: Ino, flags: u64) -> Result<Object, Errno>
 pub struct EventFile {
     pub counter: IrqMutex<EventCounter>,
     pub status: IrqMutex<u64>,
+    /// Its memory on the compartment that made it (ADR 0048).
+    pub held: keel_core::compartment::Held,
 }
 
 /// Numbers for stat's st_ino of pipes, each its own (pipefs is its own
@@ -236,6 +241,12 @@ fn new_ino() -> u64 {
     (0xFFFE << 48) | NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
+/// What a pipe's objects take on the kernel heap besides its buffer, charged
+/// to the compartment that makes it (ADR 0048): the pipe and its two
+/// ends, with room for the allocator's headers.
+const PIPE_OBJECT_BYTES: usize =
+    core::mem::size_of::<IrqMutex<Pipe>>() + 2 * core::mem::size_of::<PipeEnd>() + 3 * 32;
+
 /// pipe2(2) (`do_pipe2`, `__do_pipe_flags`): flags other than O_CLOEXEC
 /// and O_NONBLOCK EINVAL (O_DIRECT, packet mode, is not supported: ADR
 /// 0025); the two descriptors are written to `fds` (read end first), and
@@ -244,7 +255,8 @@ pub fn pipe2(p: &ProcessRef, fds: u64, flags: u64) -> SysResult {
     if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
         return Err(Errno::EINVAL);
     }
-    let pipe = Arc::new(IrqMutex::new(Pipe::new()));
+    let held = crate::process::kernel_hold(p, PIPE_OBJECT_BYTES)?;
+    let pipe = Arc::new(IrqMutex::new(Pipe::new().charged(held)));
     let ino = new_ino();
     let status = flags & O_NONBLOCK;
     let end = |write: bool| {
@@ -309,6 +321,7 @@ pub fn eventfd2(p: &ProcessRef, initval: u32, flags: u64) -> SysResult {
             wakes: keel_core::epoll::Wakes::default(),
         }),
         status: IrqMutex::new(crate::abi::O_RDWR | (flags & O_NONBLOCK)),
+        held: crate::process::kernel_hold(p, core::mem::size_of::<EventFile>() + 64)?,
     };
     let fd = p.lock().handles.insert(Handle {
         object: Object::EventFd(Arc::new(file)),
@@ -468,6 +481,8 @@ fn read_pipe(end: &PipeEnd, segs: &[(u64, u64)]) -> SysResult {
                     Ok(copied as u64)
                 };
             }
+            // A read never charges anything.
+            Io::NoMemory => return Err(Errno::ENOMEM),
             Io::WouldBlock if nonblock => return Err(Errno::EAGAIN),
             Io::WouldBlock | Io::Broken => {
                 let pipe = end.pipe.clone();
@@ -566,6 +581,8 @@ fn write_pipe(p: &ProcessRef, end: &PipeEnd, segs: &[(u64, u64)]) -> SysResult {
                 );
                 return partial(done, Errno::EPIPE);
             }
+            // The compartment's memory is full (ADR 0048).
+            Io::NoMemory => return partial(done, Errno::ENOMEM),
             Io::WouldBlock if nonblock => return partial(done, Errno::EAGAIN),
             Io::WouldBlock => {
                 let want = if atomic { n } else { 1 };

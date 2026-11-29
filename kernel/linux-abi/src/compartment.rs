@@ -37,6 +37,8 @@ pub fn create_at(root: keel_core::vfs::Ino, limits: Limits) -> Result<Arc<Compar
     if crate::fs::with(|fs| fs.kind(root))? != Kind::Directory {
         return Err(Errno::ENOTDIR);
     }
+    // What ended compartments' sockets still hold goes first (ADR 0048).
+    crate::socket::purge_ended();
     let id = NEXT_ID
         .try_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
         .map_err(|_| Errno::EAGAIN)?;

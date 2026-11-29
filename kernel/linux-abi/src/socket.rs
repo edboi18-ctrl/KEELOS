@@ -24,6 +24,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
+use keel_core::compartment::{Compartment, Held};
 use keel_core::epoll::Wakes;
 use keel_core::errno::Errno;
 use keel_core::handle::{Handle, Rights};
@@ -119,8 +120,70 @@ impl Drop for Charge {
     }
 }
 
-type Part = un::Segment<Passed, Option<Charge>>;
-type Queue = un::Queue<Passed, Option<Charge>>;
+/// What a queued part holds until it is read or dropped: a datagram's
+/// charge to its sender's send buffer, and the part's memory, its
+/// `truesize`, on the sender's compartment (ADR 0048).
+pub struct Token {
+    _charge: Option<Charge>,
+    _held: Held,
+}
+
+type Part = un::Segment<Passed, Token>;
+type Queue = un::Queue<Passed, Token>;
+
+/// The bookkeeping a queued part costs besides its bytes, counted against
+/// the send buffer and the compartment's memory (ADR 0048), as Linux
+/// counts an sk_buff's `truesize`. Measured on Linux 6.18: up to 100
+/// bytes, each write to a Unix socket takes 766 bytes of a 212992-byte
+/// send buffer (278 writes fit), and a 4096-byte write 4841 (44 fit).
+/// Keel's own part is smaller, so this bounds its real memory.
+pub const SEGMENT_OVERHEAD: usize = 768;
+
+/// What a socket itself takes on the kernel heap, charged to the
+/// compartment that makes it (ADR 0048), with room for its name, wait
+/// queue and the allocator's headers.
+const SOCKET_OBJECT_BYTES: usize = core::mem::size_of::<Socket>() + 256;
+
+/// Every socket, with the compartment it belongs to, so the queues of
+/// sockets left when a compartment has ended can be emptied
+/// ([`purge_ended`]).
+static SOCKETS: IrqMutex<Vec<Weak<Socket>>> = IrqMutex::new(Vec::new());
+
+/// Empties the queues of every socket whose compartment has no process
+/// left (ADR 0048). A socket can outlive its compartment's processes only
+/// if something still refers to it, and inside a compartment that can only
+/// be a descriptor in flight: a socket sent over itself, or round a ring
+/// of sockets, and then closed, which Linux's garbage collector
+/// (`unix_gc`) frees and Keel has none (ADR 0028). Without this, each
+/// such ring would keep its queues, and what they hold, for good, and a
+/// program launched again and again could leak without limit. A socket a
+/// process of another compartment still holds (one the launcher was given)
+/// loses its unread data. Called when a compartment is made, so every
+/// launch first clears what ended launches left.
+pub fn purge_ended() {
+    let ended: Vec<Arc<Socket>> = {
+        let mut all = SOCKETS.lock();
+        all.retain(|w| w.strong_count() > 0);
+        all.iter()
+            .filter_map(Weak::upgrade)
+            .filter(|s| s.owner.upgrade().is_none_or(|c| c.processes() == 0))
+            .collect()
+    };
+    for socket in ended {
+        let (queue, embryos) = {
+            let mut st = socket.state.lock();
+            let embryos = match &mut st.conn {
+                Conn::Listening { queue, .. } => core::mem::take(queue),
+                _ => VecDeque::new(),
+            };
+            (core::mem::take(&mut st.recv), embryos)
+        };
+        // Dropped outside the socket's lock: what they hold may be
+        // sockets too.
+        drop(queue);
+        drop(embryos);
+    }
+}
 
 /// `max_dgram_qlen`: a datagram socket's queue is full past this many
 /// (`unix_recvq_full`; the sysctl's default, 10).
@@ -182,6 +245,11 @@ pub struct Socket {
     kind: u32,
     /// The compartment it was made in: its abstract names are there.
     compartment: u32,
+    /// That compartment, to see whether it has ended ([`purge_ended`]).
+    owner: Weak<Compartment>,
+    /// Its own memory on that compartment, and the memory its queued
+    /// parts hold there (ADR 0048).
+    held: Held,
     /// A datagram socket's bytes sent and not yet read.
     wmem: core::sync::atomic::AtomicUsize,
     state: IrqMutex<State>,
@@ -208,12 +276,49 @@ fn new_ino() -> u64 {
 }
 
 impl Socket {
-    fn new(kind: u32, compartment: u32, nonblock: bool) -> Arc<Socket> {
-        Arc::new(Socket {
+    /// A socket of `owner`, its memory charged there (ENOMEM if there is
+    /// no room).
+    fn new(kind: u32, owner: &Arc<Compartment>, nonblock: bool) -> Result<Arc<Socket>, Errno> {
+        let held = owner
+            .kernel_memory()
+            .hold(SOCKET_OBJECT_BYTES)
+            .ok_or(Errno::ENOMEM)?;
+        Ok(Self::with(
+            kind,
+            owner.id(),
+            Arc::downgrade(owner),
+            held,
+            nonblock,
+        ))
+    }
+
+    /// A socket of the same compartment as `self`, charged there: a
+    /// connection's accepting side.
+    fn sibling(&self) -> Result<Arc<Socket>, Errno> {
+        let held = self.held.more(SOCKET_OBJECT_BYTES).ok_or(Errno::ENOMEM)?;
+        Ok(Self::with(
+            self.kind,
+            self.compartment,
+            self.owner.clone(),
+            held,
+            false,
+        ))
+    }
+
+    fn with(
+        kind: u32,
+        compartment: u32,
+        owner: Weak<Compartment>,
+        held: Held,
+        nonblock: bool,
+    ) -> Arc<Socket> {
+        let socket = Arc::new(Socket {
             status: IrqMutex::new(O_RDWR | if nonblock { O_NONBLOCK } else { 0 }),
             ino: new_ino(),
             kind,
             compartment,
+            owner,
+            held,
             wmem: core::sync::atomic::AtomicUsize::new(0),
             state: IrqMutex::new(State {
                 conn: Conn::Unconnected,
@@ -232,7 +337,9 @@ impl Socket {
                 rcvbuf: un::BUF_DEFAULT,
                 peercred: None,
             }),
-        })
+        });
+        SOCKETS.lock().push(Arc::downgrade(&socket));
+        socket
     }
 
     fn nonblocking(&self) -> bool {
@@ -488,7 +595,8 @@ fn socket_kind(family: i32, ty: u32, protocol: i32) -> Result<(u32, bool, bool),
 /// socket(2).
 pub fn socket(p: &ProcessRef, family: i32, ty: u32, protocol: i32) -> SysResult {
     let (kind, cloexec, nonblock) = socket_kind(family, ty, protocol)?;
-    let s = Socket::new(kind, compartment_of(p), nonblock);
+    let owner = p.lock().member.compartment().clone();
+    let s = Socket::new(kind, &owner, nonblock)?;
     Ok(install(p, s, cloexec)? as u64)
 }
 
@@ -497,10 +605,10 @@ pub fn socket(p: &ProcessRef, family: i32, ty: u32, protocol: i32) -> SysResult 
 /// caller's); the descriptors written to `sv` (EFAULT closes both again).
 pub fn socketpair(p: &ProcessRef, family: i32, ty: u32, protocol: i32, sv: u64) -> SysResult {
     let (kind, cloexec, nonblock) = socket_kind(family, ty, protocol)?;
-    let compartment = compartment_of(p);
+    let owner = p.lock().member.compartment().clone();
     let (a, b) = (
-        Socket::new(kind, compartment, nonblock),
-        Socket::new(kind, compartment, nonblock),
+        Socket::new(kind, &owner, nonblock)?,
+        Socket::new(kind, &owner, nonblock)?,
     );
     let cred = cred_of(p);
     for (me, other) in [(&a, &b), (&b, &a)] {
@@ -801,7 +909,7 @@ pub fn connect(p: &ProcessRef, fd: i32, addr: u64, len: i32) -> SysResult {
         Conn::Listening { .. } => return Err(Errno::EINVAL),
         Conn::Unconnected => {}
     }
-    let embryo = Socket::new(s.kind, s.compartment, false);
+    let embryo = s.sibling()?;
     let (listener_name, listener_cred) = {
         let os = other.state.lock();
         (os.name.clone(), os.peercred)
@@ -1232,7 +1340,10 @@ fn send_stream(
                 drop(os);
                 return pipe(sent);
             }
-            sndbuf.saturating_sub(os.recv.len())
+            // A part costs its bytes and its bookkeeping (ADR 0048).
+            sndbuf
+                .saturating_sub(os.recv.weight(SEGMENT_OVERHEAD))
+                .saturating_sub(SEGMENT_OVERHEAD)
         };
         if room == 0 {
             if flags & MSG_DONTWAIT != 0 || sndtimeo == Some(0) {
@@ -1248,7 +1359,8 @@ fn send_stream(
                 || {
                     target.upgrade().is_none_or(|o| {
                         let os = o.state.lock();
-                        os.shutdown & RCV_SHUTDOWN != 0 || os.recv.len() < sndbuf
+                        os.shutdown & RCV_SHUTDOWN != 0
+                            || os.recv.weight(SEGMENT_OVERHEAD) + SEGMENT_OVERHEAD < sndbuf
                     })
                 },
                 sndtimeo,
@@ -1266,6 +1378,14 @@ fn send_stream(
                 Err(Errno::EFAULT)
             };
         }
+        let Some(held) = s.held.more(n + SEGMENT_OVERHEAD) else {
+            // The compartment's memory is full (ADR 0048).
+            return if sent > 0 {
+                Ok(sent)
+            } else {
+                Err(Errno::ENOMEM)
+            };
+        };
         let passed = match attach(s.compartment, fds.take().unwrap_or_default()) {
             Ok(f) => f,
             Err(e) => return if sent > 0 { Ok(sent) } else { Err(e) },
@@ -1279,7 +1399,10 @@ fn send_stream(
                 fds: passed,
                 creds,
                 from: None,
-                token: None,
+                token: Token {
+                    _charge: None,
+                    _held: held,
+                },
             });
             os.wakes.wake(KEY_READABLE);
         }
@@ -1406,12 +1529,17 @@ fn send_dgram(
             sndtimeo,
         )?;
     };
+    // The datagram's memory on the sender's compartment, and against its
+    // send buffer, is its truesize (ADR 0048).
+    let size = len + SEGMENT_OVERHEAD;
+    let held = s.held.more(size).ok_or(Errno::ENOMEM)?;
     let passed = attach(s.compartment, anc.fds)?;
     let from = s.state.lock().name.clone();
-    s.wmem.fetch_add(len, core::sync::atomic::Ordering::Relaxed);
+    s.wmem
+        .fetch_add(size, core::sync::atomic::Ordering::Relaxed);
     let charge = Charge {
         sender: Arc::downgrade(s),
-        bytes: len,
+        bytes: size,
     };
     {
         let mut os = other.state.lock();
@@ -1422,7 +1550,10 @@ fn send_dgram(
             fds: passed,
             creds,
             from,
-            token: Some(charge),
+            token: Token {
+                _charge: Some(charge),
+                _held: held,
+            },
         });
         os.wakes.wake(KEY_READABLE);
     }

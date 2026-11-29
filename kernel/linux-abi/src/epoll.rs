@@ -65,6 +65,23 @@ struct Watched {
 struct Inner {
     set: Set<Key>,
     targets: BTreeMap<Key, Watched>,
+    /// The instance's memory and its registrations', charged to the
+    /// compartment that made it (ADR 0048).
+    held: keel_core::compartment::Held,
+}
+
+/// What an epoll instance takes on the kernel heap, and each registration
+/// (its item in the set, its target and its wait-queue entry), charged to
+/// the compartment that made the instance (ADR 0048), as Linux accounts
+/// `struct eventpoll` and each `epitem` (`SLAB_ACCOUNT`).
+const EPOLL_OBJECT_BYTES: usize = core::mem::size_of::<EpollFile>() + 128;
+const REGISTRATION_BYTES: usize = 512;
+
+impl Inner {
+    /// What the instance holds with `n` registrations.
+    fn charge_for(n: usize) -> usize {
+        EPOLL_OBJECT_BYTES + n * REGISTRATION_BYTES
+    }
 }
 
 /// An epoll instance, as an open file description.
@@ -158,6 +175,8 @@ impl Inner {
             self.targets.remove(&key);
             let _ = self.set.remove(key);
         }
+        // Fewer registrations: less held (a shrink cannot fail).
+        let _ = self.held.resize(Self::charge_for(self.targets.len()));
         for (&key, watched) in &self.targets {
             if let Some(object) = watched.target.upgrade() {
                 self.set.note(key, wakes_of(&object));
@@ -182,7 +201,7 @@ pub fn poll_mask(file: &EpollFile) -> u16 {
     use keel_core::poll::{POLLIN, POLLRDNORM};
     let mut inner = file.inner.lock();
     inner.refresh();
-    let Inner { set, targets } = &mut *inner;
+    let Inner { set, targets, .. } = &mut *inner;
     if set.any_ready(|k| Inner::poll(targets, k)) {
         POLLIN | POLLRDNORM
     } else {
@@ -199,7 +218,10 @@ pub fn epoll_create1(p: &ProcessRef, flags: u64) -> SysResult {
     }
     let file = EpollFile {
         status: IrqMutex::new(crate::abi::O_RDWR),
-        inner: IrqMutex::new(Inner::default()),
+        inner: IrqMutex::new(Inner {
+            held: crate::process::kernel_hold(p, Inner::charge_for(0))?,
+            ..Inner::default()
+        }),
     };
     let fd = p.lock().handles.insert(Handle {
         object: Object::Epoll(Arc::new(file)),
@@ -274,7 +296,20 @@ pub fn epoll_ctl(p: &ProcessRef, epfd: i32, op: i32, fd: i32, event: u64) -> Sys
         match op {
             EPOLL_CTL_ADD => {
                 let watched = downgrade(&target).ok_or(Errno::EINVAL)?;
-                inner.set.add(key, interest, ready, wakes)?;
+                if inner.targets.contains_key(&key) {
+                    return Err(Errno::EEXIST);
+                }
+                // epoll_ctl(2): "ENOMEM There was insufficient memory to
+                // handle the requested op control operation" (ADR 0048).
+                let more = Inner::charge_for(inner.targets.len() + 1);
+                if !inner.held.resize(more) {
+                    return Err(Errno::ENOMEM);
+                }
+                if let Err(e) = inner.set.add(key, interest, ready, wakes) {
+                    let less = Inner::charge_for(inner.targets.len());
+                    let _ = inner.held.resize(less);
+                    return Err(e);
+                }
                 inner.targets.insert(
                     key,
                     Watched {
@@ -287,6 +322,8 @@ pub fn epoll_ctl(p: &ProcessRef, epfd: i32, op: i32, fd: i32, event: u64) -> Sys
             EPOLL_CTL_DEL => {
                 inner.set.remove(key)?;
                 inner.targets.remove(&key);
+                let less = Inner::charge_for(inner.targets.len());
+                let _ = inner.held.resize(less);
                 Ok(0)
             }
             EPOLL_CTL_MOD => {
@@ -344,7 +381,7 @@ fn wait_on(p: &ProcessRef, epfd: i32, events: u64, maxevents: i32, timeout: Time
         let sent = {
             let mut inner = file.inner.lock();
             inner.refresh();
-            let Inner { set, targets } = &mut *inner;
+            let Inner { set, targets, .. } = &mut *inner;
             let mut at = events;
             // Copied out under the set's lock, as Linux does under
             // `ep->mtx`: a fault here takes only the address space's

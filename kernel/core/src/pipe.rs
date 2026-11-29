@@ -4,6 +4,7 @@
 
 use alloc::collections::VecDeque;
 
+use crate::compartment::Held;
 use crate::epoll::{EPOLLIN, EPOLLOUT, EPOLLRDNORM, EPOLLWRNORM, Wakes};
 use crate::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM};
 
@@ -25,12 +26,18 @@ pub enum Io {
     WouldBlock,
     /// A write with no reader left: EPIPE, and SIGPIPE to the writer.
     Broken,
+    /// A write the owner's memory budget has no room for (ADR 0048):
+    /// ENOMEM, nothing written.
+    NoMemory,
 }
 
 /// One pipe: the bytes in it and how many open ends of each kind it has.
 #[derive(Debug)]
 pub struct Pipe {
     data: VecDeque<u8>,
+    /// The buffer's memory, its whole capacity, charged to the
+    /// compartment that made the pipe (ADR 0048).
+    held: Held,
     pub readers: u32,
     pub writers: u32,
     /// How many times a FIFO has been opened for reading and for writing
@@ -55,6 +62,7 @@ impl Pipe {
     pub fn new() -> Self {
         Pipe {
             data: VecDeque::new(),
+            held: Held::none(),
             readers: 1,
             writers: 1,
             r_counter: 0,
@@ -75,8 +83,53 @@ impl Pipe {
     }
 
     /// Bytes waiting (FIONREAD).
+    /// The same pipe, its buffer charged to `held`'s memory as it grows
+    /// (`held` holds the pipe object's own size to start with).
+    pub fn charged(self, held: Held) -> Self {
+        Pipe { held, ..self }
+    }
+
+    /// Bytes of memory the pipe's buffer holds now.
+    pub fn buffer_bytes(&self) -> usize {
+        self.data.capacity()
+    }
+
     pub fn len(&self) -> usize {
         self.data.len()
+    }
+
+    /// Makes room for `n` more bytes, charged (ADR 0048): the buffer
+    /// doubles, up to `PIPE_CAPACITY`, so small writes do not each copy it.
+    /// False, changing nothing, if the charge does not fit.
+    fn reserve(&mut self, n: usize) -> bool {
+        let len = self.data.len();
+        let have = self.data.capacity();
+        if len + n <= have {
+            return true;
+        }
+        let target = (have * 2).clamp(64, PIPE_CAPACITY).max(len + n);
+        let base = self.held.bytes().saturating_sub(have);
+        if !self.held.resize(base + target) {
+            return false;
+        }
+        self.data.reserve_exact(target - len);
+        // The allocator may round up; charge what it gave.
+        let got = self.data.capacity();
+        if !self.held.resize(base + got) {
+            self.data.shrink_to(have.max(len));
+            let _ = self.held.resize(base + self.data.capacity());
+            return false;
+        }
+        true
+    }
+
+    /// Frees the buffer once it is empty, and its charge with it.
+    fn release_if_empty(&mut self) {
+        if self.data.is_empty() && self.data.capacity() > 0 {
+            let base = self.held.bytes().saturating_sub(self.data.capacity());
+            self.data = VecDeque::new();
+            let _ = self.held.resize(base);
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -98,6 +151,7 @@ impl Pipe {
         for (slot, byte) in buf.iter_mut().zip(self.data.drain(..n)) {
             *slot = byte;
         }
+        self.release_if_empty();
         // `pipe_read` wakes the writers only if the pipe was full.
         if was_full {
             self.wr_wakes.wake(EPOLLOUT | EPOLLWRNORM);
@@ -122,6 +176,10 @@ impl Pipe {
     /// Puts bytes back at the front, as if never read (a read whose copy
     /// out faulted: `pipe_read` leaves them in the pipe).
     pub fn unread(&mut self, bytes: &[u8]) {
+        // The bytes were in the buffer a moment ago, so they fit what the
+        // compartment had; if the charge cannot be made again they are
+        // kept anyway rather than lost.
+        let _ = self.reserve(bytes.len());
         for &b in bytes.iter().rev() {
             self.data.push_front(b);
         }
@@ -150,6 +208,9 @@ impl Pipe {
         } else {
             room.min(data.len())
         };
+        if !self.reserve(n) {
+            return Io::NoMemory;
+        }
         self.data.extend(&data[..n]);
         // `pipe_write` wakes the readers after every write once the pipe
         // has been polled ("Epoll nonsensically wants a wakeup whether the
@@ -239,6 +300,40 @@ impl EventCounter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pipes_buffer_is_charged_and_given_back() {
+        use crate::compartment::{Budget, KernelMemory};
+        use alloc::sync::Arc;
+        // 4 frames: 16 KiB, a quarter of a full pipe.
+        let frames = Arc::new(Budget::new(4));
+        let k = Arc::new(KernelMemory::new(frames.clone()));
+        let mut p = Pipe::new().charged(k.hold(0).unwrap());
+        assert_eq!(p.write(&[1; 4000], false), Io::Done(4000));
+        assert!(k.bytes() >= 4000 && k.bytes() == p.buffer_bytes());
+        // Small writes do not reallocate each time: the buffer doubles.
+        for _ in 0..100 {
+            assert_eq!(p.write(&[2; 10], false), Io::Done(10));
+        }
+        assert!(p.buffer_bytes() >= 5000 && p.buffer_bytes() <= 16384);
+        // Past the budget: refused, nothing written, the charge unchanged.
+        let before = (p.len(), k.bytes());
+        assert_eq!(p.write(&[3; 20000], false), Io::NoMemory);
+        assert_eq!((p.len(), k.bytes()), before);
+        assert!(frames.used() <= 4);
+        // Reading part keeps the buffer; reading all frees it.
+        let mut buf = [0u8; 5000];
+        assert_eq!(p.read(&mut buf[..100]), Io::Done(100));
+        assert_eq!(k.bytes(), before.1);
+        while p.read(&mut buf) != Io::WouldBlock {}
+        assert_eq!((k.bytes(), frames.used()), (0, 0));
+        // An uncharged pipe (the kernel's own) is never refused.
+        let mut free = Pipe::new();
+        assert_eq!(
+            free.write(&[0; PIPE_CAPACITY], false),
+            Io::Done(PIPE_CAPACITY)
+        );
+    }
 
     #[test]
     fn pipes_read_write_and_hang_up_as_linux() {

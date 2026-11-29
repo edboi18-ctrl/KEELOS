@@ -41,6 +41,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "kmemhog"
+test = false
+bench = false
+
+[[bin]]
 name = "waiter"
 test = false
 bench = false

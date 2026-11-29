@@ -1,0 +1,179 @@
+//! Phase 3 audit E1 regression (ADR 0048): fills the kernel memory a
+//! compartment's programs can grow, in a compartment with a small memory
+//! limit. Keel only (it never ends by itself).
+//!
+//! `kmemhog MODE CHILDREN` forks CHILDREN children. Each fills one kind of
+//! object, MODE, until the kernel refuses (ENOMEM, or EMFILE when its
+//! descriptors run out), so each kind is tested on its own:
+//! - `stream1`, `stream4k`: Unix stream socket pairs, written 1 byte at a
+//!   time (each a queued part) or 4096 at a time;
+//! - `pipe`: pipes, written full;
+//! - `dgram`: datagram socket pairs, each queued full;
+//! - `epoll`: epoll registrations, of pipes it makes for them.
+//!
+//! Then it leaves a ring behind: a socket sent over itself and closed,
+//! which nothing but the kernel's purge of ended compartments can free.
+//! It writes `/done-N` and sleeps. When every child has, the parent writes
+//! `/full` and sleeps. Exit 90 and up on a setup error.
+#![no_std]
+#![no_main]
+
+use keel_rt::Startup;
+use keel_rt::sys::{self, AT_FDCWD, O_CREAT, O_WRONLY};
+
+const AF_UNIX: i32 = 1;
+const SOCK_STREAM: u32 = 1;
+const SOCK_DGRAM: u32 = 2;
+const SOCK_NONBLOCK: u32 = 0o4000;
+const O_NONBLOCK: u64 = 0o4000;
+const EAGAIN: i64 = -11;
+const EPOLL_CTL_ADD: i32 = 1;
+
+fn sleep_forever() -> ! {
+    let mut req = [0u8; 16];
+    req[..8].copy_from_slice(&86_400u64.to_le_bytes());
+    loop {
+        sys::nanosleep(&req, None);
+    }
+}
+
+fn touch(name: &[u8]) {
+    let mut path = [0u8; 32];
+    path[..name.len()].copy_from_slice(name);
+    let Ok(c) = core::ffi::CStr::from_bytes_until_nul(&path) else {
+        return;
+    };
+    let fd = sys::openat(AT_FDCWD, c, O_WRONLY | O_CREAT, 0o644);
+    if fd >= 0 {
+        sys::close(fd as i32);
+    }
+}
+
+/// Writes `chunk` to `fd` until it would block or is refused; true if it
+/// was refused for memory (or anything but a full buffer).
+fn fill(fd: i32, chunk: &[u8]) -> bool {
+    loop {
+        let n = sys::write(fd, chunk);
+        if n == EAGAIN {
+            return false;
+        }
+        if n <= 0 {
+            return true;
+        }
+    }
+}
+
+/// Fills one kind of object until the kernel refuses to make or fill
+/// another: `make` makes one (its descriptors), `fill_it` fills it.
+fn exhaust(mut make: impl FnMut() -> Option<[i32; 2]>, mut fill_it: impl FnMut([i32; 2]) -> bool) {
+    while let Some(fds) = make() {
+        if fill_it(fds) {
+            return;
+        }
+    }
+}
+
+fn socketpair(ty: u32) -> Option<[i32; 2]> {
+    let mut sv = [0i32; 2];
+    (sys::socketpair(AF_UNIX, ty | SOCK_NONBLOCK, 0, &mut sv) == 0).then_some(sv)
+}
+
+fn child(mode: &[u8], index: u8) -> ! {
+    static PAGE: [u8; 4096] = [0x5a; 4096];
+    let pipe = || {
+        let mut p = [0i32; 2];
+        (sys::pipe2(&mut p, Some(O_NONBLOCK)) == 0).then_some(p)
+    };
+    match mode {
+        b"stream1" => exhaust(|| socketpair(SOCK_STREAM), |sv| fill(sv[0], &PAGE[..1])),
+        b"stream4k" => exhaust(|| socketpair(SOCK_STREAM), |sv| fill(sv[0], &PAGE)),
+        b"pipe" => exhaust(pipe, |p| fill(p[1], &PAGE)),
+        b"dgram" => exhaust(|| socketpair(SOCK_DGRAM), |sv| fill(sv[0], &PAGE[..100])),
+        _ => {
+            // Epoll: 500 pipes (1000 descriptors) registered in as many
+            // instances as it can make.
+            for _ in 0..500 {
+                if pipe().is_none() {
+                    break;
+                }
+            }
+            'instances: loop {
+                let ep = sys::epoll_create1(Some(0), 0);
+                if ep < 0 {
+                    break;
+                }
+                for fd in 3..1024 {
+                    let mut ev = [0u8; 12];
+                    ev[..4].copy_from_slice(&1u32.to_le_bytes());
+                    if sys::epoll_ctl(ep as i32, EPOLL_CTL_ADD, fd, Some(&ev)) == -12 {
+                        break 'instances;
+                    }
+                }
+            }
+        }
+    }
+    // A ring: a socket sent over its own pair, then both closed. Done
+    // with descriptors to spare: close a few first.
+    for fd in 3..13 {
+        sys::close(fd);
+    }
+    if let Some(sv) = socketpair(SOCK_STREAM) {
+        let mut control = [0u8; 24];
+        control[..8].copy_from_slice(&20u64.to_le_bytes()); // cmsg_len
+        control[8..12].copy_from_slice(&1i32.to_le_bytes()); // SOL_SOCKET
+        control[12..16].copy_from_slice(&1i32.to_le_bytes()); // SCM_RIGHTS
+        control[16..20].copy_from_slice(&sv[1].to_le_bytes());
+        sys::sendmsg_full(sv[0], None, &[b"ring"], Some(&control), 0);
+        sys::close(sv[0]);
+        sys::close(sv[1]);
+    }
+    let mut name = *b"/done-0\0";
+    name[6] = b'0' + index;
+    touch(&name);
+    sleep_forever()
+}
+
+fn main(startup: &Startup) -> i32 {
+    let (Some(mode), Some(n)) = (
+        startup.args().nth(1),
+        startup.args().nth(2).and_then(|a| a.first().copied()),
+    ) else {
+        return 90;
+    };
+    let children = n.wrapping_sub(b'0');
+    if children == 0 || children > 9 {
+        return 91;
+    }
+    for i in 0..children {
+        let pid = sys::fork();
+        if pid == 0 {
+            child(mode, i);
+        }
+        if pid < 0 {
+            return 92;
+        }
+    }
+    // Wait for every child's file, polling: nothing here may sleep long
+    // enough to look hung, and every wait is ended by the kernel's kill.
+    let mut name = *b"/done-0\0";
+    for i in 0..children {
+        name[6] = b'0' + i;
+        let Ok(c) = core::ffi::CStr::from_bytes_until_nul(&name) else {
+            return 93;
+        };
+        loop {
+            let fd = sys::openat(AT_FDCWD, c, sys::O_RDONLY, 0);
+            if fd >= 0 {
+                sys::close(fd as i32);
+                break;
+            }
+            let mut req = [0u8; 16];
+            req[8..].copy_from_slice(&10_000_000u64.to_le_bytes());
+            sys::nanosleep(&req, None);
+        }
+    }
+    touch(b"/full\0");
+    sleep_forever()
+}
+
+keel_rt::main!(main);

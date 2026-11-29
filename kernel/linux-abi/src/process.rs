@@ -929,6 +929,18 @@ pub fn find_thread(
     })
 }
 
+/// A hold of `bytes` of kernel memory on the caller's compartment (ADR
+/// 0048), for an object it makes: ENOMEM if its memory budget has no room
+/// (as Linux, whose accounted allocations fail when the memory cgroup is
+/// at its limit and cannot reclaim).
+pub fn kernel_hold(
+    p: &Arc<IrqMutex<Process>>,
+    bytes: usize,
+) -> Result<keel_core::compartment::Held, Errno> {
+    let memory = p.lock().member.compartment().kernel_memory().clone();
+    memory.hold(bytes).ok_or(Errno::ENOMEM)
+}
+
 /// SIGKILL to every process of `compartment` for which `pick` holds,
 /// until none is left that has not been sent it. One pass is not
 /// enough: a fork that completes after the pass listed the processes,

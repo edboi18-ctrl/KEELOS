@@ -229,6 +229,7 @@ pub fn run(phase: u32, scenario: Scenario) -> bool {
             phase3_escape(&mut runner);
             phase3_kill_during_fork(&mut runner);
             phase3_kill_waiting(&mut runner);
+            phase3_kernel_memory(&mut runner);
         }
         (1, Scenario::DoubleFault) => {
             ACTIVE_SCENARIO.store(Scenario::DoubleFault as u8, Ordering::Relaxed);
@@ -2176,6 +2177,7 @@ fn phase3(t: &mut Runner) {
     phase3_escape(t);
     phase3_kill_during_fork(t);
     phase3_kill_waiting(t);
+    phase3_kernel_memory(t);
     const THREAD_PROBE: &[u8] = b"/test/threadprobe";
     let status = run_test_program(THREAD_PROBE, &[THREAD_PROBE]);
     t.check(
@@ -2386,6 +2388,106 @@ fn phase3_kill_waiting(t: &mut Runner) {
             c.processes(),
             c.memory().used()
         );
+    }
+}
+
+/// Phase 3 audit E1 (ADR 0048): a compartment cannot hold kernel memory
+/// past its memory limit. For each kind of object, in a fresh compartment
+/// of 2048 frames (8 MiB), `kmemhog MODE 4` fills it from 4 children
+/// (stream sockets written 1 byte or a page at a time, pipes, datagrams,
+/// epoll registrations), and each leaves a ring of a socket sent over
+/// itself. While it is full:
+/// - its budget is within its limit, kernel memory part of it;
+/// - the frames the system lost are no more than the limit and a margin
+///   for what is not yet charged (each process's own structures and
+///   kernel stack), against 3.1 GiB in the audit's proof of concept;
+/// - a program in the system compartment still runs.
+///
+/// After it is killed and the purge of ended compartments has run, every
+/// charge and frame is back, the rings' included.
+fn phase3_kernel_memory(t: &mut Runner) {
+    use keel_linux_abi::{compartment, fs, process};
+    const PROGRAM: &[u8] = b"/test/kmemhog";
+    const LIMIT: usize = 2048;
+    const MARGIN: i64 = 2048;
+    const MODES: [&str; 5] = ["stream1", "stream4k", "pipe", "dgram", "epoll"];
+    let Ok(file) = fs::read_file(PROGRAM) else {
+        t.check("compartment.kernel_memory", false, "reading kmemhog");
+        return;
+    };
+    let mut failed = alloc::vec::Vec::new();
+    for mode in MODES {
+        let mut root = alloc::vec::Vec::from(&b"/comp/kmem-"[..]);
+        root.extend_from_slice(mode.as_bytes());
+        let made = fs::with(|f| {
+            let comp = f.lookup(keel_core::vfs::ROOT, keel_core::vfs::ROOT, b"/comp")?;
+            f.create_dir(comp, &root[6..], 0o755)
+        });
+        let limits = keel_core::compartment::Limits {
+            processes: 16,
+            memory_frames: LIMIT,
+            ..keel_core::compartment::Limits::UNLIMITED
+        };
+        let (Ok(_), Ok(c)) = (made, compartment::create(&root, limits)) else {
+            failed.push((mode, "setting up"));
+            continue;
+        };
+        let outside = frames_outside_heap;
+        let before = outside();
+        let free_before = memory::free_frames() as i64;
+        let args: [&[u8]; 3] = [PROGRAM, mode.as_bytes(), b"4"];
+        let started = keel_linux_abi::exec::load_in(c.root(), &file, PROGRAM, &args, &[])
+            .ok()
+            .and_then(|loaded| process::spawn_in(&c, "kmemhog", &loaded).ok());
+        let mut marker = root.clone();
+        marker.extend_from_slice(b"/full");
+        let full = started.is_some()
+            && (0..12000).any(|_| {
+                let found = fs::lookup(&marker).is_ok();
+                if !found {
+                    sched::sleep_ms(10);
+                }
+                found
+            });
+        let used = c.memory().used();
+        let kernel = c.kernel_memory().bytes();
+        let lost = free_before - memory::free_frames() as i64;
+        let other = run_test_program(b"/test/nap", &[b"/test/nap", b"1"]);
+        process::kill_every(&c, |_| true);
+        let start = time::monotonic_nanos();
+        while c.processes() != 0 && time::monotonic_nanos() - start < 5_000_000_000 {
+            sched::sleep_ms(10);
+        }
+        // The rings are freed by the purge, which every compartment's
+        // making runs; run it here directly.
+        keel_linux_abi::socket::purge_ended();
+        sched::sleep_ms(50);
+        let after = (c.memory().used(), c.kernel_memory().bytes());
+        let back = outside() - before;
+        // The measurements are the evidence (ADR 0048): always shown.
+        kprintln!(
+            "  kernel memory, {mode}: full {full}; budget {used} of {LIMIT} frames, {kernel} bytes of kernel memory; {lost} frames lost to the system; other program {other:?}; {} processes left; after {after:?}; frames outside the heap {back:+}",
+            c.processes()
+        );
+        let ok = full
+            && used <= LIMIT
+            && kernel > 1 << 20
+            && lost <= LIMIT as i64 + MARGIN
+            && other == Some((0, None))
+            && c.processes() == 0
+            && after == (0, 0);
+        if !ok {
+            failed.push((mode, "see above"));
+        }
+    }
+    let ok = failed.is_empty();
+    t.check(
+        "compartment.kernel_memory",
+        ok,
+        "socket queues (small and page-sized writes), pipes, datagrams and epoll registrations, each filled by 4 processes, count against their compartment's 8 MiB memory limit: the system loses at most that and a margin, another program still runs, and after a kill and the purge of ended compartments (socket rings included) every charge is back",
+    );
+    if !ok {
+        kprintln!("  kernel memory: {failed:?}");
     }
 }
 

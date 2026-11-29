@@ -180,6 +180,14 @@ pub const TEST_PROGRAMS: &[TestProgram] = &[
         host: false,
     },
     TestProgram {
+        path: "test/kmemhog",
+        binary: "kmemhog",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: false,
+    },
+    TestProgram {
         path: "test/waiter",
         binary: "waiter",
         args: &[],
