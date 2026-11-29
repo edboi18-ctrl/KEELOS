@@ -319,8 +319,10 @@ limit (G1 to G3) and five smaller items. Fixed so far:
   command line is part of its charge; the `cmdline` mode covers it.
 - G4 (F-0018): sendmsg's control data is capped at `optmem_max` (128
   KiB), ENOBUFS beyond, as Linux.
-- G5: the `threads` mode's threads sleep instead of spinning, so it no
-  longer times out under TCG.
+- G5: the `threads` mode's threads sleep instead of spinning, and
+  kmemhog's children start only once all are forked (the first could
+  fill the budget before the last was forked), so it no longer times
+  out.
 - G8: `host.procprobe` takes program paths up to PATH_MAX.
 
 ## Test results (local, QEMU 8.2.2 TCG, OVMF, Ubuntu 24.04)

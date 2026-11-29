@@ -2,7 +2,9 @@
 //! compartment's programs can grow, in a compartment with a small memory
 //! limit. Keel only (it never ends by itself).
 //!
-//! `kmemhog MODE CHILDREN` forks CHILDREN children. Each fills one kind of
+//! `kmemhog MODE CHILDREN` forks CHILDREN children, then writes `/go`,
+//! which each waits for before it starts (so no child can fill the budget
+//! before its siblings are forked). Each fills one kind of
 //! object, MODE, until the kernel refuses (ENOMEM, or EMFILE when its
 //! descriptors run out), so each kind is tested on its own:
 //! - `stream1`, `stream4k`: Unix stream socket pairs, written 1 byte at a
@@ -90,8 +92,26 @@ fn socketpair(ty: u32) -> Option<[i32; 2]> {
     (sys::socketpair(AF_UNIX, ty | SOCK_NONBLOCK, 0, &mut sv) == 0).then_some(sv)
 }
 
+/// Waits, polling, until `name` exists.
+fn wait_for(name: &core::ffi::CStr) {
+    loop {
+        let fd = sys::openat(AT_FDCWD, name, sys::O_RDONLY, 0);
+        if fd >= 0 {
+            sys::close(fd as i32);
+            return;
+        }
+        let mut req = [0u8; 16];
+        req[8..].copy_from_slice(&10_000_000u64.to_le_bytes());
+        sys::nanosleep(&req, None);
+    }
+}
+
 fn child(mode: &[u8], index: u8) -> ! {
     static PAGE: [u8; 4096] = [0x5a; 4096];
+    // Not before every sibling is forked: the first children could
+    // otherwise fill the budget before the parent forks the last, whose
+    // fork is then ENOMEM (seen in the `threads` mode under KVM).
+    wait_for(c"/go");
     let pipe = || {
         let mut p = [0i32; 2];
         (sys::pipe2(&mut p, Some(O_NONBLOCK)) == 0).then_some(p)
@@ -222,6 +242,7 @@ fn main(startup: &Startup) -> i32 {
             return 92;
         }
     }
+    touch(b"/go\0");
     // Wait for every child's file, polling: nothing here may sleep long
     // enough to look hung, and every wait is ended by the kernel's kill.
     let mut name = *b"/done-0\0";
@@ -230,16 +251,7 @@ fn main(startup: &Startup) -> i32 {
         let Ok(c) = core::ffi::CStr::from_bytes_until_nul(&name) else {
             return 93;
         };
-        loop {
-            let fd = sys::openat(AT_FDCWD, c, sys::O_RDONLY, 0);
-            if fd >= 0 {
-                sys::close(fd as i32);
-                break;
-            }
-            let mut req = [0u8; 16];
-            req[8..].copy_from_slice(&10_000_000u64.to_le_bytes());
-            sys::nanosleep(&req, None);
-        }
+        wait_for(c);
     }
     touch(b"/full\0");
     sleep_forever()

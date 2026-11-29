@@ -236,6 +236,15 @@ Mutations, each caught by its mode:
   took more than the 120-second window under TCG. They now sleep in
   `poll(NULL, 0, -1)` (`sys::spawn_sleeping_thread`). They cost what a
   spinning thread costs, and the mode now ends in seconds.
+- **G5's other cause, found after.** CI then timed out in the same mode
+  once more (run 179, first attempt; its rerun passed), with every thread
+  asleep. Reproduced locally (4 of 36 runs of the mode) and found in the
+  test, not the kernel: kmemhog's children started filling as soon as
+  they were forked, so in `threads` the first could fill the budget
+  before the parent forked the last. That fork was ENOMEM, the parent
+  exited with 92, and `/full` never came. Each child now waits for a
+  `/go` the parent writes once all are forked: 24 of 24 runs then
+  passed.
 
 - **G2, record locks (F-0019).** Each owner's POSIX lock records are
   counted over every file (`Locks::held_by`) and charged to its
