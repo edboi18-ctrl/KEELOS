@@ -95,8 +95,14 @@ pub struct InFlight(u32);
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        if let Some(n) = INFLIGHT.lock().get_mut(&self.0) {
+        // An entry at zero goes, so the table holds only compartments
+        // with descriptors in flight (Phase 3 audit 2, G1).
+        let mut counts = INFLIGHT.lock();
+        if let Some(n) = counts.get_mut(&self.0) {
             *n = n.saturating_sub(1);
+            if *n == 0 {
+                counts.remove(&self.0);
+            }
         }
     }
 }
@@ -144,10 +150,19 @@ pub const SEGMENT_OVERHEAD: usize = 768;
 /// queue and the allocator's headers.
 const SOCKET_OBJECT_BYTES: usize = core::mem::size_of::<Socket>() + 256;
 
-/// Every socket, with the compartment it belongs to, so the queues of
-/// sockets left when a compartment has ended can be emptied
-/// ([`purge_ended`]).
-static SOCKETS: IrqMutex<Vec<Weak<Socket>>> = IrqMutex::new(Vec::new());
+/// Every live socket, by its inode number, so the queues of sockets left
+/// when a compartment has ended can be emptied ([`purge_ended`]). Each
+/// entry is removed when its socket drops (`Drop for Socket`): a `Weak`
+/// keeps the `Arc`'s allocation, so an entry left behind would keep a
+/// closed socket's whole heap block (Phase 3 audit 2, G1; Rust's
+/// `std::sync::Weak`: "a Weak reference does prevent the allocation
+/// itself (the backing store) from being deallocated").
+static SOCKETS: IrqMutex<BTreeMap<u64, Weak<Socket>>> = IrqMutex::new(BTreeMap::new());
+
+/// How many sockets are registered (live), for the self-tests.
+pub fn registered() -> usize {
+    SOCKETS.lock().len()
+}
 
 /// Empties the queues of every socket whose compartment has no process
 /// left (ADR 0048). A socket can outlive its compartment's processes only
@@ -161,14 +176,14 @@ static SOCKETS: IrqMutex<Vec<Weak<Socket>>> = IrqMutex::new(Vec::new());
 /// loses its unread data. Called when a compartment is made, so every
 /// launch first clears what ended launches left.
 pub fn purge_ended() {
-    let ended: Vec<Arc<Socket>> = {
-        let mut all = SOCKETS.lock();
-        all.retain(|w| w.strong_count() > 0);
-        all.iter()
-            .filter_map(Weak::upgrade)
-            .filter(|s| s.owner.upgrade().is_none_or(|c| c.processes() == 0))
-            .collect()
-    };
+    // Upgraded under the registry's lock, filtered and dropped outside
+    // it: dropping the last reference to a socket runs its `Drop`, which
+    // takes the registry's lock.
+    let live: Vec<Arc<Socket>> = SOCKETS.lock().values().filter_map(Weak::upgrade).collect();
+    let ended: Vec<Arc<Socket>> = live
+        .into_iter()
+        .filter(|s| s.owner.upgrade().is_none_or(|c| c.processes() == 0))
+        .collect();
     for socket in ended {
         let (queue, embryos) = {
             let mut st = socket.state.lock();
@@ -338,7 +353,7 @@ impl Socket {
                 peercred: None,
             }),
         });
-        SOCKETS.lock().push(Arc::downgrade(&socket));
+        SOCKETS.lock().insert(socket.ino, Arc::downgrade(&socket));
         socket
     }
 
@@ -521,6 +536,7 @@ impl Drop for Socket {
             Conn::Listening { queue, .. } => drop(queue),
             Conn::Unconnected => {}
         }
+        SOCKETS.lock().remove(&self.ino);
         changed();
     }
 }
@@ -1935,9 +1951,13 @@ fn msghdr(at: u64) -> Result<MsgHdr, Errno> {
     })
 }
 
+/// `sysctl_optmem_max`'s default (Linux v6.12 `net/core/net_namespace.c`:
+/// `128 * 1024`).
+const OPTMEM_MAX: u64 = 128 * 1024;
+
 /// sendmsg(2) (`____sys_sendmsg`): the name (EINVAL, EFAULT); a control
-/// length past INT_MAX ENOBUFS; the control data copied in (EFAULT) and
-/// checked ([`ancillary`]); then the send.
+/// length of `optmem_max` or more ENOBUFS; the control data copied in
+/// (EFAULT) and checked ([`ancillary`]); then the send.
 pub fn sendmsg(p: &ProcessRef, fd: i32, msg: u64, flags: u32) -> SysResult {
     let s = socket_of(p, fd)?;
     let m = msghdr(msg)?;
@@ -1946,7 +1966,12 @@ pub fn sendmsg(p: &ProcessRef, fd: i32, msg: u64, flags: u32) -> SysResult {
     } else {
         None
     };
-    if m.controllen > i32::MAX as u64 {
+    // `sock_kmalloc` refuses a buffer not below `optmem_max` (128 KiB by
+    // default, `net/core/net_namespace.c`), ENOBUFS, before anything is
+    // read; this also covers Linux's first check, a length past INT_MAX.
+    // So the buffer below is never more than 128 KiB (Phase 3 audit 2,
+    // G4: it was up to 2 GiB, charged to no one).
+    if m.controllen >= OPTMEM_MAX {
         return Err(Errno::ENOBUFS);
     }
     let anc = if m.controllen > 0 {

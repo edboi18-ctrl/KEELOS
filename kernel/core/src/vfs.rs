@@ -32,7 +32,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::compartment::Quota;
+use crate::compartment::{Held, Quota};
 use crate::cpio;
 use crate::errno::Errno;
 
@@ -170,6 +170,10 @@ struct Node {
     /// Its link count when it was frozen, which `stat` reports: `links`
     /// also counts the private trees that name it.
     image_links: u32,
+    /// For a procfs snapshot ([`Fs::create_snapshot`]): its memory, charged
+    /// to the opener's compartment as kernel memory, until the node goes.
+    /// Its bytes are then not the tmpfs's.
+    kernel: Option<Arc<Held>>,
 }
 
 /// `include/uapi/linux/fcntl.h`: no more seals may be added.
@@ -374,6 +378,7 @@ impl Node {
             seals: F_SEAL_SEAL,
             frozen: false,
             image_links: 0,
+            kernel: None,
         }
     }
 }
@@ -895,11 +900,11 @@ impl Fs {
     }
 
     /// A file no directory names, holding `data`, already pinned once (by
-    /// the open file description the caller makes for it): a procfs
-    /// file's contents as of its open (ADR 0024). It goes when unpinned.
-    /// Its bytes count against the filesystem's cap (ENOSPC) but no
-    /// compartment's quota: a process holds at most its handle limit of
-    /// them, and each is a few kilobytes.
+    /// the open file description the caller makes for it): a memfd's
+    /// file, empty at first. It goes when unpinned. Its bytes count
+    /// against the filesystem's cap (ENOSPC), and against the quota of
+    /// the first compartment to grow it. procfs files use
+    /// [`Fs::create_snapshot`].
     pub fn create_detached(&mut self, data: Vec<u8>, permissions: u32) -> Result<Ino, Errno> {
         if self
             .bytes_used
@@ -920,6 +925,32 @@ impl Fs {
         self.next_ino += 1;
         self.nodes.insert(ino, node);
         Ok(ino)
+    }
+
+    /// A procfs file's contents as of its open (ADR 0024), in a file no
+    /// directory names, already pinned once, as [`Fs::create_detached`];
+    /// it goes when unpinned. Its memory is `held`, charged by the caller
+    /// to the opener's compartment as kernel memory (ADR 0048, Phase 3
+    /// audit 2, G3), so its bytes count against neither the tmpfs's cap
+    /// nor any quota: no compartment can fill the tmpfs every compartment
+    /// shares by opening procfs files. It cannot be written, as Linux's
+    /// procfs files without a write operation (`vfs_write`: EINVAL;
+    /// measured on Linux 6.18 for `/proc/self/stat`, `cmdline` and
+    /// `status`, as root); truncating it changes nothing, as there
+    /// (`notify_change` on procfs succeeds and the contents stay).
+    pub fn create_snapshot(&mut self, data: Vec<u8>, permissions: u32, held: Held) -> Ino {
+        let mut node = Node::new(
+            Contents::File(Arc::new(data)),
+            permissions,
+            None,
+            self.now(),
+        );
+        node.pins = 1;
+        node.kernel = Some(Arc::new(held));
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        self.nodes.insert(ino, node);
+        ino
     }
 
     /// A symbolic link's target (readlink(2)): EINVAL if `ino` is not one.
@@ -1178,7 +1209,9 @@ impl Fs {
         let Some(node) = self.nodes.remove(&ino) else {
             return;
         };
-        if let Contents::File(data) = &node.contents {
+        if let Contents::File(data) = &node.contents
+            && node.kernel.is_none()
+        {
             self.bytes_used = self.bytes_used.saturating_sub(data.len());
             if let Some(owner) = &node.owner {
                 owner.bytes.uncharge(node.charged);
@@ -1364,6 +1397,14 @@ impl Fs {
                 Kind::Directory => Errno::EISDIR,
                 _ => Errno::EINVAL,
             });
+        }
+        // A procfs snapshot: a write EINVAL, a truncation nothing.
+        if self.node(ino)?.kernel.is_some() {
+            return if grow_only {
+                Err(Errno::EINVAL)
+            } else {
+                Ok(())
+            };
         }
         let node = self.node_mut(ino)?;
         let Contents::File(file) = &mut node.contents else {
@@ -2854,5 +2895,31 @@ mod tests {
         fs.unpin(f);
         assert_eq!(fs.stat(f), Err(Errno::ENOENT));
         assert_eq!(fs.bytes_used(), 0);
+    }
+
+    #[test]
+    fn a_snapshot_is_kernel_memory_and_cannot_be_written() {
+        use crate::compartment::{Budget, KernelMemory};
+        let mut fs = Fs::new(64);
+        let frames = Arc::new(Budget::new(100));
+        let memory = Arc::new(KernelMemory::new(frames.clone()));
+        let held = memory.hold(100_000).unwrap();
+        let f = fs.create_snapshot(alloc::vec![7; 100_000], 0o444, held);
+        // Past the tmpfs's 64-byte cap, and none of it counted there.
+        assert_eq!(fs.bytes_used(), 0);
+        assert_eq!(frames.used(), 25);
+        assert_eq!(fs.write_as(f, 0, b"x", None), Err(Errno::EINVAL));
+        assert_eq!(fs.set_len_as(f, 0, None), Ok(()));
+        assert_eq!(fs.contents(f).unwrap().len(), 100_000, "unchanged");
+        // A memfd is still the tmpfs's.
+        let m = fs.create_detached(Vec::new(), 0o600).unwrap();
+        assert_eq!(fs.write_as(m, 0, b"abc", None), Ok(3));
+        assert_eq!(fs.bytes_used(), 3);
+        fs.unpin(f);
+        assert_eq!(
+            (fs.bytes_used(), frames.used()),
+            (3, 0),
+            "freed with the node"
+        );
     }
 }

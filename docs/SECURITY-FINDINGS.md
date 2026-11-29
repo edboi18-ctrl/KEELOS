@@ -18,7 +18,121 @@ audit (`docs/PHASE1-AUDIT-2.md`, A1), which reproduced it. F-0012 was
 found on 2026-11-28 while writing the escape suite (P3-S8, ADR 0047),
 and F-0013 and F-0014 the same day by the in-compartment fuzzer's CI
 runs. F-0015 is the Phase 3 audit's finding E1 (`docs/PHASE3-AUDIT.md`).
-F-0016 was found on 2026-11-29 while designing F-0015's fix.
+F-0016 was found on 2026-11-29 while designing F-0015's fix. F-0017 to
+F-0020 are the second Phase 3 audit's findings G1, G4, G2 and G3
+(`docs/PHASE3-AUDIT-2.md`).
+
+### F-0020: /proc snapshots were charged to no compartment
+
+Found 2026-11-29 by the second Phase 3 audit (G3), with a proof of
+concept. Children of a compartment limited to 8 MiB, started with a
+240 KB command line, held `/proc/self/cmdline` open about 1,100 times:
+the system lost 65,919 frames (257 MiB), and the tmpfs every compartment
+shares was left with 350 KiB.
+
+Cause. Opening a procfs file copies its contents into a detached tmpfs
+node (ADR 0024). Those bytes counted only against the tmpfs's
+system-wide cap, not against any compartment's quota or memory limit,
+on the assumption that each was a few kilobytes. `cmdline` is up to
+`exec::ARG_LIMIT` (256 KiB). Each process's own copy of its command
+line, made at exec and copied at every fork, was not counted either.
+
+Fix:
+- A snapshot is made with `Fs::create_snapshot`: its bytes and objects
+  are kernel memory charged to the opener's compartment (ADR 0048),
+  ENOMEM past its limit. They are not the tmpfs's, so no compartment
+  can fill the shared tmpfs this way. A snapshot cannot be written
+  (EINVAL, as Linux's procfs files without a write operation; open for
+  writing was already EACCES, ADR 0024), and truncating it changes
+  nothing.
+- A process's charge includes its command line and program path, at
+  spawn, fork and exec (exec charges the new one before its point of no
+  return).
+
+Regression test: `compartment.kernel_memory`'s `cmdline` mode, with the
+audit's loop and arguments, also checks that the shared tmpfs grew by
+at most 64 KiB and that the system tree can still be written. The
+system loses 1,173 frames and the tmpfs grows 0 bytes. With the old
+snapshots, it grows 262,588,444 bytes and loses 65,226 frames; with the
+snapshot's bytes uncharged, it loses 239,725. Host test:
+`a_snapshot_is_kernel_memory_and_cannot_be_written`.
+
+### F-0019: POSIX record locks were charged to no one
+
+Found 2026-11-29 by the second Phase 3 audit (G2), with a proof of
+concept. A compartment limited to 8 MiB took 1.2 million one-byte write
+locks on memfds and cost the system 12,001 frames (47 MiB). No lock was
+refused.
+
+Cause. Each lock is a record in its file's vector in one global table.
+Nothing counted the records or charged them, and the number of files a
+compartment can lock is bounded only by its descriptors.
+
+Fix (ADR 0048, amended): `keel_core::lock::Locks` counts each owner's
+records over every file. Before a change that adds a record, the kernel
+charges the owner's total, at 128 bytes a record, to the owner's
+compartment. A lock that does not fit is ENOLCK, as Linux answers when
+it cannot allocate a lock (`posix_lock_inode`, `fs/locks.c`). The charge
+shrinks as records go, and goes with the owner's last record or its exit.
+Linux does not charge these to the memory cgroup (`file_lock_cache` has
+no `SLAB_ACCOUNT`); Keel's memory limit promises to bound kernel memory
+(ADR 0048), so it does.
+
+Regression test: `compartment.kernel_memory`'s `locks` mode, with the
+audit's loop. It stops at 1,736 of 2,048 frames and costs the system 668.
+With the records charged nothing, it costs 11,825 and fails. Host test:
+`records_are_counted_and_growth_can_be_refused`.
+
+### F-0018: sendmsg allocated up to 2 GiB for control data
+
+Found 2026-11-29 by the second Phase 3 audit (G4), by reading the code.
+
+Cause. sendmsg refused only a `msg_controllen` past INT_MAX, then
+allocated a zeroed buffer of the caller's length before reading the
+control data into it. That buffer was charged to no one, and a large
+heap allocation takes its frames without respecting the reserve. Where
+they are not there, the allocation fails and the kernel panics (F-0011's
+failure mode).
+
+Fix. As Linux v6.12 (`____sys_sendmsg` in `net/socket.c`, whose
+`sock_kmalloc` in `net/core/sock.c` refuses a size not below
+`optmem_max`, 128 KiB by default in `net/core/net_namespace.c`): a
+length of 128 KiB or more is ENOBUFS before anything is allocated or
+read. Measured on Linux 6.18, as root and as nobody: with an unreadable
+address, 131,071 bytes are EFAULT and 131,072 and up ENOBUFS.
+
+Regression test: `user/tests/scmprobe` (under Linux, `host.scmprobe`,
+and on Keel, `exec.socket_messages`) checks both sides of the boundary
+and lengths up to `u64::MAX`. With the old check, Keel's run fails
+(exit 82: 131,072 bytes were EFAULT).
+
+### F-0017: a closed socket's memory stayed allocated
+
+Found 2026-11-29 by the second Phase 3 audit (G1), with a proof of
+concept. A compartment limited to 8 MiB made and closed 400,000 sockets
+and cost the system 51,397 frames (200 MiB). Those frames did not come
+back.
+
+Cause. ADR 0048's registry of sockets held a weak reference to each, and
+removed dead ones only when a compartment was made. A `Weak` keeps the
+`Arc`'s allocation (Rust's `std::sync::Weak`: "a Weak reference does
+prevent the allocation itself (the backing store) from being
+deallocated"). So a closed socket gave its charge back but kept its heap
+block, charged to no one. And the heap never gives a small size class's
+pages back, so even the purge returned almost nothing.
+
+Fix (ADR 0048, amended):
+- The registry is keyed by socket and each socket removes its own entry
+  when it drops.
+- The purge drops the sockets it looked at outside the registry's lock,
+  since a drop now takes it.
+- The table of descriptors in flight drops a compartment's entry when its
+  count reaches zero.
+
+Regression test: `compartment.kernel_memory`'s `churn` mode. Four
+children each make and close 20,000 socket pairs; the system may lose at
+most the limit and the margin. It loses 170 frames; without the removal
+on drop, 21,797.
 
 ### F-0016: a FIFO in a shared image was a channel between compartments
 

@@ -2,7 +2,9 @@
 //! compartment's programs can grow, in a compartment with a small memory
 //! limit. Keel only (it never ends by itself).
 //!
-//! `kmemhog MODE CHILDREN` forks CHILDREN children. Each fills one kind of
+//! `kmemhog MODE CHILDREN` forks CHILDREN children, then writes `/go`,
+//! which each waits for before it starts (so no child can fill the budget
+//! before its siblings are forked). Each fills one kind of
 //! object, MODE, until the kernel refuses (ENOMEM, or EMFILE when its
 //! descriptors run out), so each kind is tested on its own:
 //! - `stream1`, `stream4k`: Unix stream socket pairs, written 1 byte at a
@@ -13,8 +15,14 @@
 //! - `maps`: single-page mappings, alternately readable and not, so no two
 //!   merge, each a VMA of its own;
 //! - `procs`: forked processes, each sleeping;
-//! - `threads`: threads that spin;
-//! - `pty`: pty pairs, opened from `/dev/ptmx`.
+//! - `threads`: threads that sleep;
+//! - `churn`: stream socket pairs made and closed, 20,000 times, none
+//!   left alive (Phase 3 audit 2, G1);
+//! - `pty`: pty pairs, opened from `/dev/ptmx`;
+//! - `locks`: one-byte POSIX write locks at even offsets, so none merge,
+//!   1000 on each of up to 300 memfds (Phase 3 audit 2, G2);
+//! - `cmdline`: `/proc/self/cmdline` opened and held, run with long
+//!   arguments (Phase 3 audit 2, G3).
 //!
 //! Then it leaves a ring behind: a socket sent over itself and closed,
 //! which nothing but the kernel's purge of ended compartments can free.
@@ -33,6 +41,7 @@ const SOCK_NONBLOCK: u32 = 0o4000;
 const O_NONBLOCK: u64 = 0o4000;
 const EAGAIN: i64 = -11;
 const EPOLL_CTL_ADD: i32 = 1;
+const F_SETLK: u32 = 6;
 
 fn sleep_forever() -> ! {
     let mut req = [0u8; 16];
@@ -83,8 +92,26 @@ fn socketpair(ty: u32) -> Option<[i32; 2]> {
     (sys::socketpair(AF_UNIX, ty | SOCK_NONBLOCK, 0, &mut sv) == 0).then_some(sv)
 }
 
+/// Waits, polling, until `name` exists.
+fn wait_for(name: &core::ffi::CStr) {
+    loop {
+        let fd = sys::openat(AT_FDCWD, name, sys::O_RDONLY, 0);
+        if fd >= 0 {
+            sys::close(fd as i32);
+            return;
+        }
+        let mut req = [0u8; 16];
+        req[8..].copy_from_slice(&10_000_000u64.to_le_bytes());
+        sys::nanosleep(&req, None);
+    }
+}
+
 fn child(mode: &[u8], index: u8) -> ! {
     static PAGE: [u8; 4096] = [0x5a; 4096];
+    // Not before every sibling is forked: the first children could
+    // otherwise fill the budget before the parent forks the last, whose
+    // fork is then ENOMEM (seen in the `threads` mode under KVM).
+    wait_for(c"/go");
     let pipe = || {
         let mut p = [0i32; 2];
         (sys::pipe2(&mut p, Some(O_NONBLOCK)) == 0).then_some(p)
@@ -117,7 +144,39 @@ fn child(mode: &[u8], index: u8) -> ! {
                 break;
             }
         },
-        b"threads" => while sys::spawn_spinning_thread() > 0 {},
+        b"threads" => while sys::spawn_sleeping_thread() > 0 {},
+        b"churn" => {
+            for _ in 0..20_000u32 {
+                let Some(sv) = socketpair(SOCK_STREAM) else {
+                    break;
+                };
+                sys::close(sv[0]);
+                sys::close(sv[1]);
+            }
+        }
+        b"locks" => {
+            'files: for _ in 0..300 {
+                let fd = sys::memfd_create(c"m", 0);
+                if fd < 0 {
+                    break;
+                }
+                for j in 0..1000i64 {
+                    // struct flock: l_type F_WRLCK (1), l_whence SEEK_SET,
+                    // l_start, l_len 1 (Linux v6.12
+                    // `include/uapi/asm-generic/fcntl.h`).
+                    let mut fl = [0u8; 32];
+                    fl[0..2].copy_from_slice(&1i16.to_le_bytes());
+                    fl[8..16].copy_from_slice(&(2 * j).to_le_bytes());
+                    fl[16..24].copy_from_slice(&1i64.to_le_bytes());
+                    if sys::fcntl_lock(fd as i32, F_SETLK, &mut fl) != 0 {
+                        break 'files;
+                    }
+                }
+            }
+        }
+        // Run with long arguments (the harness gives two of 120,000
+        // bytes), so each snapshot is about 240 KB (Phase 3 audit 2, G3).
+        b"cmdline" => while sys::openat(AT_FDCWD, c"/proc/self/cmdline", sys::O_RDONLY, 0) >= 0 {},
         b"pty" => while sys::openat(AT_FDCWD, c"/dev/ptmx", sys::O_RDWR, 0) >= 0 {},
         _ => {
             // Epoll: 500 pipes (1000 descriptors) registered in as many
@@ -183,6 +242,7 @@ fn main(startup: &Startup) -> i32 {
             return 92;
         }
     }
+    touch(b"/go\0");
     // Wait for every child's file, polling: nothing here may sleep long
     // enough to look hung, and every wait is ended by the kernel's kill.
     let mut name = *b"/done-0\0";
@@ -191,16 +251,7 @@ fn main(startup: &Startup) -> i32 {
         let Ok(c) = core::ffi::CStr::from_bytes_until_nul(&name) else {
             return 93;
         };
-        loop {
-            let fd = sys::openat(AT_FDCWD, c, sys::O_RDONLY, 0);
-            if fd >= 0 {
-                sys::close(fd as i32);
-                break;
-            }
-            let mut req = [0u8; 16];
-            req[8..].copy_from_slice(&10_000_000u64.to_le_bytes());
-            sys::nanosleep(&req, None);
-        }
+        wait_for(c);
     }
     touch(b"/full\0");
     sleep_forever()

@@ -823,21 +823,59 @@ pub fn faccessat2(p: &ProcessRef, dirfd: i32, path: u64, mode: u32, flags: u32) 
 // ---------------------------------------------------------------------
 // Descriptor-level calls (P3-T8 second part, ADR 0023).
 
-/// Every POSIX record lock, and the queue F_SETLKW waits on.
-static LOCKS: IrqMutex<keel_core::lock::Locks> = IrqMutex::new(keel_core::lock::Locks::new());
+/// What one POSIX lock record is charged, to its owner's compartment
+/// (ADR 0048, Phase 3 audit 2, G2): its 40-byte `Lock` in its file's
+/// vector (which is rebuilt with one spare), and room for a file's own
+/// map entry and vector when it holds a single lock. Checked by
+/// `compartment.kernel_memory`'s `locks` mode.
+const LOCK_RECORD_BYTES: usize = 128;
+
+/// Every POSIX record lock, the memory each owner's records hold, and the
+/// queue F_SETLKW waits on.
+struct LockTable {
+    locks: keel_core::lock::Locks,
+    charges: alloc::collections::BTreeMap<u64, keel_core::compartment::Held>,
+}
+
+impl LockTable {
+    /// Sets `owner`'s charge to what its records hold now; a charge only
+    /// shrinks here, so it cannot fail.
+    fn settle(&mut self, owner: u64) {
+        let n = self.locks.held_by(owner);
+        if n == 0 {
+            self.charges.remove(&owner);
+        } else if let Some(held) = self.charges.get_mut(&owner) {
+            held.resize(n * LOCK_RECORD_BYTES);
+        }
+    }
+}
+
+static LOCKS: IrqMutex<LockTable> = IrqMutex::new(LockTable {
+    locks: keel_core::lock::Locks::new(),
+    charges: alloc::collections::BTreeMap::new(),
+});
 static LOCK_WAIT: keel_hal::sched::WaitQueue = keel_hal::sched::WaitQueue::new();
 
 /// Drops `owner`'s record locks on `file`, or on every file if None, and
 /// wakes F_SETLKW waiters if any went: a close of any descriptor of the
-/// file (`locks_remove_posix`), and a process's exit.
+/// file (`locks_remove_posix`), and a process's exit. Their charge goes
+/// with them; it is dropped outside the table's lock.
 pub fn release_locks(owner: u64, file: Option<Ino>) {
-    let released = {
-        let mut locks = LOCKS.lock();
+    let (released, charge) = {
+        let mut table = LOCKS.lock();
         match file {
-            Some(file) => locks.release(file, owner),
-            None => locks.release_owner(owner),
+            Some(file) => {
+                let released = table.locks.release(file, owner);
+                table.settle(owner);
+                (released, None)
+            }
+            None => {
+                let released = table.locks.release_owner(owner);
+                (released, table.charges.remove(&owner))
+            }
         }
     };
+    drop(charge);
     if released {
         LOCK_WAIT.wake_all();
     }
@@ -1040,7 +1078,10 @@ fn record_lock(p: &ProcessRef, fd: i32, cmd: u32, arg: u64) -> SysResult {
             F_WRLCK => true,
             _ => return Err(Errno::EINVAL),
         };
-        let found = LOCKS.lock().conflict(node, owner, start, end, exclusive);
+        let found = LOCKS
+            .lock()
+            .locks
+            .conflict(node, owner, start, end, exclusive);
         match found {
             None => raw[0..2].copy_from_slice(&F_UNLCK.to_le_bytes()),
             Some(l) => {
@@ -1081,7 +1122,26 @@ fn record_lock(p: &ProcessRef, fd: i32, cmd: u32, arg: u64) -> SysResult {
         pid,
         compartment,
     };
-    let attempt = || LOCKS.lock().set(node, who, start, end, request);
+    // The records are charged to the caller's compartment: a lock that
+    // would take it past its memory limit is ENOLCK (Phase 3 audit 2,
+    // G2).
+    let memory = p.lock().member.compartment().kernel_memory().clone();
+    let attempt = || {
+        let mut table = LOCKS.lock();
+        let LockTable { locks, charges } = &mut *table;
+        let result = locks.set(node, who, start, end, request, |records| {
+            let bytes = records * LOCK_RECORD_BYTES;
+            match charges.get_mut(&owner) {
+                Some(held) => held.resize(bytes),
+                None => memory
+                    .hold(bytes)
+                    .map(|h| charges.insert(owner, h))
+                    .is_some(),
+            }
+        });
+        table.settle(owner);
+        result
+    };
     let result = if cmd == F_SETLKW {
         let mut outcome = Err(Errno::EAGAIN);
         let done = LOCK_WAIT.wait_until(|| {

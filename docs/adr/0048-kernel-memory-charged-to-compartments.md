@@ -177,8 +177,10 @@ could still hold much more than its memory limit. Now charged too:
 
 ### keel-rt: a thread that spins
 
-`sys::spawn_spinning_thread` makes a thread with clone that runs only
-`pause; jmp` for ever, never Rust code, so the test can make threads
+`sys::spawn_spinning_thread` made a thread with clone that ran only
+`pause; jmp` for ever, never Rust code (since the second audit,
+`sys::spawn_sleeping_thread`, whose thread sleeps in poll instead; see
+below), so the test can make threads
 without a thread library. Its assembly and reasoning are in
 `user/keel-rt/src/sys.rs`:
 - the system-call convention, and clone's x86-64 argument order (Linux
@@ -208,6 +210,88 @@ Mutations, each caught by its mode:
 | a new process's structure and first thread not charged | `procs`: 5,197 frames lost |
 | VMAs not charged | `maps`: 11,056 frames lost |
 | pty pairs not charged | `pty`: the budget not filled (188 frames used) |
+
+## Amended: the second Phase 3 audit (G1, G5)
+
+`docs/PHASE3-AUDIT-2.md` re-checked this ADR. Two fixes here:
+
+- **G1, the registry (F-0017).** The registry of sockets held a `Weak`
+  for every socket ever made, pruned only by the purge. A `Weak` keeps
+  the allocation, so each closed socket's heap block stayed, charged to
+  no one: 200 MiB from 400,000 sockets in an 8 MiB compartment. Now:
+  - the registry is a map by inode number, and `Drop for Socket` removes
+    its entry;
+  - `purge_ended` upgrades under the registry's lock but filters and drops
+    outside it, since dropping the last reference runs that `Drop`;
+  - `INFLIGHT` removes a compartment's entry when its count reaches zero.
+- **The heap keeps small pages.** `hal::heap` never gives a small size
+  class's pages back to the frame allocator. So any uncharged kernel
+  allocation that peaks becomes a permanent loss to its size class. Every
+  object a compartment can multiply is now charged while it lives, so the
+  peak is bounded by the limit. What the heap keeps after it is reused for
+  later allocations of the same size (the modes below lose about the same
+  each time they run).
+- **G5, the `threads` mode.** About 120 threads that spun shared the
+  compartment's CPU share with the children still finishing, which then
+  took more than the 120-second window under TCG. They now sleep in
+  `poll(NULL, 0, -1)` (`sys::spawn_sleeping_thread`). They cost what a
+  spinning thread costs, and the mode now ends in seconds.
+- **G5's other cause, found after.** CI then timed out in the same mode
+  once more (run 179, first attempt; its rerun passed), with every thread
+  asleep. Reproduced locally (4 of 36 runs of the mode) and found in the
+  test, not the kernel: kmemhog's children started filling as soon as
+  they were forked, so in `threads` the first could fill the budget
+  before the parent forked the last. That fork was ENOMEM, the parent
+  exited with 92, and `/full` never came. Each child now waits for a
+  `/go` the parent writes once all are forked: 24 of 24 runs then
+  passed.
+
+- **G2, record locks (F-0019).** Each owner's POSIX lock records are
+  counted over every file (`Locks::held_by`) and charged to its
+  compartment at 128 bytes a record (`LOCK_RECORD_BYTES`): the 40-byte
+  record, its file's vector's spare, and a file's own map entry and
+  vector when it holds a single lock. A change that would add a record
+  past the limit is ENOLCK, as Linux's `posix_lock_inode` when an
+  allocation fails; one that does not add a record (a merge, an unlock
+  that splits nothing) is never refused. Not changed: `Locks::set` still
+  rebuilds its file's vector under the global lock, with interrupts
+  disabled. The audit measured 578 µs at 1,000 locks on one file under
+  TCG; the charge now bounds a compartment's records, and with them that
+  time.
+
+A tenth mode, `churn`: each of 4 children makes and closes 20,000 stream
+socket pairs, none left alive. It must fill no budget, and the system must
+lose at most the limit and the margin:
+
+| Mode | Budget used | Frames the system lost |
+| --- | --- | --- |
+| `churn` | 188 | 170 (21,797 with the registry entry kept) |
+| `threads` | 2041 | 2012 |
+
+- **G3, procfs snapshots (F-0020).** A snapshot's bytes and 512 bytes
+  for its node, map entry, open file and `Arc`s
+  (`SNAPSHOT_OBJECT_BYTES`) are charged to the opener's compartment
+  (`Fs::create_snapshot`), and are no longer the shared tmpfs's. A
+  process's own charge (`process_bytes`) now includes its command line
+  and program path, which fork copies.
+
+An eleventh, `locks`: the audit's loop, one-byte write locks at even
+offsets on up to 300 memfds a child.
+
+| Mode | Budget used | Frames the system lost |
+| --- | --- | --- |
+| `locks` | 1736 | 668 (11,825 with the records charged nothing) |
+
+A twelfth, `cmdline`: kmemhog is started with two arguments of 120,000
+bytes, and each child holds `/proc/self/cmdline` open until refused.
+Every mode now also checks that the shared tmpfs grew by at most 64 KiB
+and that a page can still be written in the system tree.
+
+| Mode | Budget used | Frames the system lost | Shared tmpfs growth |
+| --- | --- | --- | --- |
+| `cmdline` | 1417 | 1173 | 0 bytes |
+| with the old snapshots | 771 | 65,226 | 262,588,444 bytes |
+| with the snapshot's bytes uncharged | 1277 | 239,725 | 0 bytes |
 
 ## Not yet covered
 
