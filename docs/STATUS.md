@@ -301,7 +301,10 @@ escape suite alone. Its first two runs found F-0013 (a process forked
 during a compartment's SIGKILL survived it) and F-0014 (SIGKILL did not
 end a process waiting with no timeout), both fixed with regression
 tests. The third run (run 9, commit 2214775) passed all eight shards:
-security acceptance P3 item 4, eight hours with no panic and no escape.
+security acceptance P3 item 4, eight hours with no panic and no escape. After the Phase 3 audit's
+fixes (F-0015, kernel memory charged to compartments, ADR 0048; F-0016,
+FIFO pipes per compartment, ADR 0049) were merged to `main`, run 11 passed
+all eight shards again on the merge commit.
 
 ## Test results (local, QEMU 8.2.2 TCG, OVMF, Ubuntu 24.04)
 
