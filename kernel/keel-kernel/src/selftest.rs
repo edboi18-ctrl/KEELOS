@@ -2412,10 +2412,13 @@ fn phase3_kernel_memory(t: &mut Runner) {
     const PROGRAM: &[u8] = b"/test/kmemhog";
     const LIMIT: usize = 2048;
     const MARGIN: i64 = 2048;
-    const MODES: [&str; 11] = [
+    const MODES: [&str; 12] = [
         "stream1", "stream4k", "pipe", "dgram", "epoll", "maps", "procs", "threads", "pty",
-        "churn", "locks",
+        "churn", "locks", "cmdline",
     ];
+    // `cmdline` is run with two arguments of 120,000 bytes (one may be at
+    // most 128 KiB, MAX_ARG_STRLEN), which its children inherit.
+    let big = alloc::vec![b'a'; 120_000];
     let Ok(file) = fs::read_file(PROGRAM) else {
         t.check("compartment.kernel_memory", false, "reading kmemhog");
         return;
@@ -2446,8 +2449,10 @@ fn phase3_kernel_memory(t: &mut Runner) {
         let outside = frames_outside_heap;
         let before = outside();
         let free_before = memory::free_frames() as i64;
-        let args: [&[u8]; 3] = [PROGRAM, mode.as_bytes(), b"4"];
-        let started = keel_linux_abi::exec::load_in(c.root(), &file, PROGRAM, &args, &[])
+        let long: [&[u8]; 5] = [PROGRAM, mode.as_bytes(), b"4", &big, &big];
+        let args: &[&[u8]] = if mode == "cmdline" { &long } else { &long[..3] };
+        let tmpfs_before = fs::with(|f| Ok(f.bytes_used())).unwrap_or(0);
+        let started = keel_linux_abi::exec::load_in(c.root(), &file, PROGRAM, args, &[])
             .ok()
             .and_then(|loaded| process::spawn_in(&c, "kmemhog", &loaded).ok());
         let mut marker = root.clone();
@@ -2463,6 +2468,17 @@ fn phase3_kernel_memory(t: &mut Runner) {
         let used = c.memory().used();
         let kernel = c.kernel_memory().bytes();
         let lost = free_before - memory::free_frames() as i64;
+        // The tmpfs every compartment shares kept its room: what the
+        // compartment's files took (a few markers), and a page written
+        // in the system tree (Phase 3 audit 2, G3).
+        let tmpfs_grew = fs::with(|f| Ok(f.bytes_used())).unwrap_or(usize::MAX) - tmpfs_before;
+        let page = alloc::vec![0x5au8; 4096];
+        let system_writes = fs::with(|f| {
+            let room = f.create_file(keel_core::vfs::ROOT, b"kmem-room", 0o644)?;
+            let wrote = f.write_as(room, 0, &page, None);
+            f.unlink(keel_core::vfs::ROOT, b"kmem-room")?;
+            wrote
+        }) == Ok(4096);
         let other = run_test_program(b"/test/nap", &[b"/test/nap", b"1"]);
         process::kill_every(&c, |_| true);
         let start = time::monotonic_nanos();
@@ -2477,7 +2493,7 @@ fn phase3_kernel_memory(t: &mut Runner) {
         let back = outside() - before;
         // The measurements are the evidence (ADR 0048): always shown.
         kprintln!(
-            "  kernel memory, {mode}: full {full}; budget {used} of {LIMIT} frames, {kernel} bytes of kernel memory; {lost} frames lost to the system; other program {other:?}; {} processes left; after {after:?}; frames outside the heap {back:+}",
+            "  kernel memory, {mode}: full {full}; budget {used} of {LIMIT} frames, {kernel} bytes of kernel memory; {lost} frames lost to the system; tmpfs grew {tmpfs_grew} bytes, system tree writable {system_writes}; other program {other:?}; {} processes left; after {after:?}; frames outside the heap {back:+}",
             c.processes()
         );
         // The budget was filled at least a quarter (the pty pairs stop at
@@ -2489,6 +2505,8 @@ fn phase3_kernel_memory(t: &mut Runner) {
             && (least..=LIMIT).contains(&used)
             && lost <= LIMIT as i64 + MARGIN
             && other == Some((0, None))
+            && tmpfs_grew <= 64 * 1024
+            && system_writes
             && c.processes() == 0
             && after == (0, 0);
         if !ok {
@@ -2499,7 +2517,7 @@ fn phase3_kernel_memory(t: &mut Runner) {
     t.check(
         "compartment.kernel_memory",
         ok,
-        "socket queues (small and page-sized writes), pipes, datagrams, epoll registrations, mappings, processes, threads, pty pairs and record locks, each filled by 4 processes, count against their compartment's 8 MiB memory limit: the system loses at most that and a margin, another program still runs, and after a kill and the purge of ended compartments (socket rings included) every charge is back; making and closing 80,000 sockets loses no more than the margin",
+        "socket queues (small and page-sized writes), pipes, datagrams, epoll registrations, mappings, processes, threads, pty pairs, record locks and /proc snapshots, each filled by 4 processes, count against their compartment's 8 MiB memory limit: the system loses at most that and a margin, the shared tmpfs keeps its room, another program still runs, and after a kill and the purge of ended compartments (socket rings included) every charge is back; making and closing 80,000 sockets loses no more than the margin",
     );
     if !ok {
         kprintln!("  kernel memory: {failed:?}");

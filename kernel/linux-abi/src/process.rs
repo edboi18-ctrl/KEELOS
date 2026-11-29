@@ -275,23 +275,44 @@ use keel_core::compartment::Held;
 pub const THREAD_BYTES: usize = keel_hal::sched::STACK_PAGES as usize * 4096 + 4096;
 
 /// What a process takes in the kernel besides its threads and address
-/// space: its structure and the largest descriptor table `handles`
-/// allows, charged to its compartment (ADR 0048). The table is charged at
+/// space: its structure, the largest descriptor table `handles` allows,
+/// and its own copies of its command line and program path (`strings`
+/// bytes: up to `exec::ARG_LIMIT`, copied at every fork; Phase 3 audit 2,
+/// G3), charged to its compartment (ADR 0048). The table is charged at
 /// its limit, not as it grows, so a descriptor never fails for memory.
-pub fn process_bytes(handles: usize) -> usize {
+pub fn process_bytes(handles: usize, strings: usize) -> usize {
     core::mem::size_of::<Process>()
         + handles.min(HANDLE_LIMIT) * core::mem::size_of::<Option<Handle<Object>>>()
+        + strings
         + 1024
 }
 
-/// The charges a new process takes from `compartment`: its own and its
-/// first thread's. ENOMEM if they do not fit (fork(2): "ENOMEM fork()
-/// failed to allocate the necessary kernel structures because memory is
-/// tight").
-fn process_charges(compartment: &Arc<Compartment>) -> Result<(Held, Held), Errno> {
+/// The charge exec makes for the new program's process, before the point
+/// of no return (its command line and path are new); it replaces the old
+/// with [`Process::recharge`]. ENOMEM if it does not fit.
+pub fn exec_charge(p: &Arc<IrqMutex<Process>>, strings: usize) -> Result<Held, Errno> {
+    let compartment = p.lock().member.compartment().clone();
+    compartment
+        .kernel_memory()
+        .hold(process_bytes(compartment.limits().handles, strings))
+        .ok_or(Errno::ENOMEM)
+}
+
+impl Process {
+    /// Replaces the process's own charge (exec, with [`exec_charge`]'s).
+    pub fn recharge(&mut self, held: Held) {
+        self._held = held;
+    }
+}
+
+/// The charges a new process takes from `compartment`: its own (with
+/// `strings` bytes of command line and path) and its first thread's.
+/// ENOMEM if they do not fit (fork(2): "ENOMEM fork() failed to allocate
+/// the necessary kernel structures because memory is tight").
+fn process_charges(compartment: &Arc<Compartment>, strings: usize) -> Result<(Held, Held), Errno> {
     let memory = compartment.kernel_memory();
     let process = memory
-        .hold(process_bytes(compartment.limits().handles))
+        .hold(process_bytes(compartment.limits().handles, strings))
         .ok_or(Errno::ENOMEM)?;
     let thread = memory.hold(THREAD_BYTES).ok_or(Errno::ENOMEM)?;
     Ok((process, thread))
@@ -500,7 +521,7 @@ pub fn spawn_in_handles(
     // table, limit and all.
     handles.lower_limit(compartment.limits().handles)?;
     let member = compartment.admit()?;
-    let (held, kernel) = process_charges(compartment)?;
+    let (held, kernel) = process_charges(compartment, loaded.cmdline.len() + loaded.path.len())?;
     loaded
         .space
         .attach_budget(compartment.memory().clone())
@@ -660,7 +681,7 @@ fn fork_with(p: &Arc<IrqMutex<Process>>, frame: &TrapFrame, mode: Vfork) -> Resu
         )
     };
     let member = compartment.admit()?;
-    let (held, kernel) = process_charges(&compartment)?;
+    let (held, kernel) = process_charges(&compartment, cmdline.len() + exe.len())?;
     let child_space = if mode == Vfork::Share {
         // The same address space, already charged to the compartment.
         space

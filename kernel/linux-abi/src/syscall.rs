@@ -946,6 +946,7 @@ fn execve(p: &Arc<IrqMutex<Process>>, path: u64, argv: u64, envp: u64) -> SysRes
         .space
         .attach_budget(compartment.memory().clone())
         .map_err(|_| Errno::ENOMEM)?;
+    let held = process::exec_charge(p, loaded.cmdline.len() + exe_path.len())?;
 
     // No failure past this point: the old program is gone. Its other
     // threads end (Linux's de_thread); they leave as they exit.
@@ -956,6 +957,7 @@ fn execve(p: &Arc<IrqMutex<Process>>, path: u64, argv: u64, envp: u64) -> SysRes
         process.brk_start = loaded.brk_start;
         process.brk = loaded.brk_start;
         process.cmdline = loaded.cmdline.clone();
+        process.recharge(held);
         process.start_stack = loaded.rsp;
         if let Some(t) = process.threads.get_mut(&sched::current().0) {
             t.clear_child_tid = 0;
@@ -1489,6 +1491,11 @@ fn openat(p: &Arc<IrqMutex<Process>>, dirfd: i32, path: u64, flags: u64, mode: u
     Ok(fd as u64)
 }
 
+/// What a procfs snapshot takes besides its bytes: its node, its map
+/// entry, the open file description and the `Arc`s, with the allocator's
+/// headers. Checked by `compartment.kernel_memory`'s `cmdline` mode.
+const SNAPSHOT_OBJECT_BYTES: usize = 512;
+
 /// openat of a `/proc` path (ADR 0024): a procfs file as a snapshot in a
 /// detached, pinned tmpfs node; a directory to be listed, with an empty
 /// detached node in its place (ADR 0037); a followed `exe` link as the
@@ -1502,12 +1509,22 @@ fn open_proc(p: &Arc<IrqMutex<Process>>, hit: crate::procfs::Hit, flags: u64) ->
         crate::procfs::Hit::Node(node) if node.kind() == keel_core::procfs::Kind::Directory => {
             dir = Some(node);
             let perms = node.permissions();
-            (fs::with(|fs| fs.create_detached(Vec::new(), perms))?, None)
+            let held = process::kernel_hold(p, SNAPSHOT_OBJECT_BYTES)?;
+            (
+                fs::with(|fs| Ok(fs.create_snapshot(Vec::new(), perms, held)))?,
+                None,
+            )
         }
         crate::procfs::Hit::Node(node) => {
             let (data, comm) = crate::procfs::contents(p, node)?;
             let perms = node.permissions();
-            (fs::with(|fs| fs.create_detached(data, perms))?, comm)
+            // The copy is kernel memory, charged to the opener's
+            // compartment: ENOMEM past its limit (Phase 3 audit 2, G3).
+            let held = process::kernel_hold(p, data.len() + SNAPSHOT_OBJECT_BYTES)?;
+            (
+                fs::with(|fs| Ok(fs.create_snapshot(data, perms, held)))?,
+                comm,
+            )
         }
         crate::procfs::Hit::Real(ino) => {
             if write {

@@ -88,6 +88,12 @@ sysfs (`/sys/devices/system/cpu/...`), which P3-T9 does not cover.
      file (ADR 0022). So read, lseek and fstat work as on any file, and
      the snapshot goes at the last close. Linux makes the contents as
      they are read.
+   - **Charged (since the second Phase 3 audit, G3):** a snapshot's bytes
+     and its objects are kernel memory charged to the opener's
+     compartment (ADR 0048), ENOMEM past its limit, and do not count
+     against the tmpfs's cap or any quota (`Fs::create_snapshot`).
+     Before, they counted only against the cap every compartment shares,
+     which one compartment could fill.
    - **Writing:** only `comm` may be opened for writing. The others are
      EACCES: their mode is 0444, and Keel refuses writes there to root
      too.

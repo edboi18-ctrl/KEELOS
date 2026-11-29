@@ -18,7 +18,9 @@
 //!   left alive (Phase 3 audit 2, G1);
 //! - `pty`: pty pairs, opened from `/dev/ptmx`;
 //! - `locks`: one-byte POSIX write locks at even offsets, so none merge,
-//!   1000 on each of up to 300 memfds (Phase 3 audit 2, G2).
+//!   1000 on each of up to 300 memfds (Phase 3 audit 2, G2);
+//! - `cmdline`: `/proc/self/cmdline` opened and held, run with long
+//!   arguments (Phase 3 audit 2, G3).
 //!
 //! Then it leaves a ring behind: a socket sent over itself and closed,
 //! which nothing but the kernel's purge of ended compartments can free.
@@ -152,6 +154,9 @@ fn child(mode: &[u8], index: u8) -> ! {
                 }
             }
         }
+        // Run with long arguments (the harness gives two of 120,000
+        // bytes), so each snapshot is about 240 KB (Phase 3 audit 2, G3).
+        b"cmdline" => while sys::openat(AT_FDCWD, c"/proc/self/cmdline", sys::O_RDONLY, 0) >= 0 {},
         b"pty" => while sys::openat(AT_FDCWD, c"/dev/ptmx", sys::O_RDWR, 0) >= 0 {},
         _ => {
             // Epoll: 500 pipes (1000 descriptors) registered in as many

@@ -259,12 +259,30 @@ lose at most the limit and the margin:
 | `churn` | 188 | 170 (21,797 with the registry entry kept) |
 | `threads` | 2041 | 2012 |
 
+- **G3, procfs snapshots (F-0020).** A snapshot's bytes and 512 bytes
+  for its node, map entry, open file and `Arc`s
+  (`SNAPSHOT_OBJECT_BYTES`) are charged to the opener's compartment
+  (`Fs::create_snapshot`), and are no longer the shared tmpfs's. A
+  process's own charge (`process_bytes`) now includes its command line
+  and program path, which fork copies.
+
 An eleventh, `locks`: the audit's loop, one-byte write locks at even
 offsets on up to 300 memfds a child.
 
 | Mode | Budget used | Frames the system lost |
 | --- | --- | --- |
 | `locks` | 1736 | 668 (11,825 with the records charged nothing) |
+
+A twelfth, `cmdline`: kmemhog is started with two arguments of 120,000
+bytes, and each child holds `/proc/self/cmdline` open until refused.
+Every mode now also checks that the shared tmpfs grew by at most 64 KiB
+and that a page can still be written in the system tree.
+
+| Mode | Budget used | Frames the system lost | Shared tmpfs growth |
+| --- | --- | --- | --- |
+| `cmdline` | 1417 | 1173 | 0 bytes |
+| with the old snapshots | 771 | 65,226 | 262,588,444 bytes |
+| with the snapshot's bytes uncharged | 1277 | 239,725 | 0 bytes |
 
 ## Not yet covered
 

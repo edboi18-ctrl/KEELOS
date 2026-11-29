@@ -18,9 +18,44 @@ audit (`docs/PHASE1-AUDIT-2.md`, A1), which reproduced it. F-0012 was
 found on 2026-11-28 while writing the escape suite (P3-S8, ADR 0047),
 and F-0013 and F-0014 the same day by the in-compartment fuzzer's CI
 runs. F-0015 is the Phase 3 audit's finding E1 (`docs/PHASE3-AUDIT.md`).
-F-0016 was found on 2026-11-29 while designing F-0015's fix. F-0017,
-F-0018 and F-0019 are the second Phase 3 audit's findings G1, G4 and G2
+F-0016 was found on 2026-11-29 while designing F-0015's fix. F-0017 to
+F-0020 are the second Phase 3 audit's findings G1, G4, G2 and G3
 (`docs/PHASE3-AUDIT-2.md`).
+
+### F-0020: /proc snapshots were charged to no compartment
+
+Found 2026-11-29 by the second Phase 3 audit (G3), with a proof of
+concept. Children of a compartment limited to 8 MiB, started with a
+240 KB command line, held `/proc/self/cmdline` open about 1,100 times:
+the system lost 65,919 frames (257 MiB), and the tmpfs every compartment
+shares was left with 350 KiB.
+
+Cause. Opening a procfs file copies its contents into a detached tmpfs
+node (ADR 0024). Those bytes counted only against the tmpfs's
+system-wide cap, not against any compartment's quota or memory limit,
+on the assumption that each was a few kilobytes. `cmdline` is up to
+`exec::ARG_LIMIT` (256 KiB). Each process's own copy of its command
+line, made at exec and copied at every fork, was not counted either.
+
+Fix:
+- A snapshot is made with `Fs::create_snapshot`: its bytes and objects
+  are kernel memory charged to the opener's compartment (ADR 0048),
+  ENOMEM past its limit. They are not the tmpfs's, so no compartment
+  can fill the shared tmpfs this way. A snapshot cannot be written
+  (EINVAL, as Linux's procfs files without a write operation; open for
+  writing was already EACCES, ADR 0024), and truncating it changes
+  nothing.
+- A process's charge includes its command line and program path, at
+  spawn, fork and exec (exec charges the new one before its point of no
+  return).
+
+Regression test: `compartment.kernel_memory`'s `cmdline` mode, with the
+audit's loop and arguments, also checks that the shared tmpfs grew by
+at most 64 KiB and that the system tree can still be written. The
+system loses 1,173 frames and the tmpfs grows 0 bytes. With the old
+snapshots, it grows 262,588,444 bytes and loses 65,226 frames; with the
+snapshot's bytes uncharged, it loses 239,725. Host test:
+`a_snapshot_is_kernel_memory_and_cannot_be_written`.
 
 ### F-0019: POSIX record locks were charged to no one
 
