@@ -230,6 +230,7 @@ pub fn run(phase: u32, scenario: Scenario) -> bool {
             phase3_kill_during_fork(&mut runner);
             phase3_kill_waiting(&mut runner);
             phase3_kernel_memory(&mut runner);
+            phase3_fifo_per_compartment(&mut runner);
         }
         (1, Scenario::DoubleFault) => {
             ACTIVE_SCENARIO.store(Scenario::DoubleFault as u8, Ordering::Relaxed);
@@ -2178,6 +2179,7 @@ fn phase3(t: &mut Runner) {
     phase3_kill_during_fork(t);
     phase3_kill_waiting(t);
     phase3_kernel_memory(t);
+    phase3_fifo_per_compartment(t);
     const THREAD_PROBE: &[u8] = b"/test/threadprobe";
     let status = run_test_program(THREAD_PROBE, &[THREAD_PROBE]);
     t.check(
@@ -2497,6 +2499,80 @@ fn phase3_kernel_memory(t: &mut Runner) {
     );
     if !ok {
         kprintln!("  kernel memory: {failed:?}");
+    }
+}
+
+/// ADR 0049 regression: a FIFO in a read-only image is shared, as a node,
+/// by every private tree laid over it (ADR 0046). Its pipe must not be:
+/// compartment A holds the FIFO open with bytes in it, and compartment B,
+/// over the same image, opens the same node and finds a pipe of its own,
+/// empty and with no writer, which works within B.
+fn phase3_fifo_per_compartment(t: &mut Runner) {
+    use keel_core::vfs::ROOT;
+    use keel_linux_abi::{compartment, fs, process};
+    const PROGRAM: &[u8] = b"/test/fifopeer";
+    let made = fs::with(|f| {
+        let image = f.create_dir(ROOT, b"fifo-img", 0o755)?;
+        f.create_fifo_as(image, b"fifo", 0o666, None)?;
+        f.freeze(image)?;
+        let comp = f.lookup(ROOT, ROOT, b"/comp")?;
+        for name in [&b"fifo-a"[..], b"fifo-b"] {
+            let tree = f.create_dir(comp, name, 0o755)?;
+            f.layer(tree, image, None)?;
+        }
+        Ok(())
+    });
+    let limits = keel_core::compartment::Limits {
+        processes: 4,
+        ..keel_core::compartment::Limits::UNLIMITED
+    };
+    let (Ok(()), Ok(a), Ok(b), Ok(file)) = (
+        made,
+        compartment::create(b"/comp/fifo-a", limits),
+        compartment::create(b"/comp/fifo-b", limits),
+        fs::read_file(PROGRAM),
+    ) else {
+        t.check("compartment.fifo_per_compartment", false, "setting up");
+        return;
+    };
+    let start = |c: &alloc::sync::Arc<keel_core::compartment::Compartment>, mode: &[u8]| {
+        keel_linux_abi::exec::load_in(c.root(), &file, PROGRAM, &[PROGRAM, mode], &[])
+            .ok()
+            .and_then(|loaded| process::spawn_in(c, "fifopeer", &loaded).ok())
+    };
+    let holder = start(&a, b"hold");
+    let wrote = holder.is_some()
+        && (0..3000).any(|_| {
+            let found = fs::lookup(b"/comp/fifo-a/wrote").is_ok();
+            if !found {
+                sched::sleep_ms(10);
+            }
+            found
+        });
+    let peek = if wrote {
+        start(&b, b"peek").map(|s| {
+            join(s.thread);
+            sched::exit_status(s.thread)
+        })
+    } else {
+        None
+    };
+    let _ = fs::with(|f| {
+        let dir = f.lookup(ROOT, ROOT, b"/comp/fifo-a")?;
+        f.create_file(dir, b"stop", 0o644)
+    });
+    let held = holder.map(|s| {
+        join(s.thread);
+        sched::exit_status(s.thread)
+    });
+    let ok = wrote && peek == Some(Some((0, None))) && held == Some(Some((0, None)));
+    t.check(
+        "compartment.fifo_per_compartment",
+        ok,
+        "a FIFO in a read-only image two compartments share gives each its own pipe: one holding it open with bytes in it is not seen by the other, whose own FIFO works",
+    );
+    if !ok {
+        kprintln!("  fifo: wrote {wrote}; peek {peek:?}; holder {held:?}");
     }
 }
 

@@ -18,6 +18,28 @@ audit (`docs/PHASE1-AUDIT-2.md`, A1), which reproduced it. F-0012 was
 found on 2026-11-28 while writing the escape suite (P3-S8, ADR 0047),
 and F-0013 and F-0014 the same day by the in-compartment fuzzer's CI
 runs. F-0015 is the Phase 3 audit's finding E1 (`docs/PHASE3-AUDIT.md`).
+F-0016 was found on 2026-11-29 while designing F-0015's fix.
+
+### F-0016: a FIFO in a shared image was a channel between compartments
+
+Found 2026-11-29 by reading `fs.freeze` and `fs.layer` while designing
+ADR 0048, and confirmed: compartment B read the bytes compartment A wrote
+into the same FIFO.
+
+Cause. A read-only image's nodes are shared by every private tree laid
+over it (ADR 0046), and a FIFO's pipe was kept by node (ADR 0035). Two
+compartments over an image holding a FIFO therefore opened one pipe. Only
+whoever prepared the image could put the FIFO there, but nothing else lets
+two compartments communicate (SR-2).
+
+Fix (ADR 0049): a FIFO's pipe is kept by compartment and node. Within a
+compartment a FIFO behaves as on Linux; two compartments never share its
+pipe.
+
+Regression test: `compartment.fifo_per_compartment`. A holds an image's
+FIFO open with "secret" in it; B, over the same image, reads end of file
+and has a working FIFO of its own. With the pipe kept by node alone, B
+reads A's 6 bytes.
 
 ### F-0015: kernel memory a compartment's programs held was charged to no one
 

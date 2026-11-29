@@ -107,3 +107,9 @@ The rules are Linux v6.12's:
   rules, including the ones that block.
 - Pipe ends can now be both directions at once. Any later object built
   on `PipeEnd` must look at `read` and `write`, not one flag.
+
+## Amended
+
+Since ADR 0049 (F-0016) a FIFO's pipe is kept by compartment and node, so
+two compartments that reach one FIFO node, through a shared image, never
+share its pipe.

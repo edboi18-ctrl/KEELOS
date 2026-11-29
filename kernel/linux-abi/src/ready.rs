@@ -88,10 +88,18 @@ impl Drop for PipeEnd {
     }
 }
 
-/// Each FIFO's pipe while it is open (`inode->i_pipe`), by node. The pipe
-/// goes, its data with it, when its last open file description does
-/// (`put_pipe_info`), so the map holds it weakly.
-static FIFOS: IrqMutex<alloc::collections::BTreeMap<Ino, alloc::sync::Weak<IrqMutex<Pipe>>>> =
+/// Each FIFO's pipe while it is open (`inode->i_pipe`), by compartment and
+/// node. The pipe goes, its data with it, when its last open file
+/// description does (`put_pipe_info`), so the map holds it weakly.
+///
+/// By compartment as well as node: one FIFO node can be in two
+/// compartments' trees, a read-only image's being shared by every private
+/// tree laid over it (ADR 0046), and one pipe there would be a channel
+/// between them (ADR 0049). Processes of one compartment share a FIFO's
+/// pipe as on Linux; two compartments never do, nor a compartment and the
+/// system compartment opening the same node.
+type FifoKey = (u32, Ino);
+static FIFOS: IrqMutex<alloc::collections::BTreeMap<FifoKey, alloc::sync::Weak<IrqMutex<Pipe>>>> =
     IrqMutex::new(alloc::collections::BTreeMap::new());
 
 /// `fifo_open` (fs/pipe.c, ADR 0035): opens FIFO `node`, which the caller
@@ -109,14 +117,15 @@ pub fn open_fifo(p: &ProcessRef, node: Ino, flags: u64) -> Result<Object, Errno>
     // A FIFO's pipe is made by its first opener, and charged to that
     // compartment (ADR 0048); unused if the pipe is there already.
     let held = crate::process::kernel_hold(p, PIPE_OBJECT_BYTES)?;
+    let key = (p.lock().member.compartment().id(), node);
     let pipe = {
         let mut fifos = FIFOS.lock();
         fifos.retain(|_, w| w.strong_count() > 0);
-        match fifos.get(&node).and_then(alloc::sync::Weak::upgrade) {
+        match fifos.get(&key).and_then(alloc::sync::Weak::upgrade) {
             Some(pipe) => pipe,
             None => {
                 let pipe = Arc::new(IrqMutex::new(Pipe::fifo().charged(held)));
-                fifos.insert(node, Arc::downgrade(&pipe));
+                fifos.insert(key, Arc::downgrade(&pipe));
                 pipe
             }
         }
