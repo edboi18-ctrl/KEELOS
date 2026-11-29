@@ -37,9 +37,15 @@ This file is a work list in the same form as the earlier audits.
   timeout. The escape suite itself (`sec.escape_*`),
   `compartment.kill_during_fork`, `compartment.kill_waiting` and
   `compartment.fifo_per_compartment` passed.
-- `--phase 3 --scenario busybox_testsuite`, `conformance`, `release`:
-  still running when this file was first committed. Their results are
-  added in the next commit.
+- `--phase 3 --scenario busybox_testsuite`: passed.
+  - BusyBox 1.37.0's suite: 896 pass, 27 fail, 12 skipped, 1 untested,
+    in 1680 s.
+  - Every test that `fixtures/busybox/keel-expected.txt` lists passed.
+  - The counts are the same as in the first Phase 3 audit.
+- `--phase 3 --scenario conformance`: passed. All 42 programs match
+  Linux, and every process and frame outside the heap came back.
+- `--phase 3 --scenario release`: passed (`sr21.release_kernel`,
+  `sr21.release_ignores_options`).
 - CI: run 46283401278 on `main` at `f187514` passed. Run 46232164906 on
   `dc21387` failed on G5.
 - Proofs of concept for G1, G2 and G3: three extra modes of
