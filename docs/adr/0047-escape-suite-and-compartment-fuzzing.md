@@ -292,6 +292,9 @@ waits now stop on `signal::should_stop`, which includes an exit request.
   That is eight hours of in-compartment fuzzing in parallel shards with
   distinct seeds, with no kernel panic and no escape: security
   acceptance P3 item 4.
+- **On `main`** (security.yml run 11, merge commit dc21387, 2026-11-29),
+  with the Phase 3 audit's fixes (F-0015, F-0016): the escape suite and
+  all eight 60-minute shards passed again.
 - **Mutations,** each run through the escape scenario (the fuzzer's
   through `cargo xtask fuzz`), each caught:
 
