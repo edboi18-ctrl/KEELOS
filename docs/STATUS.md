@@ -312,6 +312,8 @@ limit (G1 to G3) and five smaller items. Fixed so far:
 - G1 (F-0017): closed sockets kept their heap blocks through the
   registry's weak references; the `churn` mode of
   `compartment.kernel_memory` covers it.
+- G2 (F-0019): POSIX record locks are charged to their owner's
+  compartment, ENOLCK past its limit; the `locks` mode covers it.
 - G4 (F-0018): sendmsg's control data is capped at `optmem_max` (128
   KiB), ENOBUFS beyond, as Linux.
 - G5: the `threads` mode's threads sleep instead of spinning, so it no

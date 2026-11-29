@@ -16,7 +16,9 @@
 //! - `threads`: threads that sleep;
 //! - `churn`: stream socket pairs made and closed, 20,000 times, none
 //!   left alive (Phase 3 audit 2, G1);
-//! - `pty`: pty pairs, opened from `/dev/ptmx`.
+//! - `pty`: pty pairs, opened from `/dev/ptmx`;
+//! - `locks`: one-byte POSIX write locks at even offsets, so none merge,
+//!   1000 on each of up to 300 memfds (Phase 3 audit 2, G2).
 //!
 //! Then it leaves a ring behind: a socket sent over itself and closed,
 //! which nothing but the kernel's purge of ended compartments can free.
@@ -35,6 +37,7 @@ const SOCK_NONBLOCK: u32 = 0o4000;
 const O_NONBLOCK: u64 = 0o4000;
 const EAGAIN: i64 = -11;
 const EPOLL_CTL_ADD: i32 = 1;
+const F_SETLK: u32 = 6;
 
 fn sleep_forever() -> ! {
     let mut req = [0u8; 16];
@@ -127,6 +130,26 @@ fn child(mode: &[u8], index: u8) -> ! {
                 };
                 sys::close(sv[0]);
                 sys::close(sv[1]);
+            }
+        }
+        b"locks" => {
+            'files: for _ in 0..300 {
+                let fd = sys::memfd_create(c"m", 0);
+                if fd < 0 {
+                    break;
+                }
+                for j in 0..1000i64 {
+                    // struct flock: l_type F_WRLCK (1), l_whence SEEK_SET,
+                    // l_start, l_len 1 (Linux v6.12
+                    // `include/uapi/asm-generic/fcntl.h`).
+                    let mut fl = [0u8; 32];
+                    fl[0..2].copy_from_slice(&1i16.to_le_bytes());
+                    fl[8..16].copy_from_slice(&(2 * j).to_le_bytes());
+                    fl[16..24].copy_from_slice(&1i64.to_le_bytes());
+                    if sys::fcntl_lock(fd as i32, F_SETLK, &mut fl) != 0 {
+                        break 'files;
+                    }
+                }
             }
         }
         b"pty" => while sys::openat(AT_FDCWD, c"/dev/ptmx", sys::O_RDWR, 0) >= 0 {},

@@ -2412,8 +2412,9 @@ fn phase3_kernel_memory(t: &mut Runner) {
     const PROGRAM: &[u8] = b"/test/kmemhog";
     const LIMIT: usize = 2048;
     const MARGIN: i64 = 2048;
-    const MODES: [&str; 10] = [
-        "stream1", "stream4k", "pipe", "dgram", "epoll", "maps", "procs", "threads", "pty", "churn",
+    const MODES: [&str; 11] = [
+        "stream1", "stream4k", "pipe", "dgram", "epoll", "maps", "procs", "threads", "pty",
+        "churn", "locks",
     ];
     let Ok(file) = fs::read_file(PROGRAM) else {
         t.check("compartment.kernel_memory", false, "reading kmemhog");
@@ -2498,7 +2499,7 @@ fn phase3_kernel_memory(t: &mut Runner) {
     t.check(
         "compartment.kernel_memory",
         ok,
-        "socket queues (small and page-sized writes), pipes, datagrams, epoll registrations, mappings, processes, threads and pty pairs, each filled by 4 processes, count against their compartment's 8 MiB memory limit: the system loses at most that and a margin, another program still runs, and after a kill and the purge of ended compartments (socket rings included) every charge is back; making and closing 80,000 sockets loses no more than the margin",
+        "socket queues (small and page-sized writes), pipes, datagrams, epoll registrations, mappings, processes, threads, pty pairs and record locks, each filled by 4 processes, count against their compartment's 8 MiB memory limit: the system loses at most that and a margin, another program still runs, and after a kill and the purge of ended compartments (socket rings included) every charge is back; making and closing 80,000 sockets loses no more than the margin",
     );
     if !ok {
         kprintln!("  kernel memory: {failed:?}");

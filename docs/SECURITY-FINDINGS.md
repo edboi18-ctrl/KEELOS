@@ -18,9 +18,35 @@ audit (`docs/PHASE1-AUDIT-2.md`, A1), which reproduced it. F-0012 was
 found on 2026-11-28 while writing the escape suite (P3-S8, ADR 0047),
 and F-0013 and F-0014 the same day by the in-compartment fuzzer's CI
 runs. F-0015 is the Phase 3 audit's finding E1 (`docs/PHASE3-AUDIT.md`).
-F-0016 was found on 2026-11-29 while designing F-0015's fix. F-0017 and
-F-0018 are the second Phase 3 audit's findings G1 and G4
+F-0016 was found on 2026-11-29 while designing F-0015's fix. F-0017,
+F-0018 and F-0019 are the second Phase 3 audit's findings G1, G4 and G2
 (`docs/PHASE3-AUDIT-2.md`).
+
+### F-0019: POSIX record locks were charged to no one
+
+Found 2026-11-29 by the second Phase 3 audit (G2), with a proof of
+concept. A compartment limited to 8 MiB took 1.2 million one-byte write
+locks on memfds and cost the system 12,001 frames (47 MiB). No lock was
+refused.
+
+Cause. Each lock is a record in its file's vector in one global table.
+Nothing counted the records or charged them, and the number of files a
+compartment can lock is bounded only by its descriptors.
+
+Fix (ADR 0048, amended): `keel_core::lock::Locks` counts each owner's
+records over every file. Before a change that adds a record, the kernel
+charges the owner's total, at 128 bytes a record, to the owner's
+compartment. A lock that does not fit is ENOLCK, as Linux answers when
+it cannot allocate a lock (`posix_lock_inode`, `fs/locks.c`). The charge
+shrinks as records go, and goes with the owner's last record or its exit.
+Linux does not charge these to the memory cgroup (`file_lock_cache` has
+no `SLAB_ACCOUNT`); Keel's memory limit promises to bound kernel memory
+(ADR 0048), so it does.
+
+Regression test: `compartment.kernel_memory`'s `locks` mode, with the
+audit's loop. It stops at 1,736 of 2,048 frames and costs the system 668.
+With the records charged nothing, it costs 11,825 and fails. Host test:
+`records_are_counted_and_growth_can_be_refused`.
 
 ### F-0018: sendmsg allocated up to 2 GiB for control data
 

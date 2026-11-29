@@ -237,6 +237,19 @@ Mutations, each caught by its mode:
   `poll(NULL, 0, -1)` (`sys::spawn_sleeping_thread`). They cost what a
   spinning thread costs, and the mode now ends in seconds.
 
+- **G2, record locks (F-0019).** Each owner's POSIX lock records are
+  counted over every file (`Locks::held_by`) and charged to its
+  compartment at 128 bytes a record (`LOCK_RECORD_BYTES`): the 40-byte
+  record, its file's vector's spare, and a file's own map entry and
+  vector when it holds a single lock. A change that would add a record
+  past the limit is ENOLCK, as Linux's `posix_lock_inode` when an
+  allocation fails; one that does not add a record (a merge, an unlock
+  that splits nothing) is never refused. Not changed: `Locks::set` still
+  rebuilds its file's vector under the global lock, with interrupts
+  disabled. The audit measured 578 µs at 1,000 locks on one file under
+  TCG; the charge now bounds a compartment's records, and with them that
+  time.
+
 A tenth mode, `churn`: each of 4 children makes and closes 20,000 stream
 socket pairs, none left alive. It must fill no budget, and the system must
 lose at most the limit and the margin:
@@ -245,6 +258,13 @@ lose at most the limit and the margin:
 | --- | --- | --- |
 | `churn` | 188 | 170 (21,797 with the registry entry kept) |
 | `threads` | 2041 | 2012 |
+
+An eleventh, `locks`: the audit's loop, one-byte write locks at even
+offsets on up to 300 memfds a child.
+
+| Mode | Budget used | Frames the system lost |
+| --- | --- | --- |
+| `locks` | 1736 | 668 (11,825 with the records charged nothing) |
 
 ## Not yet covered
 

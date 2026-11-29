@@ -56,16 +56,34 @@ pub enum Request {
     Unlock,
 }
 
-/// Every file's locks, by file (an inode number).
+/// Every file's locks, by file (an inode number), and how many each owner
+/// holds, so the kernel can charge them (Phase 3 audit 2, G2).
 #[derive(Debug, Default)]
 pub struct Locks {
     files: BTreeMap<u64, Vec<Lock>>,
+    held: BTreeMap<u64, usize>,
 }
 
 impl Locks {
     pub const fn new() -> Self {
         Locks {
             files: BTreeMap::new(),
+            held: BTreeMap::new(),
+        }
+    }
+
+    /// How many lock records `owner` holds, over every file.
+    pub fn held_by(&self, owner: u64) -> usize {
+        self.held.get(&owner).copied().unwrap_or(0)
+    }
+
+    /// Changes `owner`'s count by what one file's change did.
+    fn count(&mut self, owner: u64, before: usize, after: usize) {
+        let n = self.held_by(owner) - before + after;
+        if n == 0 {
+            self.held.remove(&owner);
+        } else {
+            self.held.insert(owner, n);
         }
     }
 
@@ -89,8 +107,12 @@ impl Locks {
     }
 
     /// F_SETLK: takes, changes or drops `owner`'s lock on `start..=end`.
-    /// EAGAIN if another owner's lock conflicts (nothing changes then). An
-    /// unlock always succeeds.
+    /// EAGAIN if another owner's lock conflicts. Then `room` is asked
+    /// whether the owner may hold the number of records it would hold
+    /// after the change, over every file; if not, ENOLCK, as Linux when a
+    /// lock cannot be allocated (`posix_lock_inode`). Nothing changes on
+    /// either error. Only a change that adds a record can be refused:
+    /// `room` is not asked otherwise.
     pub fn set(
         &mut self,
         file: u64,
@@ -98,6 +120,7 @@ impl Locks {
         start: i64,
         end: i64,
         request: Request,
+        room: impl FnOnce(usize) -> bool,
     ) -> Result<(), Errno> {
         let Owner {
             id: owner,
@@ -114,11 +137,13 @@ impl Locks {
         {
             return Err(Errno::EAGAIN);
         }
-        let locks = self.files.entry(file).or_default();
+        let empty = Vec::new();
+        let locks = self.files.get(&file).unwrap_or(&empty);
+        let before = locks.iter().filter(|l| l.owner == owner).count();
         // Cut the owner's locks out of the range, keeping what lies on
         // either side.
         let mut kept = Vec::with_capacity(locks.len() + 1);
-        for l in locks.drain(..) {
+        for &l in locks {
             if l.owner != owner || !l.overlaps(start, end) {
                 kept.push(l);
                 continue;
@@ -160,11 +185,16 @@ impl Locks {
             });
         }
         kept.sort_by_key(|l| (l.start, l.owner));
+        let after = kept.iter().filter(|l| l.owner == owner).count();
+        if after > before && !room(self.held_by(owner) - before + after) {
+            return Err(Errno::ENOLCK);
+        }
         if kept.is_empty() {
             self.files.remove(&file);
         } else {
-            *locks = kept;
+            self.files.insert(file, kept);
         }
+        self.count(owner, before, after);
         Ok(())
     }
 
@@ -177,11 +207,14 @@ impl Locks {
         };
         let before = locks.len();
         locks.retain(|l| l.owner != owner);
-        let released = locks.len() != before;
+        let gone = before - locks.len();
         if locks.is_empty() {
             self.files.remove(&file);
         }
-        released
+        if gone > 0 {
+            self.count(owner, gone, 0);
+        }
+        gone > 0
     }
 
     /// Drops every lock `owner` holds (it has exited).
@@ -193,6 +226,7 @@ impl Locks {
             released |= locks.len() != before;
             !locks.is_empty()
         });
+        self.held.remove(&owner);
         released
     }
 
@@ -245,7 +279,7 @@ mod tests {
             pid: owner as u32,
             compartment: 0,
         };
-        l.set(1, who, start, end, r)
+        l.set(1, who, start, end, r, |_| true)
     }
 
     fn spans(l: &Locks) -> Vec<(u64, i64, i64, bool)> {
@@ -317,13 +351,54 @@ mod tests {
             pid: 1,
             compartment: 0,
         };
-        l.set(2, who, 0, 9, Request::Exclusive).unwrap();
+        l.set(2, who, 0, 9, Request::Exclusive, |_| true).unwrap();
         set(&mut l, 2, 10, 19, Request::Exclusive).unwrap();
         assert!(l.release(1, 1));
         assert!(!l.release(1, 1));
         assert_eq!(spans(&l), [(2, 10, 19, true)]);
         assert!(l.release_owner(1));
         assert_eq!(l.files(), 1);
+        assert_eq!((l.held_by(1), l.held_by(2)), (0, 1));
+    }
+
+    #[test]
+    fn records_are_counted_and_growth_can_be_refused() {
+        let mut l = Locks::new();
+        let who = |id| Owner {
+            id,
+            pid: id as u32,
+            compartment: 0,
+        };
+        // Two records on file 1, one on file 2.
+        set(&mut l, 1, 0, 9, Request::Exclusive).unwrap();
+        set(&mut l, 1, 20, 29, Request::Exclusive).unwrap();
+        l.set(2, who(1), 0, 0, Request::Shared, |_| true).unwrap();
+        assert_eq!(l.held_by(1), 3);
+        // A split would make 4: refused, with ENOLCK and nothing changed;
+        // `room` is asked for the total after the change.
+        let mut asked = None;
+        let refused = l.set(1, who(1), 4, 5, Request::Unlock, |n| {
+            asked = Some(n);
+            false
+        });
+        assert_eq!((refused, asked), (Err(Errno::ENOLCK), Some(4)));
+        assert_eq!(spans(&l), [(1, 0, 9, true), (1, 20, 29, true)]);
+        assert_eq!(l.held_by(1), 3);
+        // A merge (3 records to 2 over both files) is never asked.
+        l.set(1, who(1), 10, 19, Request::Exclusive, |_| panic!("asked"))
+            .unwrap();
+        assert_eq!(l.held_by(1), 2);
+        // A conflict is EAGAIN before `room` is asked.
+        assert_eq!(
+            l.set(1, who(2), 0, 0, Request::Shared, |_| panic!("asked")),
+            Err(Errno::EAGAIN)
+        );
+        // Closing a file and exiting give the counts back.
+        assert!(l.release(2, 1));
+        assert_eq!(l.held_by(1), 1);
+        set(&mut l, 2, 50, 50, Request::Shared).unwrap();
+        assert!(l.release_owner(1));
+        assert_eq!((l.held_by(1), l.held_by(2)), (0, 1));
     }
 
     #[test]
