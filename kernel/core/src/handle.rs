@@ -51,6 +51,28 @@ impl Rights {
     pub const TRANSFER: Rights = Rights(1 << 11);
     pub const SIGNAL: Rights = Rights(1 << 12);
     pub const WAIT: Rights = Rights(1 << 13);
+    /// Add grants to a compartment (P3-S2, ADR 0040).
+    pub const GRANT: Rights = Rights(1 << 14);
+    /// On a factory: open the audit log (ADR 0045). Only the root factory
+    /// has it.
+    pub const AUDIT: Rights = Rights(1 << 15);
+
+    /// Every right there is.
+    pub const ALL: Rights = Rights((1 << 16) - 1);
+
+    /// The rights whose bits are set in `bits`; None if any bit names no
+    /// right (fail closed, SR-10).
+    pub const fn from_bits(bits: u32) -> Option<Rights> {
+        if bits & !Self::ALL.0 != 0 {
+            None
+        } else {
+            Some(Rights(bits))
+        }
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
 
     pub const fn union(self, other: Rights) -> Rights {
         Rights(self.0 | other.0)
@@ -102,6 +124,26 @@ impl<T: Clone> HandleTable<T> {
             slots: Vec::new(),
             limit,
         }
+    }
+
+    /// The most handles it may hold.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Lowers the limit to `limit` (a compartment's, ADR 0042); a higher
+    /// one leaves it as it is. EMFILE, changing nothing, if a handle is
+    /// already at an index the new limit excludes.
+    pub fn lower_limit(&mut self, limit: usize) -> Result<(), Errno> {
+        if limit >= self.limit {
+            return Ok(());
+        }
+        if self.slots.iter().skip(limit).any(Option::is_some) {
+            return Err(Errno::EMFILE);
+        }
+        self.slots.truncate(limit);
+        self.limit = limit;
+        Ok(())
     }
 
     /// Adds a handle at the lowest free index, as POSIX requires for
@@ -204,6 +246,90 @@ impl<T: Clone> HandleTable<T> {
         self.insert(copy)
     }
 
+    /// fcntl F_DUPFD and F_DUPFD_CLOEXEC (`f_dupfd`, `fs/file.c`): copies
+    /// `fd` to the lowest free index at or above `from`, with all its
+    /// rights. `from` at or past the limit EINVAL; no free index EMFILE.
+    /// Needs DUPLICATE (EBADF without, as any missing right).
+    pub fn duplicate_from(
+        &mut self,
+        fd: i32,
+        from: usize,
+        close_on_exec: bool,
+    ) -> Result<i32, Errno> {
+        let handle = self.slot(fd).ok_or(Errno::EBADF)?;
+        if !handle.rights.contains(Rights::DUPLICATE) {
+            return Err(Errno::EBADF);
+        }
+        if from >= self.limit {
+            return Err(Errno::EINVAL);
+        }
+        let copy = Handle {
+            object: handle.object.clone(),
+            rights: handle.rights,
+            close_on_exec,
+        };
+        let index = match (from..self.slots.len()).find(|&i| self.slots[i].is_none()) {
+            Some(free) => free,
+            None if self.slots.len().max(from) < self.limit => {
+                let index = self.slots.len().max(from);
+                self.slots.resize_with(index + 1, || None);
+                index
+            }
+            None => return Err(Errno::EMFILE),
+        };
+        self.slots[index] = Some(copy);
+        i32::try_from(index).map_err(|_| Errno::EMFILE)
+    }
+
+    /// dup2 and dup3 (`ksys_dup3`, `do_dup2`): copies `fd` to exactly
+    /// `newfd`, replacing what was there, which is returned for the caller
+    /// to drop outside its locks. `newfd` at or past the limit, or
+    /// negative, EBADF. Needs DUPLICATE. `fd == newfd` is the caller's
+    /// case (dup2 returns it, dup3 is EINVAL).
+    pub fn duplicate_to(
+        &mut self,
+        fd: i32,
+        newfd: i32,
+        close_on_exec: bool,
+    ) -> Result<Option<Handle<T>>, Errno> {
+        let target = usize::try_from(newfd).map_err(|_| Errno::EBADF)?;
+        if target >= self.limit {
+            return Err(Errno::EBADF);
+        }
+        let handle = self.slot(fd).ok_or(Errno::EBADF)?;
+        if !handle.rights.contains(Rights::DUPLICATE) {
+            return Err(Errno::EBADF);
+        }
+        let copy = Handle {
+            object: handle.object.clone(),
+            rights: handle.rights,
+            close_on_exec,
+        };
+        if target >= self.slots.len() {
+            self.slots.resize_with(target + 1, || None);
+        }
+        let index = index_nospec(target, self.slots.len());
+        Ok(self.slots[index].replace(copy))
+    }
+
+    /// Puts `handle` at exactly `fd`, which must be free (EBUSY) and below
+    /// the limit (EBADF): a new process's stdio (ADR 0040).
+    pub fn place(&mut self, fd: i32, handle: Handle<T>) -> Result<(), Errno> {
+        let target = usize::try_from(fd).map_err(|_| Errno::EBADF)?;
+        if target >= self.limit {
+            return Err(Errno::EBADF);
+        }
+        if target >= self.slots.len() {
+            self.slots.resize_with(target + 1, || None);
+        }
+        let index = index_nospec(target, self.slots.len());
+        if self.slots[index].is_some() {
+            return Err(Errno::EBUSY);
+        }
+        self.slots[index] = Some(handle);
+        Ok(())
+    }
+
     /// Removes `fd` and returns its handle.
     pub fn close(&mut self, fd: i32) -> Result<Handle<T>, Errno> {
         usize::try_from(fd)
@@ -283,6 +409,28 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_only_goes_down_and_never_past_a_handle() {
+        let mut t = HandleTable::new(1024);
+        for i in 0..3 {
+            assert_eq!(t.insert(h(i, Rights::READ)), Ok(i as i32));
+        }
+        // A handle at index 2: a limit of 2 would drop it.
+        assert_eq!(t.lower_limit(2), Err(Errno::EMFILE));
+        assert_eq!(t.limit(), 1024);
+        assert_eq!(t.lower_limit(4), Ok(()));
+        assert_eq!(t.limit(), 4);
+        assert_eq!(t.lower_limit(100), Ok(()));
+        assert_eq!(t.limit(), 4);
+        assert_eq!(t.insert(h(3, Rights::READ)), Ok(3));
+        assert_eq!(t.insert(h(4, Rights::READ)), Err(Errno::EMFILE));
+        // A copy (fork) keeps the limit.
+        let mut copy = t.clone();
+        assert_eq!(copy.close(0).map(|h| h.object), Ok(0));
+        assert_eq!(copy.insert(h(5, Rights::READ)), Ok(0));
+        assert_eq!(copy.insert(h(6, Rights::READ)), Err(Errno::EMFILE));
+    }
+
+    #[test]
     fn duplicate_only_removes_rights() {
         let mut t = HandleTable::new(8);
         let all = Rights::READ | Rights::WRITE | Rights::DUPLICATE;
@@ -357,6 +505,41 @@ mod tests {
             copy.get(fd, Rights::WRITE),
             Err(Errno::EBADF),
             "rights are copied, not widened"
+        );
+    }
+
+    #[test]
+    fn dup_to_a_place_and_from_a_floor() {
+        let mut t = HandleTable::new(8);
+        let all = Rights::READ | Rights::DUPLICATE;
+        assert_eq!(t.insert(h(1, all)), Ok(0));
+        assert_eq!(t.insert(h(2, Rights::READ)), Ok(1));
+        // F_DUPFD: the lowest free index at or above the floor.
+        assert_eq!(t.duplicate_from(0, 0, false), Ok(2));
+        assert_eq!(t.duplicate_from(0, 5, true), Ok(5));
+        assert_eq!(t.close_on_exec(5), Ok(true));
+        assert_eq!(t.duplicate_from(0, 5, false), Ok(6));
+        assert_eq!(t.duplicate_from(0, 8, false), Err(Errno::EINVAL));
+        assert_eq!(
+            t.duplicate_from(1, 0, false),
+            Err(Errno::EBADF),
+            "no DUPLICATE"
+        );
+        // dup2: exactly there, replacing.
+        assert_eq!(
+            t.duplicate_to(0, 1, false).map(|old| old.map(|h| h.object)),
+            Ok(Some(2))
+        );
+        assert_eq!(t.get(1, Rights::READ), Ok(&1));
+        assert_eq!(t.duplicate_to(0, 7, false).map(|o| o.is_none()), Ok(true));
+        assert_eq!(t.duplicate_to(0, 8, false).err(), Some(Errno::EBADF));
+        assert_eq!(t.duplicate_to(0, -1, false).err(), Some(Errno::EBADF));
+        assert_eq!(t.duplicate_from(0, 0, false), Ok(3));
+        assert_eq!(t.duplicate_from(0, 0, false), Ok(4));
+        assert_eq!(
+            t.duplicate_from(0, 0, false),
+            Err(Errno::EMFILE),
+            "all 8 used"
         );
     }
 }

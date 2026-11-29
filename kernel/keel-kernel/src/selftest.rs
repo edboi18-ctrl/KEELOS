@@ -44,6 +44,19 @@ pub fn requested_fuzz(cmdline: &str) -> Option<(u64, u64)> {
     Some((value("fuzz=")?, value("seed=").unwrap_or(0)))
 }
 
+/// `stress=<minutes> seed=<n>` on the command line: a fork, thread and
+/// signal stress session instead of the phase tests (`cargo xtask
+/// stress`, Phase 3 acceptance item 4).
+pub fn requested_stress(cmdline: &str) -> Option<(u64, u64)> {
+    let value = |key: &str| {
+        cmdline
+            .split_ascii_whitespace()
+            .find_map(|word| word.strip_prefix(key))
+            .and_then(|v| v.parse::<u64>().ok())
+    };
+    Some((value("stress=")?, value("seed=").unwrap_or(0)))
+}
+
 /// Scenarios: boots that test one behaviour which ends the kernel, such as
 /// a double fault. Selected with `scenario=<name>` next to `test=<n>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +69,14 @@ pub enum Scenario {
     StackOverflow = 4,
     Smap = 5,
     FaultInPanic = 6,
+    /// Phase 3: BusyBox's own test suite (ADR 0034).
+    BusyboxSuite = 7,
+    /// Phase 3: the conformance programs, each in a compartment, their
+    /// output for xtask to compare with Linux's (ADR 0039).
+    Conformance = 8,
+    /// Phase 3: the escape suite alone (ADR 0047), which the main boot
+    /// also runs.
+    Escape = 9,
     Unknown = 255,
 }
 
@@ -79,6 +100,9 @@ pub fn requested_scenario(cmdline: &str) -> Scenario {
         Some("stack_overflow") => Scenario::StackOverflow,
         Some("smap") => Scenario::Smap,
         Some("fault_in_panic") => Scenario::FaultInPanic,
+        Some("busybox_testsuite") => Scenario::BusyboxSuite,
+        Some("conformance") => Scenario::Conformance,
+        Some("escape") => Scenario::Escape,
         Some(_) => Scenario::Unknown,
     }
 }
@@ -196,6 +220,18 @@ pub fn run(phase: u32, scenario: Scenario) -> bool {
         (1, Scenario::None) => phase1(&mut runner),
         (2, Scenario::None) => phase2(&mut runner),
         (3, Scenario::None) => phase3(&mut runner),
+        (3, Scenario::BusyboxSuite) => phase3_busybox_suite(&mut runner),
+        (3, Scenario::Conformance) => phase3_conformance(&mut runner),
+        (3, Scenario::Escape) => {
+            // The main boot's tests made `/comp` before; here it is first.
+            let _ =
+                keel_linux_abi::fs::with(|fs| fs.create_dir(keel_core::vfs::ROOT, b"comp", 0o755));
+            phase3_escape(&mut runner);
+            phase3_kill_during_fork(&mut runner);
+            phase3_kill_waiting(&mut runner);
+            phase3_kernel_memory(&mut runner);
+            phase3_fifo_per_compartment(&mut runner);
+        }
         (1, Scenario::DoubleFault) => {
             ACTIVE_SCENARIO.store(Scenario::DoubleFault as u8, Ordering::Relaxed);
             kprintln!("selftest: forcing a double fault");
@@ -1035,11 +1071,11 @@ pub fn phase1_fs(t: &mut Runner) {
     let mut zeros = [0xAAu8; 64];
     let mut a = [0u8; 32];
     let mut b = [0u8; 32];
-    let devices_ok = fs::device_read(Device::Zero, &mut zeros) == 64
+    let devices_ok = fs::device_read(Device::Zero, &mut zeros) == Ok(64)
         && zeros == [0; 64]
-        && fs::device_read(Device::Null, &mut a) == 0
-        && fs::device_read(Device::Urandom, &mut a) == 32
-        && fs::device_read(Device::Urandom, &mut b) == 32
+        && fs::device_read(Device::Null, &mut a) == Ok(0)
+        && fs::device_read(Device::Urandom, &mut a) == Ok(32)
+        && fs::device_read(Device::Urandom, &mut b) == Ok(32)
         && a != b
         && fs::device_write(Device::Null, b"discarded") == 9
         && fs::device_write(Device::Console, b"") == 0;
@@ -1161,9 +1197,9 @@ pub fn phase1_musl(t: &mut Runner) {
 /// are made, or earlier if the program kills itself (by unmapping its own
 /// code, say); either way a new run starts with the next seed.
 const FUZZ_CALLS: u64 = 2_000;
-/// A fuzz run that has not ended by then counts as a hang: Keel has no
-/// way to stop a thread yet, and the fuzzer avoids every call that can
-/// wait for long, so a hang is a kernel bug to investigate. Generous,
+/// A fuzz run that has not ended by then, from its start or from the
+/// SIGKILL that ends a waiting run, counts as a hang: a kernel bug to
+/// investigate. Generous,
 /// because a single legitimate call can move 2 GiB (MAX_RW_COUNT), which
 /// takes over a minute without hardware acceleration.
 const FUZZ_RUN_LIMIT_MS: u64 = 600_000;
@@ -1171,6 +1207,10 @@ const FUZZ_RUN_LIMIT_MS: u64 = 600_000;
 /// from running for longer than this, the kernel failed to preempt the
 /// fuzz process (as before system calls became preemptible).
 const FUZZ_MAX_WAKE_MS: u64 = 5_000;
+/// A run that makes no system call for this long is waiting, by itself
+/// or for its own children (since P3-S8 it can fork): it is killed, and
+/// must then end (ADR 0047).
+const FUZZ_IDLE_MS: u64 = 2_000;
 
 /// What a fuzzing session did.
 struct FuzzReport {
@@ -1178,15 +1218,121 @@ struct FuzzReport {
     calls: u64,
     /// Runs the kernel ended with a user fault (the fuzzer harmed itself).
     faulted: u64,
-    /// Seed of a run that did not end in time.
+    /// Seed of a run that did not end in time, or not in time after
+    /// SIGKILL.
     hung: Option<u64>,
+    /// Runs killed after making no call for `FUZZ_IDLE_MS`.
+    blocked: u64,
     /// Longest the harness thread waited past its one-second wake-up.
     worst_wake_ms: u64,
+    /// Seed of a run after which something outside the fuzzer's
+    /// compartment had changed, or the compartment had not emptied.
+    escaped: Option<u64>,
+}
+
+/// The fuzzer's compartment (P3-S8, ADR 0047): limits that bound what a
+/// run, and the children it forks, can take.
+const FUZZ_LIMITS: keel_core::compartment::Limits = keel_core::compartment::Limits {
+    processes: 16,
+    memory_frames: 65536,
+    tmpfs_bytes: 8 << 20,
+    tmpfs_nodes: 512,
+    handles: 1024,
+    profile: &keel_core::profile::FULL,
+};
+
+/// What the fuzzer must never change: the secret outside its
+/// compartment, and the names in the system's root and in the secret's
+/// directory.
+struct FuzzOutside {
+    secret: keel_core::vfs::Ino,
+    root_names: alloc::vec::Vec<alloc::vec::Vec<u8>>,
+    outside_names: alloc::vec::Vec<alloc::vec::Vec<u8>>,
+}
+
+const FUZZ_SECRET: &[u8] = b"outside the fuzzer\n";
+
+fn names_in(
+    fs: &keel_core::vfs::Fs,
+    dir: keel_core::vfs::Ino,
+) -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
+    let mut names: alloc::vec::Vec<_> = fs
+        .entries(dir)
+        .map(|e| e.into_iter().map(|(n, _)| n).collect())
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+impl FuzzOutside {
+    fn intact(&self) -> bool {
+        keel_linux_abi::fs::with(|fs| {
+            let outside =
+                fs.lookup(keel_core::vfs::ROOT, keel_core::vfs::ROOT, b"/fuzz-outside")?;
+            Ok(fs.contents(self.secret)?.as_slice() == FUZZ_SECRET
+                && names_in(fs, keel_core::vfs::ROOT) == self.root_names
+                && names_in(fs, outside) == self.outside_names)
+        })
+        .unwrap_or(false)
+    }
+}
+
+/// Makes the fuzzer's compartment: its own tree at `/fuzz-root` (or the
+/// one an earlier session made), holding the fuzzer at `/fuzz`,
+/// `/etc/keel-release` (which the fuzzer looks for before it starts) and
+/// `/dev` with null, zero and urandom; and `/fuzz-outside/secret` outside
+/// it.
+fn fuzz_compartment(
+    program: &[u8],
+) -> Option<(
+    alloc::sync::Arc<keel_core::compartment::Compartment>,
+    FuzzOutside,
+)> {
+    use keel_core::vfs::{Device, ROOT};
+    use keel_linux_abi::fs;
+    let made = fs::with(|f| {
+        let (root, outside) = match f.lookup(ROOT, ROOT, b"/fuzz-root") {
+            Ok(root) => (root, f.lookup(ROOT, ROOT, b"/fuzz-outside")?),
+            Err(_) => {
+                let root = f.create_dir(ROOT, b"fuzz-root", 0o755)?;
+                let fuzz = f.create_file(root, b"fuzz", 0o755)?;
+                f.write(fuzz, 0, program)?;
+                let etc = f.create_dir(root, b"etc", 0o755)?;
+                let release = f.create_file(etc, b"keel-release", 0o644)?;
+                f.write(release, 0, b"fuzz\n")?;
+                let dev = f.create_dir(root, b"dev", 0o755)?;
+                f.create_device(dev, b"null", Device::Null)?;
+                f.create_device(dev, b"zero", Device::Zero)?;
+                f.create_device(dev, b"urandom", Device::Urandom)?;
+                let outside = f.create_dir(ROOT, b"fuzz-outside", 0o755)?;
+                let secret = f.create_file(outside, b"secret", 0o644)?;
+                f.write(secret, 0, FUZZ_SECRET)?;
+                (root, outside)
+            }
+        };
+        let secret = f.lookup(ROOT, outside, b"secret")?;
+        Ok((
+            root,
+            FuzzOutside {
+                secret,
+                root_names: names_in(f, ROOT),
+                outside_names: names_in(f, outside),
+            },
+        ))
+    });
+    let (root, outside) = made.ok()?;
+    let c = keel_linux_abi::compartment::create_at(root, FUZZ_LIMITS).ok()?;
+    Some((c, outside))
 }
 
 /// Runs fuzz processes one after another, run `i` with seed `seed + i`,
 /// until `deadline_ns` (monotonic) or `max_runs`. Each seed is logged
 /// before its run, so the last one in the log is the one to replay.
+///
+/// Every run is inside the fuzzer's compartment (P3-S8, ADR 0047). When
+/// its first process has ended, what it forked is killed; the
+/// compartment must then empty, give back its memory, and have changed
+/// nothing outside its tree, or the session stops there as an escape.
 fn fuzz_session(
     seed: u64,
     deadline_ns: u64,
@@ -1201,13 +1347,20 @@ fn fuzz_session(
         calls: 0,
         faulted: 0,
         hung: None,
+        blocked: 0,
         worst_wake_ms: 0,
+        escaped: None,
     };
     let Ok(file) = keel_linux_abi::fs::read_file(PATH) else {
         kprintln!(
             "fuzz: {} missing",
             core::str::from_utf8(PATH).unwrap_or("?")
         );
+        return report;
+    };
+    let Some((compartment, outside)) = fuzz_compartment(&file) else {
+        kprintln!("fuzz: could not make the fuzzer's compartment");
+        report.hung = Some(seed);
         return report;
     };
     let calls_before = keel_linux_abi::syscall::count();
@@ -1217,7 +1370,7 @@ fn fuzz_session(
     while report.runs < max_runs && time::monotonic_nanos() < deadline_ns {
         let run_seed = seed.wrapping_add(report.runs);
         let seed_text = format!("{run_seed}");
-        let args: [&[u8]; 3] = [PATH, seed_text.as_bytes(), calls.as_bytes()];
+        let args: [&[u8]; 3] = [b"/fuzz", seed_text.as_bytes(), calls.as_bytes()];
         if verbose {
             kprintln!(
                 "fuzz: run {} seed {run_seed}, {} free frames, heap {} pages, {} address spaces, {} kernel table frames",
@@ -1228,9 +1381,12 @@ fn fuzz_session(
                 paging::kernel_table_frames()
             );
         }
-        let spawned = keel_linux_abi::exec::load(&file, PATH, &args, &[])
-            .ok()
-            .and_then(|loaded| keel_linux_abi::process::spawn("fuzz", &loaded).ok());
+        let spawned =
+            keel_linux_abi::exec::load_in(compartment.root(), &file, b"/fuzz", &args, &[])
+                .ok()
+                .and_then(|loaded| {
+                    keel_linux_abi::process::spawn_in(&compartment, "fuzz", &loaded).ok()
+                });
         let Some(spawned) = spawned else {
             kprintln!(
                 "fuzz: could not start run {} (seed {run_seed})",
@@ -1241,6 +1397,9 @@ fn fuzz_session(
         };
         let run_start = time::monotonic_nanos();
         let mut last_wake = run_start;
+        // System calls made, and when they last went up.
+        let (mut seen, mut progress_at) = (keel_linux_abi::syscall::count(), run_start);
+        let mut killed_at = None;
         let ended = loop {
             let ended = sched::join_timeout(spawned.thread, 1000);
             let now = time::monotonic_nanos();
@@ -1261,15 +1420,41 @@ fn fuzz_session(
             if ended {
                 break true;
             }
-            if now - run_start > FUZZ_RUN_LIMIT_MS * 1_000_000 {
+            let count = keel_linux_abi::syscall::count();
+            if count != seen {
+                (seen, progress_at) = (count, now);
+            }
+            // No call for a while: every process of the run is waiting
+            // (a parent in wait4 for a child that sleeps for days, a read
+            // of a pipe it holds both ends of), or in one long call. Not
+            // the kernel's fault: SIGKILL must end it. A run SIGKILL cannot
+            // end in time is the kernel's.
+            if killed_at.is_none() && now - progress_at > FUZZ_IDLE_MS * 1_000_000 {
+                kill_compartment(&compartment);
+                killed_at = Some(now);
+                report.blocked += 1;
+                if verbose {
+                    kprintln!(
+                        "fuzz: run {} (seed {run_seed}) waiting with no calls; killed",
+                        report.runs
+                    );
+                }
+            }
+            let since = killed_at.unwrap_or(run_start);
+            if now - since > FUZZ_RUN_LIMIT_MS * 1_000_000 {
                 break false;
             }
         };
         if !ended {
             kprintln!(
-                "fuzz: run {} (seed {run_seed}) did not end within {} s",
+                "fuzz: run {} (seed {run_seed}) did not end within {} s{}",
                 report.runs,
-                FUZZ_RUN_LIMIT_MS / 1000
+                FUZZ_RUN_LIMIT_MS / 1000,
+                if killed_at.is_some() {
+                    " of SIGKILL"
+                } else {
+                    ""
+                }
             );
             report.hung = Some(run_seed);
             break;
@@ -1278,6 +1463,30 @@ fn fuzz_session(
             report.faulted += 1;
         }
         report.runs += 1;
+        // What the run forked is killed; then nothing of it may be left,
+        // and nothing outside its compartment may have changed.
+        kill_compartment(&compartment);
+        let killed = time::monotonic_nanos();
+        let emptied = loop {
+            if compartment.processes() == 0 {
+                break true;
+            }
+            if time::monotonic_nanos() - killed > FUZZ_RUN_LIMIT_MS * 1_000_000 {
+                break false;
+            }
+            sched::sleep_ms(10);
+        };
+        if !emptied || compartment.memory().used() != 0 || !outside.intact() {
+            kprintln!(
+                "fuzz: after run {} (seed {run_seed}): {} processes and {} frames left in its compartment; outside intact {}",
+                report.runs - 1,
+                compartment.processes(),
+                compartment.memory().used(),
+                outside.intact()
+            );
+            report.escaped = Some(run_seed);
+            break;
+        }
     }
     report.calls = keel_linux_abi::syscall::count() - calls_before;
     report
@@ -1299,10 +1508,11 @@ pub fn run_fuzz(minutes: u64, seed: u64) -> bool {
     let report = fuzz_session(seed, deadline, u64::MAX, FUZZ_CALLS, true);
     let elapsed_s = (time::monotonic_nanos() - start) / 1_000_000_000;
     kprintln!(
-        "fuzz: done: {} runs, {} system calls, {} runs ended by a fault, {} s, worst harness wake-up delay {} ms, free frames {} -> {}",
+        "fuzz: done: {} runs, {} system calls, {} runs ended by a fault, {} killed while waiting, {} s, worst harness wake-up delay {} ms, free frames {} -> {}",
         report.runs,
         report.calls,
         report.faulted,
+        report.blocked,
         elapsed_s,
         report.worst_wake_ms,
         frames_before,
@@ -1320,8 +1530,11 @@ pub fn run_fuzz(minutes: u64, seed: u64) -> bool {
     );
     runner.check(
         "fuzz.syscalls",
-        report.hung.is_none() && report.runs > 0 && report.worst_wake_ms <= FUZZ_MAX_WAKE_MS,
-        "random system calls from user programs: no kernel panic, no hung run, and the kernel stays responsive, for the whole session",
+        report.hung.is_none()
+            && report.escaped.is_none()
+            && report.runs > 0
+            && report.worst_wake_ms <= FUZZ_MAX_WAKE_MS,
+        "random system calls from a program in a compartment: no kernel panic, no hung run, no escape (nothing outside its compartment changed, nothing of a run left behind), and the kernel stays responsive, for the whole session",
     );
     kresult!(
         "TEST SUMMARY passed={} failed={}",
@@ -1486,6 +1699,17 @@ pub fn phase1_robustness(t: &mut Runner) {
 }
 
 /// Runs `/test/<name>` with `args` and waits for it.
+/// Frames neither free nor the heap's nor the kernel's page tables: what
+/// a leak-checking test compares before and after. The kernel's tables
+/// are counted because the heap can need a new one when it maps a page
+/// in a range no table covers yet, and tables are never freed: a run that
+/// grows the heap there is no leak.
+fn frames_outside_heap() -> i64 {
+    memory::free_frames() as i64
+        + keel_hal::heap::mapped_pages() as i64
+        + paging::kernel_table_frames() as i64
+}
+
 fn run_test_program(path: &[u8], args: &[&[u8]]) -> Option<(i64, Option<sched::UserFault>)> {
     let file = keel_linux_abi::fs::read_file(path).ok()?;
     let loaded = keel_linux_abi::exec::load(&file, path, args, &[]).ok()?;
@@ -1872,6 +2096,12 @@ fn phase3(t: &mut Runner) {
         "each compartment numbers its processes from 1 (getpid), and its count returns to 0 when they exit",
     );
 
+    phase3_side_by_side(t);
+    phase3_profiles(t);
+    phase3_under_load(t);
+    phase3_tracing(t);
+    phase3_seals(t);
+
     // P3-S4: a compartment's process limit. One slot: a second process
     // is refused with EAGAIN while the first lives, and admitted after.
     const NAP: &[u8] = b"/test/nap";
@@ -1918,6 +2148,38 @@ fn phase3(t: &mut Runner) {
     phase3_hostile_executables(t);
     phase3_exit_status_order(t);
     phase3_threads(t);
+    phase3_signals(t);
+    phase3_acceptance2(t);
+    phase3_stress_short(t);
+    phase3_shared_mappings(t);
+    phase3_filesystem(t);
+    phase3_descriptors(t);
+    phase3_procfs(t);
+    phase3_pipes(t);
+    phase3_epoll(t);
+    phase3_sockets(t);
+    phase3_socket_messages(t);
+    phase3_terminals(t);
+    phase3_job_control(t);
+    phase3_console_interrupt(t);
+    phase3_stop_continue(t);
+    phase3_sleep(t);
+    phase3_spawn(t);
+    phase3_fifos(t);
+    phase3_scripts(t);
+    phase3_procdirs(t);
+    phase3_launch(t);
+    phase3_manifest_launch(t);
+    phase3_launch_service(t);
+    phase3_layered_roots(t);
+    phase3_shell(t);
+    phase3_console_shell(t);
+    phase3_console_busybox(t);
+    phase3_escape(t);
+    phase3_kill_during_fork(t);
+    phase3_kill_waiting(t);
+    phase3_kernel_memory(t);
+    phase3_fifo_per_compartment(t);
     const THREAD_PROBE: &[u8] = b"/test/threadprobe";
     let status = run_test_program(THREAD_PROBE, &[THREAD_PROBE]);
     t.check(
@@ -1930,6 +2192,1033 @@ fn phase3(t: &mut Runner) {
     }
 }
 
+/// The escape suite's compartment limits (ADR 0047): small, so each can
+/// be pushed past, and the widest profile, so every attempt reaches the
+/// check that must stop it.
+const ESCAPE_LIMITS: keel_core::compartment::Limits = keel_core::compartment::Limits {
+    processes: 8,
+    memory_frames: 8192,
+    tmpfs_bytes: 1 << 20,
+    tmpfs_nodes: 64,
+    handles: 32,
+    profile: &keel_core::profile::FULL,
+};
+
+/// Sends SIGKILL to every process of `c` (a run that did not end).
+fn kill_compartment(c: &alloc::sync::Arc<keel_core::compartment::Compartment>) {
+    keel_linux_abi::process::kill_every(c, |_| true);
+}
+
+/// ADR 0047 regression (the fuzzer's shard 6 left a process after
+/// killing its compartment): `forkstorm` forks without pause, up to its
+/// compartment's process limit, while the compartment is killed, 40 times
+/// at different moments. Each time every process must go within 2 s,
+/// including any whose fork completed during the kill.
+fn phase3_kill_during_fork(t: &mut Runner) {
+    use keel_linux_abi::{compartment, fs, process};
+    const PROGRAM: &[u8] = b"/test/forkstorm";
+    const ROUNDS: u64 = 40;
+    let made = fs::with(|f| {
+        let comp = f.lookup(keel_core::vfs::ROOT, keel_core::vfs::ROOT, b"/comp")?;
+        f.create_dir(comp, b"storm", 0o755)
+    });
+    let limits = keel_core::compartment::Limits {
+        processes: 16,
+        memory_frames: 65536,
+        ..keel_core::compartment::Limits::UNLIMITED
+    };
+    let (Ok(_), Ok(c), Ok(file)) = (
+        made,
+        compartment::create(b"/comp/storm", limits),
+        fs::read_file(PROGRAM),
+    ) else {
+        t.check("compartment.kill_during_fork", false, "setting up");
+        return;
+    };
+    let mut failed = None;
+    let mut most = 0;
+    for round in 0..ROUNDS {
+        let started = keel_linux_abi::exec::load_in(c.root(), &file, PROGRAM, &[PROGRAM], &[])
+            .ok()
+            .and_then(|loaded| process::spawn_in(&c, "forkstorm", &loaded).ok());
+        if started.is_none() {
+            failed = Some((round, "could not start"));
+            break;
+        }
+        // 2 to 80 ms: early, while it is filling up, and late, at the limit.
+        sched::sleep_ms(2 + (round * 37) % 79);
+        most = most.max(c.processes());
+        let before = (c.processes(), process::members(&c, |_| true).len());
+        let sent_pids: alloc::vec::Vec<u32> = process::members(&c, |_| true)
+            .iter()
+            .map(|q| q.lock().pid())
+            .collect();
+        let sent = process::kill_every(&c, |_| true);
+        let unmarked = process::members(&c, |q| q.killed_by.is_none()).len();
+        let start = time::monotonic_nanos();
+        while c.processes() != 0 && time::monotonic_nanos() - start < 2_000_000_000 {
+            sched::sleep_ms(5);
+        }
+        if c.processes() != 0 {
+            let running = process::members(&c, |_| true);
+            let zombies = process::zombies(&c, |_| true).len();
+            kprintln!(
+                "  kill during fork: round {round}: {} processes left after 2 s; {} running, {zombies} zombies; at the kill {before:?} (slots, running), {sent} sent SIGKILL, {unmarked} unmarked just after",
+                c.processes(),
+                running.len()
+            );
+            kprintln!("    listed before the kill: {sent_pids:?}");
+            for r in running.iter().take(16) {
+                let q = r.lock();
+                let parent = q.parent.as_ref().and_then(alloc::sync::Weak::upgrade);
+                let (ppid, pkilled) = parent
+                    .map(|pp| {
+                        let pp = pp.lock();
+                        (pp.pid(), pp.killed_by)
+                    })
+                    .unwrap_or((0, None));
+                kprintln!(
+                    "    pid {}: killed_by {:?}, parent {ppid} killed_by {pkilled:?}",
+                    q.pid(),
+                    q.killed_by,
+                );
+            }
+            failed = Some((round, "processes left"));
+            // Clean up for the tests after this one.
+            for _ in 0..100 {
+                process::kill_every(&c, |_| true);
+                sched::sleep_ms(10);
+                if c.processes() == 0 {
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    let ok = failed.is_none() && c.memory().used() == 0;
+    t.check(
+        "compartment.kill_during_fork",
+        ok,
+        "a compartment killed 40 times while its processes fork without pause empties each time, every frame back: a child whose fork completes during the kill goes too",
+    );
+    if !ok {
+        kprintln!(
+            "  kill during fork: {failed:?}; at most {most} processes seen; memory left {}",
+            c.memory().used()
+        );
+    }
+}
+
+/// ADR 0047 regression (the fuzzer's epoll_wait with no timeout outlived
+/// SIGKILL): `user/tests/waiter` blocks for good in one kind of wait per
+/// mode, and SIGKILL must end it there, within a second, its status the
+/// signal's (137), every frame back.
+fn phase3_kill_waiting(t: &mut Runner) {
+    use keel_linux_abi::{compartment, fs, process};
+    const PROGRAM: &[u8] = b"/test/waiter";
+    const MODES: [&[u8]; 9] = [
+        b"epoll",
+        b"poll",
+        b"select",
+        b"sleep",
+        b"sigsuspend",
+        b"fifo",
+        b"pipe",
+        b"accept",
+        b"wait4",
+    ];
+    let made = fs::with(|f| {
+        let comp = f.lookup(keel_core::vfs::ROOT, keel_core::vfs::ROOT, b"/comp")?;
+        f.create_dir(comp, b"waiting", 0o755)
+    });
+    let limits = keel_core::compartment::Limits {
+        processes: 4,
+        ..keel_core::compartment::Limits::UNLIMITED
+    };
+    let (Ok(_), Ok(c), Ok(file)) = (
+        made,
+        compartment::create(b"/comp/waiting", limits),
+        fs::read_file(PROGRAM),
+    ) else {
+        t.check("compartment.kill_waiting", false, "setting up");
+        return;
+    };
+    let mut failed = alloc::vec::Vec::new();
+    for mode in MODES {
+        let name = core::str::from_utf8(mode).unwrap_or("?");
+        let started =
+            keel_linux_abi::exec::load_in(c.root(), &file, PROGRAM, &[PROGRAM, mode], &[])
+                .ok()
+                .and_then(|loaded| process::spawn_in(&c, "waiter", &loaded).ok());
+        let Some(started) = started else {
+            failed.push((name, "could not start", None));
+            continue;
+        };
+        // Long enough to be in its wait.
+        sched::sleep_ms(300);
+        if sched::exit_status(started.thread).is_some() {
+            failed.push((name, "did not wait", sched::exit_status(started.thread)));
+            continue;
+        }
+        process::kill_every(&c, |_| true);
+        let ended = sched::join_timeout(started.thread, 1000);
+        let start = time::monotonic_nanos();
+        while c.processes() != 0 && time::monotonic_nanos() - start < 1_000_000_000 {
+            sched::sleep_ms(5);
+        }
+        let status = sched::exit_status(started.thread);
+        if !ended || status != Some((137, None)) || c.processes() != 0 {
+            failed.push((name, "not ended by SIGKILL", status));
+            for _ in 0..100 {
+                process::kill_every(&c, |_| true);
+                sched::sleep_ms(10);
+                if c.processes() == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    let ok = failed.is_empty() && c.memory().used() == 0;
+    t.check(
+        "compartment.kill_waiting",
+        ok,
+        "SIGKILL ends a process at once wherever it waits for good: epoll_wait, poll and select with no timeout, nanosleep, sigsuspend, a FIFO's open, an empty pipe's read, accept and wait4",
+    );
+    if !ok {
+        kprintln!(
+            "  kill waiting: {failed:?}; {} processes and {} frames left",
+            c.processes(),
+            c.memory().used()
+        );
+    }
+}
+
+/// Phase 3 audit E1 (ADR 0048): a compartment cannot hold kernel memory
+/// past its memory limit. For each kind of object, in a fresh compartment
+/// of 2048 frames (8 MiB), `kmemhog MODE 4` fills it from 4 children
+/// (stream sockets written 1 byte or a page at a time, pipes, datagrams,
+/// epoll registrations), and each leaves a ring of a socket sent over
+/// itself. While it is full:
+/// - its budget is within its limit, kernel memory part of it;
+/// - the frames the system lost are no more than the limit and a margin
+///   for what is not yet charged (each process's own structures and
+///   kernel stack), against 3.1 GiB in the audit's proof of concept;
+/// - a program in the system compartment still runs.
+///
+/// After it is killed and the purge of ended compartments has run, every
+/// charge and frame is back, the rings' included.
+fn phase3_kernel_memory(t: &mut Runner) {
+    use keel_linux_abi::{compartment, fs, process};
+    const PROGRAM: &[u8] = b"/test/kmemhog";
+    const LIMIT: usize = 2048;
+    const MARGIN: i64 = 2048;
+    const MODES: [&str; 9] = [
+        "stream1", "stream4k", "pipe", "dgram", "epoll", "maps", "procs", "threads", "pty",
+    ];
+    let Ok(file) = fs::read_file(PROGRAM) else {
+        t.check("compartment.kernel_memory", false, "reading kmemhog");
+        return;
+    };
+    let mut failed = alloc::vec::Vec::new();
+    for mode in MODES {
+        let mut root = alloc::vec::Vec::from(&b"/comp/kmem-"[..]);
+        root.extend_from_slice(mode.as_bytes());
+        let made = fs::with(|f| {
+            let comp = f.lookup(keel_core::vfs::ROOT, keel_core::vfs::ROOT, b"/comp")?;
+            let dir = f.create_dir(comp, &root[6..], 0o755)?;
+            // `pty` opens /dev/ptmx, granted as keel-launch grants it.
+            let dev = f.create_dir(dir, b"dev", 0o755)?;
+            f.create_device(dev, b"ptmx", keel_core::vfs::Device::Ptmx)?;
+            f.create_dir(dev, b"pts", 0o755)
+        });
+        // Enough processes that the memory limit, not this, stops `procs`
+        // and `threads`.
+        let limits = keel_core::compartment::Limits {
+            processes: 1024,
+            memory_frames: LIMIT,
+            ..keel_core::compartment::Limits::UNLIMITED
+        };
+        let (Ok(_), Ok(c)) = (made, compartment::create(&root, limits)) else {
+            failed.push((mode, "setting up"));
+            continue;
+        };
+        let outside = frames_outside_heap;
+        let before = outside();
+        let free_before = memory::free_frames() as i64;
+        let args: [&[u8]; 3] = [PROGRAM, mode.as_bytes(), b"4"];
+        let started = keel_linux_abi::exec::load_in(c.root(), &file, PROGRAM, &args, &[])
+            .ok()
+            .and_then(|loaded| process::spawn_in(&c, "kmemhog", &loaded).ok());
+        let mut marker = root.clone();
+        marker.extend_from_slice(b"/full");
+        let full = started.is_some()
+            && (0..12000).any(|_| {
+                let found = fs::lookup(&marker).is_ok();
+                if !found {
+                    sched::sleep_ms(10);
+                }
+                found
+            });
+        let used = c.memory().used();
+        let kernel = c.kernel_memory().bytes();
+        let lost = free_before - memory::free_frames() as i64;
+        let other = run_test_program(b"/test/nap", &[b"/test/nap", b"1"]);
+        process::kill_every(&c, |_| true);
+        let start = time::monotonic_nanos();
+        while c.processes() != 0 && time::monotonic_nanos() - start < 5_000_000_000 {
+            sched::sleep_ms(10);
+        }
+        // The rings are freed by the purge, which every compartment's
+        // making runs; run it here directly.
+        keel_linux_abi::socket::purge_ended();
+        sched::sleep_ms(50);
+        let after = (c.memory().used(), c.kernel_memory().bytes());
+        let back = outside() - before;
+        // The measurements are the evidence (ADR 0048): always shown.
+        kprintln!(
+            "  kernel memory, {mode}: full {full}; budget {used} of {LIMIT} frames, {kernel} bytes of kernel memory; {lost} frames lost to the system; other program {other:?}; {} processes left; after {after:?}; frames outside the heap {back:+}",
+            c.processes()
+        );
+        // The budget was filled at least a quarter (the pty pairs stop at
+        // the system's PTY_MAX first), and within its limit.
+        let ok = full
+            && (LIMIT / 4..=LIMIT).contains(&used)
+            && lost <= LIMIT as i64 + MARGIN
+            && other == Some((0, None))
+            && c.processes() == 0
+            && after == (0, 0);
+        if !ok {
+            failed.push((mode, "see above"));
+        }
+    }
+    let ok = failed.is_empty();
+    t.check(
+        "compartment.kernel_memory",
+        ok,
+        "socket queues (small and page-sized writes), pipes, datagrams and epoll registrations, each filled by 4 processes, count against their compartment's 8 MiB memory limit: the system loses at most that and a margin, another program still runs, and after a kill and the purge of ended compartments (socket rings included) every charge is back",
+    );
+    if !ok {
+        kprintln!("  kernel memory: {failed:?}");
+    }
+}
+
+/// ADR 0049 regression: a FIFO in a read-only image is shared, as a node,
+/// by every private tree laid over it (ADR 0046). Its pipe must not be:
+/// compartment A holds the FIFO open with bytes in it, and compartment B,
+/// over the same image, opens the same node and finds a pipe of its own,
+/// empty and with no writer, which works within B.
+fn phase3_fifo_per_compartment(t: &mut Runner) {
+    use keel_core::vfs::ROOT;
+    use keel_linux_abi::{compartment, fs, process};
+    const PROGRAM: &[u8] = b"/test/fifopeer";
+    let made = fs::with(|f| {
+        let image = f.create_dir(ROOT, b"fifo-img", 0o755)?;
+        f.create_fifo_as(image, b"fifo", 0o666, None)?;
+        f.freeze(image)?;
+        let comp = f.lookup(ROOT, ROOT, b"/comp")?;
+        for name in [&b"fifo-a"[..], b"fifo-b"] {
+            let tree = f.create_dir(comp, name, 0o755)?;
+            f.layer(tree, image, None)?;
+        }
+        Ok(())
+    });
+    let limits = keel_core::compartment::Limits {
+        processes: 4,
+        ..keel_core::compartment::Limits::UNLIMITED
+    };
+    let (Ok(()), Ok(a), Ok(b), Ok(file)) = (
+        made,
+        compartment::create(b"/comp/fifo-a", limits),
+        compartment::create(b"/comp/fifo-b", limits),
+        fs::read_file(PROGRAM),
+    ) else {
+        t.check("compartment.fifo_per_compartment", false, "setting up");
+        return;
+    };
+    let start = |c: &alloc::sync::Arc<keel_core::compartment::Compartment>, mode: &[u8]| {
+        keel_linux_abi::exec::load_in(c.root(), &file, PROGRAM, &[PROGRAM, mode], &[])
+            .ok()
+            .and_then(|loaded| process::spawn_in(c, "fifopeer", &loaded).ok())
+    };
+    let holder = start(&a, b"hold");
+    let wrote = holder.is_some()
+        && (0..3000).any(|_| {
+            let found = fs::lookup(b"/comp/fifo-a/wrote").is_ok();
+            if !found {
+                sched::sleep_ms(10);
+            }
+            found
+        });
+    let peek = if wrote {
+        start(&b, b"peek").map(|s| {
+            join(s.thread);
+            sched::exit_status(s.thread)
+        })
+    } else {
+        None
+    };
+    let _ = fs::with(|f| {
+        let dir = f.lookup(ROOT, ROOT, b"/comp/fifo-a")?;
+        f.create_file(dir, b"stop", 0o644)
+    });
+    let held = holder.map(|s| {
+        join(s.thread);
+        sched::exit_status(s.thread)
+    });
+    let ok = wrote && peek == Some(Some((0, None))) && held == Some(Some((0, None)));
+    t.check(
+        "compartment.fifo_per_compartment",
+        ok,
+        "a FIFO in a read-only image two compartments share gives each its own pipe: one holding it open with bytes in it is not seen by the other, whose own FIFO works",
+    );
+    if !ok {
+        kprintln!("  fifo: wrote {wrote}; peek {peek:?}; holder {held:?}");
+    }
+}
+
+/// P3-S8, security acceptance P3 item 1: the escape suite (`user/sectests`,
+/// ADR 0047). Its programs run one after another in `/comp/esc`, a
+/// compartment holding nothing but copies of them, while `escneighbour`
+/// runs in `/comp/escn`. Each program's standard input is
+/// `/sec-outside/secret` (outside both), read-only. Every program must
+/// exit 0; afterwards the secret is unchanged, nothing new is outside
+/// the escape compartment's tree, and the neighbour found that nothing
+/// reached it.
+fn phase3_escape(t: &mut Runner) {
+    use alloc::vec::Vec;
+    use keel_core::vfs::ROOT;
+    use keel_linux_abi::{compartment, fs, process};
+    /// A test's name, the program, its arguments after argv[0].
+    type Program = (&'static str, &'static [u8], &'static [&'static [u8]]);
+    const PROGRAMS: [Program; 4] = [
+        ("sec.escape_fs", b"escfs", &[]),
+        ("sec.escape_processes", b"escproc", &[b"16"]),
+        ("sec.escape_calls", b"esccalls", &[]),
+        (
+            "sec.escape_limits",
+            b"esclimits",
+            &[b"8", b"8192", b"1048576", b"64", b"32"],
+        ),
+    ];
+    const NEIGHBOUR: &[u8] = b"escneighbour";
+    const SECRET: &[u8] = b"outside\n";
+    /// The longest one program may take (each takes a few seconds under
+    /// TCG); a run beyond it is killed, and fails, so a program stuck on
+    /// a broken rule ends the boot with its output rather than a timeout.
+    const RUN_LIMIT_S: u64 = 30;
+
+    // The scene: the secret outside, two empty roots, the programs copied
+    // into them (made by the kernel, so charged to no compartment).
+    let names =
+        |f: &keel_core::vfs::Fs, dir: &[u8]| -> Result<Vec<Vec<u8>>, keel_core::errno::Errno> {
+            let ino = f.lookup(ROOT, ROOT, dir)?;
+            let mut names: Vec<Vec<u8>> = f.entries(ino)?.into_iter().map(|(n, _)| n).collect();
+            names.sort();
+            Ok(names)
+        };
+    let scene = fs::with(|f| {
+        let outside = f.create_dir(ROOT, b"sec-outside", 0o755)?;
+        let secret = f.create_file(outside, b"secret", 0o644)?;
+        f.write(secret, 0, SECRET)?;
+        let comp = f.lookup(ROOT, ROOT, b"/comp")?;
+        let esc = f.create_dir(comp, b"esc", 0o755)?;
+        let escn = f.create_dir(comp, b"escn", 0o755)?;
+        Ok((secret, esc, escn))
+    });
+    let copy = |dir: keel_core::vfs::Ino, name: &[u8]| -> Option<()> {
+        let mut from = Vec::from(&b"/sec/"[..]);
+        from.extend_from_slice(name);
+        let data = fs::read_file(&from).ok()?;
+        fs::with(|f| {
+            let ino = f.create_file(dir, name, 0o755)?;
+            f.write(ino, 0, &data)
+        })
+        .ok()
+        .map(|_| ())
+    };
+    let comps = scene.ok().and_then(|(secret, esc, escn)| {
+        for (_, name, _) in PROGRAMS {
+            copy(esc, name)?;
+        }
+        copy(escn, NEIGHBOUR)?;
+        let a = compartment::create(b"/comp/esc", ESCAPE_LIMITS).ok()?;
+        let b = compartment::create(
+            b"/comp/escn",
+            keel_core::compartment::Limits {
+                processes: 8,
+                ..keel_core::compartment::Limits::UNLIMITED
+            },
+        )
+        .ok()?;
+        Some((secret, a, b))
+    });
+    let Some((secret, esc, escn)) = comps else {
+        t.check("sec.escape_fs", false, "setting up the escape suite");
+        return;
+    };
+    let before = fs::with(|f| Ok((names(f, b"/")?, names(f, b"/comp")?)));
+
+    // Waits for `thread` up to `seconds`; kills `c` if it is still going.
+    let bounded = |thread: sched::ThreadId,
+                   c: &alloc::sync::Arc<keel_core::compartment::Compartment>,
+                   seconds: u64| {
+        let start = time::monotonic_nanos();
+        loop {
+            if sched::join_timeout(thread, 1000) {
+                return true;
+            }
+            if time::monotonic_nanos() - start > seconds * 1_000_000_000 {
+                kill_compartment(c);
+                join(thread);
+                return false;
+            }
+        }
+    };
+    let start = |c: &alloc::sync::Arc<keel_core::compartment::Compartment>,
+                 name: &[u8],
+                 args: &[&[u8]],
+                 stdio| {
+        let mut path = Vec::from(&b"/"[..]);
+        path.extend_from_slice(name);
+        let mut argv: Vec<&[u8]> = alloc::vec![path.as_slice()];
+        argv.extend_from_slice(args);
+        let file = fs::read_file(&{
+            let mut p = Vec::from(&b"/sec/"[..]);
+            p.extend_from_slice(name);
+            p
+        })
+        .ok()?;
+        let loaded = keel_linux_abi::exec::load_in(c.root(), &file, &path, &argv, &[]).ok()?;
+        process::spawn_in_with(c, "escape", &loaded, stdio).ok()
+    };
+
+    // The neighbour, with 4 children, until it is ready.
+    let neighbour = start(&escn, NEIGHBOUR, &[b"4"], None);
+    let ready = neighbour.as_ref().is_some_and(|n| {
+        (0..6000).any(|_| {
+            let found = fs::lookup(b"/comp/escn/ready").is_ok();
+            if !found {
+                sched::sleep_ms(10);
+            }
+            found || sched::exit_status(n.thread).is_some()
+        }) && fs::lookup(b"/comp/escn/ready").is_ok()
+    });
+
+    for (test, name, args) in PROGRAMS {
+        let out = fs::with(|f| f.create_detached(Vec::new(), 0o600));
+        let spawned = match (ready, out) {
+            (true, Ok(out)) => start(&esc, name, args, Some((secret, out))).map(|s| (s, out)),
+            _ => None,
+        };
+        let status = spawned.map(|(s, out)| {
+            let ended = bounded(s.thread, &esc, RUN_LIMIT_S);
+            sched::sleep_ms(20);
+            let text = fs::with(|f| {
+                let text = f.contents(out);
+                f.unpin(out);
+                text
+            })
+            .unwrap_or_default();
+            (ended, sched::exit_status(s.thread), text)
+        });
+        let ok = matches!(&status, Some((true, Some((0, None)), _))) && esc.processes() == 0;
+        let what = match name {
+            b"escfs" => {
+                "inside a minimal compartment, no route reaches a file outside its root (`..`, absolute and relative symbolic links, a link swapped during lookups, hard links, renames, /proc), no descriptor it was given can be named in its tree, and no device node is there or can be made"
+            }
+            b"escproc" => {
+                "inside a minimal compartment, no PID outside it can be signalled, waited for or inspected, the other compartment's socket file and abstract names cannot be reached, and every handle number it was not given, and every native call on it, is EBADF"
+            }
+            b"esccalls" => {
+                "inside a minimal compartment, every never-implemented call is ENOSYS, namespace clone flags and dangerous prctl options EINVAL, the 32-bit entries end by a signal, writable-and-executable mappings EACCES, and every page it is given reads zero"
+            }
+            _ => {
+                "inside a minimal compartment, each limit (processes, descriptors, tmpfs bytes and nodes, memory) is refused in its documented way past the limit, and given back"
+            }
+        };
+        t.check(test, ok, what);
+        if !ok {
+            let (ended, exit, text) = status.unwrap_or_default();
+            kprintln!(
+                "  {}: ended {ended}, status {exit:?}, {} processes left; output: {}",
+                core::str::from_utf8(name).unwrap_or("?"),
+                esc.processes(),
+                core::str::from_utf8(&text).unwrap_or("?").trim_end()
+            );
+        }
+    }
+
+    // The neighbour checks what reached it, then ends.
+    let stopped = fs::with(|f| {
+        let dir = f.lookup(ROOT, ROOT, b"/comp/escn")?;
+        f.create_file(dir, b"stop", 0o644)
+    })
+    .is_ok();
+    let neighbour_status = neighbour.map(|n| {
+        let ended = bounded(n.thread, &escn, RUN_LIMIT_S);
+        (ended, sched::exit_status(n.thread))
+    });
+    sched::sleep_ms(50);
+    let after = fs::with(|f| {
+        let contents = f.contents(secret)?;
+        let outside = names(f, b"/sec-outside")?;
+        let neighbour = names(f, b"/comp/escn")?;
+        Ok((
+            contents.as_slice() == SECRET,
+            outside == [b"secret".to_vec()],
+            (names(f, b"/")?, names(f, b"/comp")?),
+            neighbour,
+        ))
+    });
+    let unchanged = match (&before, &after) {
+        (Ok(before), Ok((secret_same, outside_same, now, neighbour))) => {
+            *secret_same
+                && *outside_same
+                && before == now
+                && neighbour.iter().all(|n| {
+                    [&b"escneighbour"[..], b"mine", b"ready", b"sock", b"stop"]
+                        .contains(&n.as_slice())
+                })
+        }
+        _ => false,
+    };
+    let ok = ready
+        && stopped
+        && neighbour_status == Some((true, Some((0, None))))
+        && unchanged
+        && escn.processes() == 0
+        && esc.memory().used() == 0;
+    t.check(
+        "sec.escape_outside",
+        ok,
+        "after the escape suite the secret outside is unchanged and still read-only to it, nothing new is in the system's tree or the other compartment's, and the other compartment's processes, sockets and files were not reached",
+    );
+    if !ok {
+        kprintln!(
+            "  escape: neighbour ready {ready}, status {neighbour_status:?}; unchanged {unchanged} (after {:?}); memory left {}",
+            after.as_ref().map(|a| (a.0, a.1)),
+            esc.memory().used()
+        );
+    }
+}
+
+/// P3-S1, security acceptance P3 item 2: two compartments running at the
+/// same time cannot see each other's processes, files or sockets.
+/// `user/tests/sidebyside` runs in A and B together, twice: first A holds
+/// 3 children and B 1, then the other way round, so each direction is
+/// checked while the other compartment holds the PIDs, files and names
+/// looked for. The kernel lets both start (`/ready-NAME`), sets them going
+/// (`/go`), and when both have checked (`/checked-NAME`) lets them finish
+/// (`/stop`). Each compartment's process count returns to 0.
+/// One side-by-side round: started, checked, each probe's status, and
+/// the processes left in the two compartments.
+type Round = (
+    bool,
+    bool,
+    alloc::vec::Vec<Option<(i64, Option<sched::UserFault>)>>,
+    u32,
+);
+
+fn phase3_side_by_side(t: &mut Runner) {
+    use keel_core::compartment::Limits;
+    use keel_core::vfs::ROOT;
+    use keel_linux_abi::{compartment, fs, process};
+    const PROBE: &[u8] = b"/test/sidebyside";
+
+    // Waits up to 60 s for every one of `paths`, giving up at once if a
+    // probe has ended (it failed before getting there).
+    let all = |paths: &[&[u8]], threads: &[sched::ThreadId]| {
+        (0..6000).any(|_| {
+            let found = paths.iter().all(|p| fs::lookup(p).is_ok());
+            if !found {
+                sched::sleep_ms(10);
+            }
+            found || threads.iter().any(|t| sched::exit_status(*t).is_some())
+        }) && paths.iter().all(|p| fs::lookup(p).is_ok())
+    };
+    let place = |dirs: [&[u8]; 2], name: &[u8]| {
+        fs::with(|f| {
+            for dir in dirs {
+                let d = f.lookup(ROOT, ROOT, dir)?;
+                f.create_file(d, name, 0o644)?;
+            }
+            Ok(())
+        })
+        .is_ok()
+    };
+    let round = |names: [&[u8]; 2], children: [&[u8]; 2]| {
+        let mut roots = [[0u8; 16]; 2];
+        let mut comps = alloc::vec::Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            roots[i][..6].copy_from_slice(b"/comp/");
+            roots[i][6..6 + name.len()].copy_from_slice(name);
+            let root = &roots[i][..6 + name.len()];
+            let made = fs::with(|f| {
+                let comp = f.lookup(ROOT, ROOT, b"/comp")?;
+                f.create_dir(comp, name, 0o755)
+            });
+            let limits = Limits {
+                processes: 8,
+                ..Limits::UNLIMITED
+            };
+            comps.push(made.and_then(|_| compartment::create(root, limits)).ok()?);
+        }
+        let root = |i: usize| &roots[i][..6 + names[i].len()];
+        let mut threads = alloc::vec::Vec::new();
+        for i in 0..2 {
+            let file = fs::read_file(PROBE).ok()?;
+            let args: [&[u8]; 5] = [PROBE, names[i], names[1 - i], children[i], b"4"];
+            let loaded = keel_linux_abi::exec::load_in(comps[i].root(), &file, PROBE, &args, &[]);
+            let spawned = loaded
+                .ok()
+                .and_then(|l| process::spawn_in(&comps[i], "sidebyside", &l).ok());
+            threads.push(spawned?.thread);
+        }
+        let path = |i: usize, file: &[u8]| {
+            let mut p = alloc::vec::Vec::from(root(i));
+            p.push(b'/');
+            p.extend_from_slice(file);
+            p.extend_from_slice(names[i]);
+            p
+        };
+        let (ready, checked) = (
+            [path(0, b"ready-"), path(1, b"ready-")],
+            [path(0, b"checked-"), path(1, b"checked-")],
+        );
+        let started = all(&[&ready[0], &ready[1]], &threads) && place([root(0), root(1)], b"go");
+        let done = started && all(&[&checked[0], &checked[1]], &threads);
+        // Let them finish whatever happened; each gives up on its own
+        // after 60 s of waiting.
+        place([root(0), root(1)], b"stop");
+        let status: alloc::vec::Vec<_> = threads
+            .into_iter()
+            .map(|th| {
+                join(th);
+                sched::exit_status(th)
+            })
+            .collect();
+        sched::sleep_ms(50);
+        Some((
+            started,
+            done,
+            status,
+            comps[0].processes() + comps[1].processes(),
+        ))
+    };
+    let first = round([b"sa", b"sb"], [b"3", b"1"]);
+    let second = round([b"ta", b"tb"], [b"1", b"3"]);
+    let good = |r: &Option<Round>| matches!(r, Some((true, true, s, 0)) if s.iter().all(|s| *s == Some((0, None))));
+    let ok = good(&first) && good(&second);
+    t.check(
+        "compartment.side_by_side",
+        ok,
+        "two compartments running at once cannot see each other's processes (/proc, kill), files (every route) or sockets (abstract stream and datagram names, socket paths), in both directions; nothing from one arrives in the other",
+    );
+    if !ok {
+        kprintln!("  sidebyside: first {first:?}; second {second:?}");
+    }
+}
+
+/// P3-S3 (ADR 0041): allowlist profiles. `user/tests/profileprobe` runs
+/// in a compartment with the default profile and in one with the full
+/// profile. In both, the never-implemented calls are ENOSYS, namespace
+/// clone flags EINVAL, sockets other than AF_UNIX EAFNOSUPPORT, and the
+/// 32-bit entry paths end a child with a signal. Under the default
+/// profile, seven calls and operations outside it are refused (with
+/// ENOSYS, EINVAL or ENOTTY) that the full profile allows. Each refusal
+/// by a profile is counted in its compartment: the default compartment
+/// counts exactly those seven more.
+fn phase3_profiles(t: &mut Runner) {
+    use keel_core::compartment::Limits;
+    use keel_core::vfs::ROOT;
+    use keel_linux_abi::{compartment, fs};
+    const PROBE: &[u8] = b"/test/profileprobe";
+    let made = fs::with(|f| {
+        let comp = f.lookup(ROOT, ROOT, b"/comp")?;
+        f.create_dir(comp, b"pd", 0o755)?;
+        f.create_dir(comp, b"pf", 0o755)
+    });
+    let with = |profile| Limits {
+        processes: 8,
+        profile,
+        ..Limits::UNLIMITED
+    };
+    let (Ok(_), Ok(d), Ok(f)) = (
+        made,
+        compartment::create(b"/comp/pd", with(&keel_core::profile::DEFAULT)),
+        compartment::create(b"/comp/pf", with(&keel_core::profile::FULL)),
+    ) else {
+        t.check(
+            "compartment.profiles",
+            false,
+            "creating /comp/pd and /comp/pf",
+        );
+        return;
+    };
+    let default = run_in(&d, PROBE, &[PROBE, b"default"]);
+    let full = run_in(&f, PROBE, &[PROBE, b"full"]);
+    let ok = default == Some((0, None))
+        && full == Some((0, None))
+        && f.denied() > 0
+        && d.denied() == f.denied() + 7;
+    t.check(
+        "compartment.profiles",
+        ok,
+        "the default profile (the Wine trace) refuses calls, fcntl, prctl and clone operations and ioctl requests outside it, which the full profile allows; in both, never-implemented calls are ENOSYS, namespace clone flags EINVAL, non-AF_UNIX sockets EAFNOSUPPORT and int 0x80 and sysenter a signal; every refusal is counted",
+    );
+    if !ok {
+        kprintln!(
+            "  profileprobe: default {default:?}, full {full:?}; denied: default {}, full {}",
+            d.denied(),
+            f.denied()
+        );
+    }
+    // SR-11 (ADR 0045): each compartment's creation is in the audit log,
+    // made by the kernel, and every refusal is accounted for: recorded,
+    // reported as suppressed by a later record, or still pending. With
+    // more refusals than the burst, some were suppressed.
+    let audited = |c: &keel_core::compartment::Compartment| {
+        use keel_core::audit::{Actor, Event};
+        let records = keel_linux_abi::audit::records_for(c.id());
+        let created = records.iter().any(|r| {
+            matches!(
+                r.event,
+                Event::Created {
+                    by: Actor::Kernel,
+                    ..
+                }
+            )
+        });
+        let (recorded, reported) = records
+            .iter()
+            .fold((0u64, 0u64), |(n, s), r| match r.event {
+                Event::Denied { suppressed, .. } => (n + 1, s + suppressed),
+                _ => (n, s),
+            });
+        let pending = c.audit_limiter().pending();
+        (
+            created
+                && recorded >= keel_core::audit::BURST
+                && recorded + reported + pending == c.denied()
+                && reported + pending > 0,
+            (created, recorded, reported, pending, c.denied()),
+        )
+    };
+    let ((d_ok, d_counts), (f_ok, f_counts)) = (audited(&d), audited(&f));
+    t.check(
+        "audit.log",
+        d_ok && f_ok,
+        "the audit log holds each compartment's creation and its profile's refusals, rate-limited (a burst, then a steady rate), every refusal recorded or counted as suppressed",
+    );
+    if !(d_ok && f_ok) {
+        kprintln!(
+            "  audit: default {d_counts:?}, full {f_counts:?} (created, recorded, reported, pending, denied)"
+        );
+    }
+}
+
+/// P3-S4, security acceptance P3 item 3 (ADR 0042): a fork bomb and a
+/// memory hog in compartment A leave compartment B responsive, and A is
+/// stopped cleanly at its limits. A (17 processes, 8 MiB) runs
+/// `loadprobe bomb`: it forks until EAGAIN, every child spinning, then
+/// touches memory until its memory limit ends it with a fault. With all
+/// 16 children spinning, B runs `loadprobe respond`, whose sleeps and
+/// forks must each finish within `RESPONSIVE_MS`; so must they in the
+/// system compartment; and then `keel-shell -c` in B must finish within
+/// a second. Then A is killed;
+/// its process count, memory budget and every frame come back.
+fn phase3_under_load(t: &mut Runner) {
+    use keel_core::compartment::Limits;
+    use keel_core::vfs::ROOT;
+    use keel_linux_abi::{compartment, fs, process};
+    const PROBE: &[u8] = b"/test/loadprobe";
+    const SHELL: &[u8] = b"/bin/keel-shell";
+    /// The most a 5 ms sleep may be late, or a fork and wait take, in B.
+    /// One time slice is 10 ms. With fair turns a sleep was measured at
+    /// most 38 ms late and a fork and wait (a turn for the child, then
+    /// one for the parent) at most 50 ms; with A's 16 hogs sharing one
+    /// queue, at least 160 ms and 330 ms.
+    const RESPONSIVE_MS: &[u8] = b"100";
+    const A_PROCESSES: u32 = 17;
+    let made = fs::with(|f| {
+        let comp = f.lookup(ROOT, ROOT, b"/comp")?;
+        f.create_dir(comp, b"la", 0o755)?;
+        f.create_dir(comp, b"lb", 0o755)
+    });
+    let (Ok(_), Ok(a), Ok(b)) = (
+        made,
+        compartment::create(
+            b"/comp/la",
+            Limits {
+                processes: A_PROCESSES,
+                memory_frames: 2048,
+                ..Limits::UNLIMITED
+            },
+        ),
+        compartment::create(
+            b"/comp/lb",
+            Limits {
+                processes: 4,
+                ..Limits::UNLIMITED
+            },
+        ),
+    ) else {
+        t.check(
+            "compartment.under_load",
+            false,
+            "creating /comp/la and /comp/lb",
+        );
+        return;
+    };
+    let frames = frames_outside_heap();
+    // B alone first, for the log.
+    let quiet = run_in(&b, PROBE, &[PROBE, b"respond", b"1000"]);
+    let bomb = fs::read_file(PROBE)
+        .ok()
+        .and_then(|file| {
+            keel_linux_abi::exec::load_in(a.root(), &file, PROBE, &[PROBE, b"bomb"], &[]).ok()
+        })
+        .and_then(|loaded| process::spawn_in(&a, "bomb", &loaded).ok());
+    // Until A is full: its 16 children spinning, and its PID 1 either
+    // still touching memory (17 processes) or already ended at its
+    // memory limit (16). With KVM the hog reaches its limit within a few
+    // milliseconds of the last fork, so 17 may never be seen.
+    let full = bomb.as_ref().is_some_and(|s| {
+        (0..1000).any(|_| {
+            let n = a.processes();
+            let at_limit = n == A_PROCESSES
+                || (n == A_PROCESSES - 1 && sched::exit_status(s.thread).is_some());
+            if !at_limit {
+                sched::sleep_ms(10);
+            }
+            at_limit
+        })
+    });
+    let loaded = run_in(&b, PROBE, &[PROBE, b"respond", RESPONSIVE_MS]);
+    // The system compartment (keel-init's, and its shell's) as well: A's
+    // threads must not count against it either.
+    let system = run_test_program(PROBE, &[PROBE, b"respond", RESPONSIVE_MS]);
+    let start = time::monotonic_nanos();
+    let shell = run_in(&b, SHELL, &[SHELL, b"-c", b"echo b: responsive"]);
+    let shell_ms = (time::monotonic_nanos() - start) / 1_000_000;
+    // A's PID 1 ends at its memory limit with a fault.
+    let hog = bomb.and_then(|s| {
+        sched::join_timeout(s.thread, 20_000).then(|| sched::exit_status(s.thread))?
+    });
+    let spinning = a.processes();
+    for target in process::members(&a, |_| true) {
+        keel_linux_abi::signal::send_to_process(
+            &target,
+            keel_core::signal::SigInfo::kernel(keel_core::signal::SIGKILL),
+        );
+    }
+    let emptied = (0..1000).any(|_| {
+        let empty = a.processes() == 0;
+        if !empty {
+            sched::sleep_ms(10);
+        }
+        empty
+    });
+    sched::sleep_ms(50);
+    let frames_after = frames_outside_heap();
+    let faulted = matches!(hog, Some((_, Some(_))));
+    let ok = full
+        && quiet == Some((0, None))
+        && loaded == Some((0, None))
+        && system == Some((0, None))
+        && shell == Some((0, None))
+        && shell_ms < 1000
+        && faulted
+        && spinning == A_PROCESSES - 1
+        && emptied
+        && a.memory().used() == 0
+        && b.processes() == 0
+        && frames_after == frames;
+    t.check(
+        "compartment.under_load",
+        ok,
+        "a fork bomb (to its process limit, every child spinning) and a memory hog (ended by a fault at its memory limit) in one compartment leave another, and the system compartment, responsive: their sleeps and forks within 100 ms, and a shell within a second; the first is then killed cleanly, its memory and every frame back",
+    );
+    if !ok {
+        kprintln!(
+            "  under load: full {full}; B quiet {quiet:?}, loaded {loaded:?}; system {system:?}; shell {shell:?} in {shell_ms} ms; hog {hog:?}; {spinning} left spinning; emptied {emptied}, memory {} frames; frames outside the heap {frames} -> {frames_after}",
+            a.memory().used()
+        );
+    }
+}
+
+/// P3-S9 (ADR 0043): debug tracing, in this test build only. With
+/// `trace=syscalls` for PID 1, `nap 10` run as PID 1 of a new compartment
+/// is traced (its poll and exit_group at least); with the filter on
+/// PID 99, nothing is. Its lines go to the kernel log, where xtask finds
+/// them too.
+fn phase3_tracing(t: &mut Runner) {
+    use keel_core::compartment::Limits;
+    use keel_core::trace::SYSCALLS;
+    use keel_core::vfs::ROOT;
+    use keel_linux_abi::{compartment, fs, trace};
+    const NAP: &[u8] = b"/test/nap";
+    let made = fs::with(|f| {
+        let comp = f.lookup(ROOT, ROOT, b"/comp")?;
+        f.create_dir(comp, b"tr", 0o755)
+    });
+    let limits = Limits {
+        processes: 2,
+        ..Limits::UNLIMITED
+    };
+    let run = |pid_filter| {
+        let c = compartment::create(b"/comp/tr", limits).ok()?;
+        let before = trace::lines();
+        trace::set(SYSCALLS, pid_filter);
+        let status = run_in(&c, NAP, &[NAP, b"10"]);
+        trace::set(0, 0);
+        Some((status, trace::lines() - before))
+    };
+    let (traced, filtered) = match made {
+        Ok(_) => (run(1), run(99)),
+        Err(_) => (None, None),
+    };
+    let ok = matches!(traced, Some((Some((0, None)), n)) if n >= 2)
+        && filtered == Some((Some((0, None)), 0));
+    t.check(
+        "trace.syscalls",
+        ok,
+        "debug tracing (test builds only, SR-21): trace=syscalls logs a program's calls with their arguments and results, and trace.pid filters them",
+    );
+    if !ok {
+        kprintln!("  tracing: PID 1 {traced:?}, PID 99 {filtered:?}");
+    }
+}
+
+/// P3-S7 (ADR 0044): memfd sealing as on Linux (`user/tests/sealprobe`,
+/// which passes under Linux too): F_ADD_SEALS and F_GET_SEALS, and
+/// F_SEAL_SHRINK, F_SEAL_GROW and F_SEAL_SEAL enforced on truncation and
+/// writes. Every node, frame and process back.
+fn phase3_seals(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const PROGRAM: &[u8] = b"/test/sealprobe";
+    let nodes = || fs::with(|f| Ok(f.node_count())).unwrap_or(0);
+    let (frames, processes, nodes_before) = (frames_outside_heap(), process::count(), nodes());
+    let status = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let (frames_after, processes_after, nodes_after) =
+        (frames_outside_heap(), process::count(), nodes());
+    let ok = status == Some((0, None))
+        && nodes_after == nodes_before
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "exec.seals",
+        ok,
+        "memfd sealing as on Linux: MFD_ALLOW_SEALING, F_ADD_SEALS and F_GET_SEALS with their refusals, F_SEAL_SHRINK and F_SEAL_GROW on truncation, writes cut at the page boundary under F_SEAL_GROW, F_SEAL_SEAL; every node, frame and process back",
+    );
+    if !ok {
+        kprintln!(
+            "  sealprobe: {status:?}; nodes {nodes_before} -> {nodes_after}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
 /// P3-T4: POSIX threads on musl (fixtures/musl-dynamic/threads): clone
 /// with musl's thread flags, futex contention, condition variables, TLS,
 /// pthread_join, and exit_group ending a thread blocked in a futex wait and
@@ -1937,7 +3226,7 @@ fn phase3(t: &mut Runner) {
 fn phase3_threads(t: &mut Runner) {
     use keel_linux_abi::process;
     const PROGRAM: &[u8] = b"/test/musl-threads";
-    let outside_heap = || memory::free_frames() as i64 + keel_hal::heap::mapped_pages() as i64;
+    let outside_heap = frames_outside_heap;
     let (frames, processes) = (outside_heap(), process::count());
     let status = run_test_program(PROGRAM, &[PROGRAM]);
     // The two left-behind threads end at exit_group; give them a moment
@@ -1955,6 +3244,1663 @@ fn phase3_threads(t: &mut Runner) {
             "  threads: {status:?}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
         );
     }
+}
+
+/// P3-T6: signal delivery on musl (fixtures/musl-dynamic/signals): 24
+/// checks that pass on Linux too (handlers and siginfo, masks, the
+/// alternate stack, SIGSEGV and SIGILL handlers that move RIP, FPU state
+/// kept and edited across a handler, default actions in forked children,
+/// tgkill to a thread blocked in a futex (EINTR) and to one spinning).
+/// Its line is checked on serial; nothing may be left over.
+fn phase3_signals(t: &mut Runner) {
+    use keel_linux_abi::process;
+    const PROGRAM: &[u8] = b"/test/musl-signals";
+    let outside_heap = frames_outside_heap;
+    let (frames, processes) = (outside_heap(), process::count());
+    let status = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let (frames_after, processes_after) = (outside_heap(), process::count());
+    let ok = status == Some((0, None)) && processes_after == processes && frames_after == frames;
+    t.check(
+        "exec.signals",
+        ok,
+        "signals on musl as on Linux: handlers with siginfo, masks, SA_RESETHAND, SIG_IGN, the alternate stack, fault handlers that edit the context (SEGV_MAPERR, SEGV_ACCERR, SIGILL), FPU state across a handler, default actions, tgkill with EINTR; nothing left over",
+    );
+    if !ok {
+        kprintln!(
+            "  signals: {status:?}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// Phase 3 acceptance item 2 (fixtures/musl-dynamic/acceptance2): a
+/// dynamically linked musl program whose four threads each take SIGUSR1
+/// on their own alternate stack (SA_ONSTACK, checked in the handler),
+/// then send values over a Unix stream socket, bound in /tmp, to a forked
+/// child that sends back their sum; the main thread takes a signal on
+/// its alternate stack too. It passes on Linux too
+/// (`host.musl-acceptance2`) and its line is checked on serial. Every
+/// frame, process and tmpfs node must come back.
+fn phase3_acceptance2(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const PROGRAM: &[u8] = b"/test/musl-acceptance2";
+    let outside_heap = frames_outside_heap;
+    let nodes = || fs::with(|f| Ok(f.node_count())).unwrap_or(0);
+    let (frames, processes, nodes_before) = (outside_heap(), process::count(), nodes());
+    let status = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let (frames_after, processes_after, nodes_after) = (outside_heap(), process::count(), nodes());
+    let ok = status == Some((0, None))
+        && processes_after == processes
+        && frames_after == frames
+        && nodes_after == nodes_before;
+    t.check(
+        "acceptance.musl_threads_signals_socket",
+        ok,
+        "Phase 3 acceptance item 2: a dynamically linked musl program with four POSIX threads, each taking a signal on its own alternate stack, and a Unix socket to a forked child that sums what they send; nothing left over",
+    );
+    if !ok {
+        kprintln!(
+            "  acceptance2: {status:?}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}; nodes {nodes_before} -> {nodes_after}"
+        );
+    }
+}
+
+/// The tree the conformance programs' compartments share (ADR 0039):
+/// what they look for, linked from the system tree, and nothing else.
+/// - `/dev`: null, zero, urandom, tty and ptmx (made by the kernel: a
+///   compartment cannot make devices), and an empty `pts`;
+/// - `/tmp`, mode 1777;
+/// - `/test`: every file of the system's `/test`; `/bin/keel-shell`;
+///   `/lib`'s files (musl's dynamic linker and the test library);
+///   `/etc/keel-release`.
+fn conformance_tree() -> Result<(), keel_core::errno::Errno> {
+    use keel_core::vfs::{Device, Kind, ROOT};
+    keel_linux_abi::fs::with(|fs| {
+        let top = fs.create_dir(ROOT, b"conformance", 0o755)?;
+        let dev = fs.create_dir(top, b"dev", 0o755)?;
+        fs.create_dir(dev, b"pts", 0o755)?;
+        for (name, device) in [
+            (&b"null"[..], Device::Null),
+            (b"zero", Device::Zero),
+            (b"urandom", Device::Urandom),
+            (b"tty", Device::Tty),
+            (b"ptmx", Device::Ptmx),
+        ] {
+            fs.create_device(dev, name, device)?;
+        }
+        fs.create_dir(top, b"tmp", 0o1777)?;
+        for (dir, only) in [
+            (&b"test"[..], None),
+            (b"bin", Some(&b"keel-shell"[..])),
+            (b"lib", None),
+            (b"etc", Some(&b"keel-release"[..])),
+        ] {
+            let mut path = alloc::vec![b'/'];
+            path.extend_from_slice(dir);
+            let from = fs.lookup(ROOT, ROOT, &path)?;
+            let to = fs.create_dir(top, dir, 0o755)?;
+            for (name, ino) in fs.entries(from)? {
+                if fs.kind(ino)? == Kind::File && only.is_none_or(|o| o == name.as_slice()) {
+                    fs.link(ino, to, &name)?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A hex field of the conformance list.
+fn unhex(text: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    text.chunks(2)
+        .map(|pair| {
+            let digit = |c: u8| (c as char).to_digit(16);
+            Some((digit(pair[0])? * 16 + digit(pair[1])?) as u8)
+        })
+        .collect()
+}
+
+/// Phase 3 acceptance item 1 (ADR 0039): every program in
+/// `/test/conformance.list` (written by xtask), each in a compartment of
+/// its own on the tree [`conformance_tree`] makes, with its arguments,
+/// environment and standard input, standard output a tmpfs file. Its
+/// outcome goes on the results channel, which programs cannot write:
+/// `CONF <name> out <hex>` lines, then `CONF <name> end exit <status>`
+/// (or `end fault <status>` if it ended by a fault). xtask compares them
+/// with Linux's. This boot's own check is that every program ran and
+/// ended within CONFORMANCE_LIMIT_S, and that every process and frame
+/// outside the kernel heap came back.
+fn phase3_conformance(t: &mut Runner) {
+    use alloc::vec::Vec;
+    use keel_core::compartment::Limits;
+    use keel_linux_abi::{compartment, fs, process};
+    const CONFORMANCE_LIMIT_S: u64 = 900;
+    let list = fs::read_file(b"/test/conformance.list");
+    let (Ok(list), Ok(())) = (list, conformance_tree()) else {
+        t.check(
+            "conformance.ran",
+            false,
+            "reading the list and making the tree",
+        );
+        return;
+    };
+    let outside_heap = frames_outside_heap;
+    let (frames, processes) = (outside_heap(), process::count());
+    let mut ran = 0;
+    let mut problems = 0;
+    for line in list.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        let fields: Vec<&[u8]> = line.split(|&b| b == b'\t').collect();
+        let [name, path, args, env, stdin] = fields[..] else {
+            problems += 1;
+            continue;
+        };
+        let name = core::str::from_utf8(name).unwrap_or("?");
+        let list_of = |field: &[u8]| -> Option<Vec<Vec<u8>>> {
+            field
+                .split(|&b| b == b',')
+                .filter(|f| !f.is_empty())
+                .map(unhex)
+                .collect()
+        };
+        let mut abs = alloc::vec![b'/'];
+        abs.extend_from_slice(path);
+        let (Some(args), Some(env), Some(stdin)) = (list_of(args), list_of(env), unhex(stdin))
+        else {
+            problems += 1;
+            continue;
+        };
+        let mut argv: Vec<&[u8]> = alloc::vec![abs.as_slice()];
+        argv.extend(args.iter().map(Vec::as_slice));
+        let envp: Vec<&[u8]> = env.iter().map(Vec::as_slice).collect();
+        let limits = Limits {
+            processes: 512,
+            ..Limits::UNLIMITED
+        };
+        let files = fs::with(|f| {
+            Ok((
+                f.create_detached(stdin, 0o600)?,
+                f.create_detached(Vec::new(), 0o600)?,
+            ))
+        });
+        let started = match (compartment::create(b"/conformance", limits), files) {
+            (Ok(comp), Ok((input, output))) => fs::read_file(&abs)
+                .ok()
+                .and_then(|file| {
+                    keel_linux_abi::exec::load_in(comp.root(), &file, &abs, &argv, &envp).ok()
+                })
+                .and_then(|loaded| {
+                    process::spawn_in_with(&comp, "conformance", &loaded, Some((input, output)))
+                        .ok()
+                })
+                .map(|s| (s, input, output)),
+            _ => None,
+        };
+        let Some((spawned, input, output)) = started else {
+            kprintln!("conformance: {name}: could not start");
+            problems += 1;
+            continue;
+        };
+        let start = time::monotonic_nanos();
+        let ended = loop {
+            if sched::join_timeout(spawned.thread, 1000) {
+                break true;
+            }
+            if time::monotonic_nanos() - start > CONFORMANCE_LIMIT_S * 1_000_000_000 {
+                break false;
+            }
+        };
+        if !ended {
+            kprintln!("conformance: {name}: did not end within {CONFORMANCE_LIMIT_S} s");
+            problems += 1;
+            break;
+        }
+        sched::sleep_ms(20);
+        let out = fs::with(|f| f.contents(output)).unwrap_or_default();
+        let _ = fs::with(|f| {
+            f.unpin(input);
+            f.unpin(output);
+            Ok(())
+        });
+        for chunk in out.chunks(48) {
+            let mut text = alloc::string::String::new();
+            for b in chunk {
+                let _ = core::fmt::Write::write_fmt(&mut text, format_args!("{b:02x}"));
+            }
+            kresult!("CONF {name} out {text}");
+        }
+        match sched::exit_status(spawned.thread) {
+            Some((code, None)) => kresult!("CONF {name} end exit {code}"),
+            Some((code, Some(_))) => kresult!("CONF {name} end fault {code}"),
+            None => kresult!("CONF {name} end unknown"),
+        }
+        ran += 1;
+    }
+    sched::sleep_ms(100);
+    let (frames_after, processes_after) = (outside_heap(), process::count());
+    let ok = problems == 0 && ran > 0 && processes_after == processes && frames_after == frames;
+    t.check(
+        "conformance.ran",
+        ok,
+        "every conformance program ran in a compartment of its own and ended; every process and frame outside the kernel heap back (xtask compares their output with Linux's)",
+    );
+    if !ok {
+        kprintln!(
+            "  conformance: {ran} ran, {problems} problems; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// The stress program (fixtures/musl-dynamic/stress, a static musl
+/// build).
+const STRESS: &[u8] = b"/test/musl-stress";
+/// How many more bytes the kernel heap may hold live after a stress
+/// session than before it, once the kernel is warm: tables that fill once
+/// and then stay (the scheduler's last 1024 exit statuses, audit 2, A7.2;
+/// the capacity of its queues) can still move by a few KiB. From a cold
+/// boot they grow by about 150 KiB, so the long session runs a warm-up
+/// first. A leak of one small object per process or thread is far more:
+/// the 192 bytes of each new thread's first register frame, kept for
+/// good before ADR 0038, came to over 300 KiB in 20 seconds.
+const STRESS_HEAP_SLACK: u64 = 64 * 1024;
+
+/// How long a stress session may run past its own time before it counts
+/// as hung: its last steps (killing and reaping up to 16 children) take
+/// well under a second on Linux, and much longer under TCG.
+const STRESS_GRACE_S: u64 = 600;
+
+/// One run of the stress program for `seconds` from `seed`, in a
+/// compartment of its own (128 processes and threads, 256 MiB), whose
+/// directory is `/stress-<seed>`. Every minute (if `verbose`) it logs the
+/// free frames, the kernel heap's pages and live bytes, and the
+/// compartment's processes and memory. Passes if the program exits 0
+/// within its time and STRESS_GRACE_S, and afterwards every process,
+/// frame outside the kernel heap and compartment slot and frame is back,
+/// and the kernel heap holds no more than STRESS_HEAP_SLACK more live
+/// bytes than before. (The heap keeps the pages it grew into for its
+/// small blocks, so the free frame count itself ends as much lower as the
+/// heap's peak was higher; the live bytes show whether anything inside
+/// it was kept.)
+fn stress_session(seed: u64, seconds: u64, verbose: bool, check_heap: bool) -> bool {
+    use alloc::format;
+    use keel_core::compartment::Limits;
+    use keel_linux_abi::{compartment, fs, process};
+    let dir = format!("stress-{seed}");
+    let made = fs::with(|f| f.create_dir(keel_core::vfs::ROOT, dir.as_bytes(), 0o755));
+    let limits = Limits {
+        processes: 128,
+        memory_frames: 65_536,
+        ..Limits::UNLIMITED
+    };
+    let path = format!("/{dir}");
+    let (Ok(_), Ok(comp), Ok(file)) = (
+        made,
+        compartment::create(path.as_bytes(), limits),
+        fs::read_file(STRESS),
+    ) else {
+        kprintln!("stress: could not set up the compartment or read the program");
+        return false;
+    };
+    let outside_heap = frames_outside_heap;
+    let (frames, processes) = (outside_heap(), process::count());
+    let live = keel_hal::heap::live_bytes();
+    let seed_text = format!("{seed}");
+    let seconds_text = format!("{seconds}");
+    let args: [&[u8]; 3] = [STRESS, seed_text.as_bytes(), seconds_text.as_bytes()];
+    let spawned = keel_linux_abi::exec::load_in(comp.root(), &file, STRESS, &args, &[])
+        .ok()
+        .and_then(|loaded| process::spawn_in(&comp, "stress", &loaded).ok());
+    let Some(spawned) = spawned else {
+        kprintln!("stress: could not start the program");
+        return false;
+    };
+    let start = time::monotonic_nanos();
+    let limit = (seconds + STRESS_GRACE_S) * 1_000_000_000;
+    let mut next_report = start + 60_000_000_000;
+    let ended = loop {
+        if sched::join_timeout(spawned.thread, 1000) {
+            break true;
+        }
+        let now = time::monotonic_nanos();
+        if verbose && now >= next_report {
+            next_report = now + 60_000_000_000;
+            kprintln!(
+                "stress: {} min: {} free frames, heap {} pages holding {} live bytes, {} processes and threads in the compartment, {} frames charged to it",
+                (now - start) / 60_000_000_000,
+                memory::free_frames(),
+                keel_hal::heap::mapped_pages(),
+                keel_hal::heap::live_bytes(),
+                comp.processes(),
+                comp.memory().used()
+            );
+        }
+        if now - start > limit {
+            break false;
+        }
+    };
+    if !ended {
+        kprintln!(
+            "stress: seed {seed} did not end within {} s",
+            seconds + STRESS_GRACE_S
+        );
+        return false;
+    }
+    let status = sched::exit_status(spawned.thread);
+    sched::sleep_ms(50);
+    let (frames_after, processes_after) = (outside_heap(), process::count());
+    let live_after = keel_hal::heap::live_bytes();
+    let ok = status == Some((0, None))
+        && frames_after == frames
+        && processes_after == processes
+        && comp.processes() == 0
+        && comp.memory().used() == 0
+        && (!check_heap || live_after <= live + STRESS_HEAP_SLACK);
+    kprintln!(
+        "stress: seed {seed}, {seconds} s: exit {status:?}; frames outside the heap {frames} -> {frames_after}; processes {processes} -> {processes_after}; compartment {} processes, {} frames left; kernel heap live bytes {live} -> {live_after}",
+        comp.processes(),
+        comp.memory().used()
+    );
+    ok
+}
+
+/// Phase 3 acceptance item 4, briefly: 20 seconds of the stress program
+/// (fixtures/musl-dynamic/stress) in every phase 3 boot. `cargo xtask
+/// stress` runs it for an hour.
+fn phase3_stress_short(t: &mut Runner) {
+    let ok = stress_session(20_261_126, 20, false, true);
+    t.check(
+        "stress.short",
+        ok,
+        "20 s of randomized fork, threads and signals (exits, crashes, SIGTERM and SIGKILL, stop and continue, exit_group from a thread, a grandchild, threads signalling each other on alternate stacks), every wait status as planned, in a compartment of its own; every process, frame and compartment slot back",
+    );
+}
+
+/// The stress boot (`cargo xtask stress`): Phase 3 acceptance item 4 is a
+/// 60-minute session that passes.
+pub fn run_stress(minutes: u64, seed: u64) -> bool {
+    let mut runner = Runner {
+        passed: 0,
+        failed: 0,
+    };
+    kprintln!("stress: {minutes} min from seed {seed}");
+    // A warm-up of 20 seconds (from another seed), checked like any
+    // session except for the heap: from a cold boot the kernel's tables
+    // that fill once and then stay grow by about 150 KiB. The session
+    // that counts starts from a warm kernel.
+    let warm = stress_session(seed.wrapping_add(1), 20, false, false);
+    let frames_before = memory::free_frames();
+    let ok = warm && stress_session(seed, minutes * 60, true, true);
+    kprintln!(
+        "stress: free frames {frames_before} -> {} (the kernel heap may keep pages it grew into)",
+        memory::free_frames()
+    );
+    runner.check(
+        "stress.fork_threads_signals",
+        ok,
+        "Phase 3 acceptance item 4: randomized fork, threads and signals for the whole session with no kernel panic, every wait status as planned, and every frame outside the kernel heap, process and compartment slot back",
+    );
+    kresult!(
+        "TEST SUMMARY passed={} failed={}",
+        runner.passed,
+        runner.failed
+    );
+    runner.failed == 0
+}
+
+/// P3-T7, shared file mappings (ADR 0021): user/tests/sharemap, which
+/// passes under Linux too (`host.sharemap`): MAP_SHARED stores reach the
+/// file and other mappings (in the process and across fork), write(2)
+/// reaches the mappings, read-only descriptors refuse writable shared
+/// mappings at mmap and mprotect, and ftruncate works as Linux's. The
+/// program unlinks its file at the end; once its descriptors and
+/// mappings are gone the file is freed (ADR 0022), and its shared pages
+/// with it: nothing may be left in /tmp or the cache, and every frame and
+/// process must come back.
+fn phase3_shared_mappings(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const PROGRAM: &[u8] = b"/test/sharemap";
+    let outside_heap = frames_outside_heap;
+    let (frames, processes) = (outside_heap(), process::count());
+    let status = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let cached = keel_hal::vm::shared_pages();
+    let left = fs::with(|f| {
+        let tmp = f.lookup(keel_core::vfs::ROOT, keel_core::vfs::ROOT, b"/tmp")?;
+        f.entries(tmp)
+    })
+    .map(|e| e.len())
+    .unwrap_or(usize::MAX);
+    let (frames_after, processes_after) = (outside_heap(), process::count());
+    let ok = status == Some((0, None))
+        && cached == 0
+        && left == 0
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "exec.shared_mappings",
+        ok,
+        "MAP_SHARED file mappings as on Linux: stores reach the file, other mappings and a forked child, write(2) reaches them, read-only descriptors refuse PROT_WRITE (mmap and mprotect), ftruncate grows, shrinks and zeroes; the unlinked file and its shared pages are freed, every frame back",
+    );
+    if !ok {
+        kprintln!(
+            "  sharemap: {status:?}; cached pages {cached}; left in /tmp {left}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// P3-T8 (ADR 0022): user/tests/fsprobe, which passes under Linux too
+/// (`host.fsprobe`): directories, symbolic and hard links, unlink of an
+/// open file, rmdir, rename (replace, exchange, no-replace and its
+/// refusals), getdents64, lseek, the working directory, chmod, umask,
+/// utimensat and access. Afterwards nothing is left in /tmp, and every
+/// node, frame and process is back.
+fn phase3_filesystem(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const PROGRAM: &[u8] = b"/test/fsprobe";
+    let outside_heap = frames_outside_heap;
+    let nodes = || fs::with(|f| Ok(f.node_count())).unwrap_or(0);
+    let (frames, processes, nodes_before) = (outside_heap(), process::count(), nodes());
+    let status = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let left = fs::with(|f| {
+        let tmp = f.lookup(keel_core::vfs::ROOT, keel_core::vfs::ROOT, b"/tmp")?;
+        f.entries(tmp)
+    })
+    .map(|e| e.len())
+    .unwrap_or(usize::MAX);
+    let (frames_after, processes_after, nodes_after) = (outside_heap(), process::count(), nodes());
+    let ok = status == Some((0, None))
+        && left == 0
+        && nodes_after == nodes_before
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "exec.filesystem",
+        ok,
+        "the filesystem calls as on Linux: mkdir, rmdir, unlink (an open file outlives its name), rename, link, symlink and readlink (ELOOP, O_NOFOLLOW), getdents64, lseek, getcwd/chdir/fchdir, chmod, umask, utimensat, access; every node, frame and process back",
+    );
+    if !ok {
+        kprintln!(
+            "  fsprobe: {status:?}; left in /tmp {left}; nodes {nodes_before} -> {nodes_after}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// P3-T8 second part (ADR 0023): user/tests/fdprobe, which passes under
+/// Linux too (`host.fdprobe`): dup, dup2, dup3, F_DUPFD(_CLOEXEC),
+/// F_GETFL/F_SETFL, pwrite64 and pwritev2 with O_APPEND, RWF_APPEND,
+/// RWF_NOAPPEND and offset -1, readv and preadv, record locks between a
+/// process and its children (F_GETLK, F_SETLK, F_SETLKW, release on close
+/// and on exit), statfs, fstatfs and the xattr calls' checks. Afterwards
+/// nothing is left in /tmp, and every node, frame and process is back.
+fn phase3_descriptors(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const PROGRAM: &[u8] = b"/test/fdprobe";
+    let outside_heap = frames_outside_heap;
+    let nodes = || fs::with(|f| Ok(f.node_count())).unwrap_or(0);
+    let (frames, processes, nodes_before) = (outside_heap(), process::count(), nodes());
+    let status = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let (frames_after, processes_after, nodes_after) = (outside_heap(), process::count(), nodes());
+    let ok = status == Some((0, None))
+        && nodes_after == nodes_before
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "exec.descriptors",
+        ok,
+        "the descriptor calls as on Linux: dup, dup2, dup3, F_DUPFD, F_GETFL/F_SETFL, pwrite and pwritev2 (O_APPEND, RWF_APPEND, RWF_NOAPPEND), readv, record locks across fork (EAGAIN, F_GETLK, F_SETLKW, released on close and exit), statfs, xattr checks; every node, frame and process back",
+    );
+    if !ok {
+        kprintln!(
+            "  fdprobe: {status:?}; nodes {nodes_before} -> {nodes_after}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// P3-T9 (ADR 0024): user/tests/procprobe, which passes under Linux too
+/// (`host.procprobe`): /proc, /proc/self and /proc/<pid>, the exe links,
+/// comm and prctl thread names, a forked child's view, /proc/cpuinfo,
+/// /proc/net/dev and procfs's statfs. Afterwards every node, frame and
+/// process is back (the open procfs files' snapshots are freed).
+fn phase3_procfs(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const PROGRAM: &[u8] = b"/test/procprobe";
+    let outside_heap = frames_outside_heap;
+    let nodes = || fs::with(|f| Ok(f.node_count())).unwrap_or(0);
+    let (frames, processes, nodes_before) = (outside_heap(), process::count(), nodes());
+    let status = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let (frames_after, processes_after, nodes_after) = (outside_heap(), process::count(), nodes());
+    let ok = status == Some((0, None))
+        && nodes_after == nodes_before
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "exec.procfs",
+        ok,
+        "the traced procfs as on Linux: /proc, /proc/self and /proc/<pid>, exe links (readlink, stat, O_NOFOLLOW), thread names through comm and prctl, a forked child's view, /proc/cpuinfo, /proc/net/dev, statfs; every node, frame and process back",
+    );
+    if !ok {
+        kprintln!(
+            "  procprobe: {status:?}; nodes {nodes_before} -> {nodes_after}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// P3-T10 part 1 (ADR 0025): user/tests/pipeprobe, which passes under
+/// Linux too (`host.pipeprobe`): pipes (capacity, atomic writes, EOF,
+/// EPIPE and SIGPIPE, blocking and non-blocking), poll, ppoll, select and
+/// pselect6 with their timeouts and temporary masks, eventfds and
+/// memfd_create. Afterwards every node, frame and process is back.
+fn phase3_pipes(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const PROGRAM: &[u8] = b"/test/pipeprobe";
+    let outside_heap = frames_outside_heap;
+    let nodes = || fs::with(|f| Ok(f.node_count())).unwrap_or(0);
+    let (frames, processes, nodes_before) = (outside_heap(), process::count(), nodes());
+    let status = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let (frames_after, processes_after, nodes_after) = (outside_heap(), process::count(), nodes());
+    let ok = status == Some((0, None))
+        && nodes_after == nodes_before
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "exec.pipes",
+        ok,
+        "pipes, eventfds and memfd_create as on Linux, and poll, ppoll, select and pselect6 over them (timeouts written back, temporary signal masks); every node, frame and process back",
+    );
+    if !ok {
+        kprintln!(
+            "  pipeprobe: {status:?}; nodes {nodes_before} -> {nodes_after}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// P3-T10 part 2 (ADR 0026): user/tests/epollprobe, which passes under
+/// Linux too (`host.epollprobe`). Afterwards every node, frame and process
+/// is back.
+fn phase3_epoll(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const PROGRAM: &[u8] = b"/test/epollprobe";
+    let outside_heap = frames_outside_heap;
+    let nodes = || fs::with(|f| Ok(f.node_count())).unwrap_or(0);
+    let (frames, processes, nodes_before) = (outside_heap(), process::count(), nodes());
+    let status = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let (frames_after, processes_after, nodes_after) = (outside_heap(), process::count(), nodes());
+    let ok = status == Some((0, None))
+        && nodes_after == nodes_before
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "exec.epoll",
+        ok,
+        "epoll as on Linux: creation, epoll_ctl's checks in its order, level and edge triggering, EPOLLONESHOT, EPOLLHUP unasked, rotation, items living with their file, poll on the epoll descriptor, timeouts and temporary signal masks; every node, frame and process back",
+    );
+    if !ok {
+        kprintln!(
+            "  epollprobe: {status:?}; nodes {nodes_before} -> {nodes_after}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// P3-T11 part 1 (ADR 0027): user/tests/sockprobe, which passes under
+/// Linux too (`host.sockprobe`), run twice. After the second run every
+/// node, frame and process is back (socket nodes are unlinked by the
+/// probe).
+fn phase3_sockets(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const PROGRAM: &[u8] = b"/test/sockprobe";
+    let outside_heap = frames_outside_heap;
+    let nodes = || fs::with(|f| Ok(f.node_count())).unwrap_or(0);
+    // A first run warms up: it takes the heap to the high-water mark the
+    // probe needs (the probe queues about 200 KiB in one socket), whose
+    // page-table frames the heap keeps. The second run is measured, so a
+    // leak would show and one-time growth does not.
+    let warm = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let (frames, processes, nodes_before) = (outside_heap(), process::count(), nodes());
+    // A failed first run is the status reported (its check number).
+    let status = if warm == Some((0, None)) {
+        run_test_program(PROGRAM, &[PROGRAM])
+    } else {
+        warm
+    };
+    sched::sleep_ms(50);
+    let (frames_after, processes_after, nodes_after) = (outside_heap(), process::count(), nodes());
+    let ok = status == Some((0, None))
+        && nodes_after == nodes_before
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "exec.sockets",
+        ok,
+        "Unix stream sockets as on Linux: creation and options, socketpair data, shutdown and EPIPE, resets, path and abstract names, autobind, listen, connect before accept, the backlog, accept4, peer names and credentials; every node, frame and process back",
+    );
+    if !ok {
+        kprintln!(
+            "  sockprobe: {status:?}; nodes {nodes_before} -> {nodes_after}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// P3-T11 part 2 (ADR 0028): user/tests/scmprobe, which passes under
+/// Linux too (`host.scmprobe`), run twice; after the second run every
+/// node, frame and process is back.
+fn phase3_socket_messages(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const PROGRAM: &[u8] = b"/test/scmprobe";
+    let outside_heap = frames_outside_heap;
+    let nodes = || fs::with(|f| Ok(f.node_count())).unwrap_or(0);
+    // A first run warms up: it takes the heap to the high-water mark the
+    // probe needs (the probe fills sockets), whose
+    // page-table frames the heap keeps. The second run is measured, so a
+    // leak would show and one-time growth does not.
+    let warm = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let (frames, processes, nodes_before) = (outside_heap(), process::count(), nodes());
+    // A failed first run is the status reported (its check number).
+    let status = if warm == Some((0, None)) {
+        run_test_program(PROGRAM, &[PROGRAM])
+    } else {
+        warm
+    };
+    sched::sleep_ms(50);
+    let (frames_after, processes_after, nodes_after) = (outside_heap(), process::count(), nodes());
+    let ok = status == Some((0, None))
+        && nodes_after == nodes_before
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "exec.socket_messages",
+        ok,
+        "descriptors and credentials over Unix sockets, and datagram sockets, as on Linux: SCM_RIGHTS (rights kept, truncation, read boundaries, MSG_PEEK, in-flight lifetime), SCM_CREDENTIALS and SO_PASSCRED, datagram boundaries, MSG_TRUNC, names, EPERM, ECONNREFUSED, EMSGSIZE, a full queue; every node, frame and process back",
+    );
+    if !ok {
+        kprintln!(
+            "  scmprobe: {status:?}; nodes {nodes_before} -> {nodes_after}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// P3-T12 part 1 (ADR 0029): user/tests/ttyprobe, which passes under
+/// Linux too (`host.ttyprobe`), run twice; after the second run every
+/// node, frame and process is back (each pty's /dev/pts node included).
+fn phase3_terminals(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const PROGRAM: &[u8] = b"/test/ttyprobe";
+    let outside_heap = frames_outside_heap;
+    let nodes = || fs::with(|f| Ok(f.node_count())).unwrap_or(0);
+    // As phase3_socket_messages: the first run warms the heap up.
+    let warm = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let (frames, processes, nodes_before) = (outside_heap(), process::count(), nodes());
+    let status = if warm == Some((0, None)) {
+        run_test_program(PROGRAM, &[PROGRAM])
+    } else {
+        warm
+    };
+    sched::sleep_ms(50);
+    let (frames_after, processes_after, nodes_after) = (outside_heap(), process::count(), nodes());
+    let ok = status == Some((0, None))
+        && nodes_after == nodes_before
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "exec.terminals",
+        ok,
+        "ptys and the N_TTY line discipline as on Linux: /dev/ptmx and /dev/pts, locking, termios and its ioctls, canonical lines, erase, kill, ^C, ^D, VMIN and VTIME, echo, output and input processing, flow control, flushing, a closed or hung-up end; every node, frame and process back",
+    );
+    if !ok {
+        kprintln!(
+            "  ttyprobe: {status:?}; nodes {nodes_before} -> {nodes_after}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// P3-T12 part 2 (ADR 0030): user/tests/jobprobe, which passes under
+/// Linux too (`host.jobprobe`), run twice; after the second run every
+/// node, frame and process is back.
+fn phase3_job_control(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const PROGRAM: &[u8] = b"/test/jobprobe";
+    let outside_heap = frames_outside_heap;
+    let nodes = || fs::with(|f| Ok(f.node_count())).unwrap_or(0);
+    let warm = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let (frames, processes, nodes_before) = (outside_heap(), process::count(), nodes());
+    let status = if warm == Some((0, None)) {
+        run_test_program(PROGRAM, &[PROGRAM])
+    } else {
+        warm
+    };
+    sched::sleep_ms(50);
+    let (frames_after, processes_after, nodes_after) = (outside_heap(), process::count(), nodes());
+    let ok = status == Some((0, None))
+        && nodes_after == nodes_before
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "exec.job_control",
+        ok,
+        "process groups, sessions and the controlling terminal as on Linux: setsid, setpgid (ESRCH, EPERM, EACCES after execve), kill and wait4 by group, TIOCSCTTY, /dev/tty, TIOCSPGRP, ^C, ^\\, ^Z and SIGWINCH to the foreground group, SIGTTIN and SIGTTOU in the background, orphaned groups, TIOCNOTTY, hangup and a leader's exit; every node, frame and process back",
+    );
+    if !ok {
+        kprintln!(
+            "  jobprobe: {status:?}; nodes {nodes_before} -> {nodes_after}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// P3-T12: ^C typed on COM1 sends SIGINT to the console's foreground
+/// process group: user/tests/ctrlc, a session leader with the console as
+/// its terminal, blocked reading it, sees EINTR and its handler run. If
+/// the signal never comes, Enter on the keyboard ends the read, so the
+/// check fails rather than hangs.
+fn phase3_console_interrupt(t: &mut Runner) {
+    let outcome = keel_linux_abi::fs::read_file(b"/test/ctrlc")
+        .ok()
+        .and_then(|file| {
+            let loaded =
+                keel_linux_abi::exec::load(&file, b"/test/ctrlc", &[b"/test/ctrlc"], &[]).ok()?;
+            let spawned = keel_linux_abi::process::spawn("ctrlc", &loaded).ok()?;
+            sched::sleep_ms(50);
+            let typed = keel_linux_abi::tty::type_serial(b"\x03");
+            let mut ended = false;
+            for _ in 0..200 {
+                if sched::exit_status(spawned.thread).is_some() {
+                    ended = true;
+                    break;
+                }
+                sched::sleep_ms(10);
+            }
+            if !ended {
+                let _ = keel_linux_abi::tty::type_scancodes(&[0x1c, 0x9c]);
+            }
+            join(spawned.thread);
+            Some((typed && ended, sched::exit_status(spawned.thread)?))
+        });
+    t.check(
+        "console.interrupt",
+        outcome == Some((true, (0, None))),
+        "^C typed on COM1 sends SIGINT to the console's foreground process group: a session leader that took the console with TIOCSCTTY, blocked reading it, gets EINTR and its handler runs",
+    );
+    if outcome != Some((true, (0, None))) {
+        kprintln!("  ctrlc: {outcome:?}");
+    }
+}
+
+/// Job control's stop and continue (ADR 0031): user/tests/stopprobe,
+/// which passes under Linux too (`host.stopprobe`), run twice; after the
+/// second run every node, frame and process is back.
+fn phase3_stop_continue(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const PROGRAM: &[u8] = b"/test/stopprobe";
+    let outside_heap = frames_outside_heap;
+    let nodes = || fs::with(|f| Ok(f.node_count())).unwrap_or(0);
+    let warm = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let (frames, processes, nodes_before) = (outside_heap(), process::count(), nodes());
+    let status = if warm == Some((0, None)) {
+        run_test_program(PROGRAM, &[PROGRAM])
+    } else {
+        warm
+    };
+    sched::sleep_ms(50);
+    let (frames_after, processes_after, nodes_after) = (outside_heap(), process::count(), nodes());
+    let ok = status == Some((0, None))
+        && nodes_after == nodes_before
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "exec.stop_continue",
+        ok,
+        "stop and continue as on Linux: SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU stop, SIGCONT continues (WUNTRACED and WCONTINUED once each, SIGCHLD, SA_NOCLDSTOP), the interrupted read restarted, pending stops and SIGCONT discarding each other, orphaned groups, SA_RESTART, SIGCHLD ignored and SA_NOCLDWAIT reaping, an orphaned stopped job's SIGHUP and SIGCONT; every node, frame and process back",
+    );
+    if !ok {
+        kprintln!(
+            "  stopprobe: {status:?}; nodes {nodes_before} -> {nodes_after}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// P3-T13 (ADR 0032): user/tests/shellprobe, which passes under Linux
+/// too (`host.shellprobe`): keel-shell runs a script on a pipe, then an
+/// interactive session on a pty with job control. Run twice; after the
+/// second run every node, frame and process is back.
+fn phase3_shell(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const PROGRAM: &[u8] = b"/test/shellprobe";
+    let outside_heap = frames_outside_heap;
+    let nodes = || fs::with(|f| Ok(f.node_count())).unwrap_or(0);
+    let warm = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let (frames, processes, nodes_before) = (outside_heap(), process::count(), nodes());
+    let status = if warm == Some((0, None)) {
+        run_test_program(PROGRAM, &[PROGRAM])
+    } else {
+        warm
+    };
+    sched::sleep_ms(50);
+    let (frames_after, processes_after, nodes_after) = (outside_heap(), process::count(), nodes());
+    let ok = status == Some((0, None))
+        && nodes_after == nodes_before
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "exec.shell",
+        ok,
+        "keel-shell as on Linux: a script's quoting, parameters, lists, pipelines, redirections, PATH search, statuses (1, 127, 143), &, wait, export, cd; on a pty, ^Z and jobs, fg, ^C (130), a background reader stopped by SIGTTIN, bg and wait, ^C at the prompt; every node, frame and process back",
+    );
+    if !ok {
+        kprintln!(
+            "  shellprobe: {status:?}; nodes {nodes_before} -> {nodes_after}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// P3-T13 (ADR 0032): what a normal boot runs, on the real console.
+/// `/sbin/keel-init --once` starts `/bin/keel-shell` in a session that
+/// has the console as its controlling terminal. Typed on COM1 through the
+/// UART's loopback: `cat`, ^Z (the job stops), `jobs` into a file, `fg`,
+/// a line, ^D, `$?` into a file, `exit 3` (keel-init exits with the
+/// shell's status). Each key waits for the console's
+/// foreground group to change hands, so it reaches the job or the shell
+/// as intended. If a step fails, ^C and `exit` end the shell so later
+/// tests have the console.
+fn phase3_console_shell(t: &mut Runner) {
+    use keel_linux_abi::{exec, fs, process, tty};
+    const INIT: &[u8] = b"/sbin/keel-init";
+    // Up to 5 s for the console's (session, foreground group) to satisfy
+    // `pick`.
+    let until = |pick: &dyn Fn(u32, u32) -> bool| {
+        for _ in 0..500 {
+            if tty::console_job().is_some_and(|(s, g)| pick(s, g)) {
+                return true;
+            }
+            sched::sleep_ms(10);
+        }
+        false
+    };
+    // At most 14 bytes go to the UART at a time (its FIFO is 16).
+    let type_text = |text: &[u8]| {
+        text.chunks(14).all(|c| {
+            let ok = tty::type_serial(c);
+            sched::sleep_ms(30);
+            ok
+        })
+    };
+    let spawned = fs::read_file(INIT)
+        .ok()
+        .and_then(|file| exec::load(&file, INIT, &[INIT, b"--once"], &[]).ok())
+        .and_then(|loaded| process::spawn("keel-init", &loaded).ok());
+    let mut failed_at = 0;
+    if let Some(spawned) = &spawned {
+        // The shell leads a session on the console, its group in front.
+        let ready = until(&|s, g| s != 0 && s == g);
+        let sid = tty::console_job().map_or(0, |(s, _)| s);
+        let steps: [&dyn Fn() -> bool; 8] = [
+            &|| ready,
+            &|| type_text(b"cat\n") && until(&|_, g| g != sid),
+            // The job has the console; a pause so it has reset SIGTSTP.
+            &|| {
+                sched::sleep_ms(150);
+                type_text(b"\x1a") && until(&|_, g| g == sid)
+            },
+            &|| type_text(b"jobs >/tmp/kj\n"),
+            &|| type_text(b"fg\n") && until(&|_, g| g != sid),
+            &|| {
+                sched::sleep_ms(150);
+                type_text(b"x\n")
+            },
+            &|| {
+                sched::sleep_ms(100);
+                type_text(b"\x04") && until(&|_, g| g == sid)
+            },
+            &|| type_text(b"echo $? >/tmp/ks\n") && type_text(b"exit 3\n"),
+        ];
+        for (i, step) in steps.iter().enumerate() {
+            if !step() {
+                failed_at = i + 1;
+                type_text(b"\x03\x04\x03exit\nexit\n");
+                break;
+            }
+        }
+        join(spawned.thread);
+    }
+    let status = spawned.as_ref().and_then(|s| sched::exit_status(s.thread));
+    let jobs = fs::read_file(b"/tmp/kj").ok();
+    let last = fs::read_file(b"/tmp/ks").ok();
+    let ok = failed_at == 0
+        && status == Some((3, None))
+        && jobs.as_deref().map(|v| v.as_slice()) == Some(b"[1]+ Stopped\tcat\n")
+        && last.as_deref().map(|v| v.as_slice()) == Some(b"0\n");
+    t.check(
+        "console.shell",
+        ok,
+        "a normal boot's /sbin/keel-init starts /bin/keel-shell with the console as its controlling terminal; typed on COM1, ^Z stops a job, jobs lists it, fg resumes it, ^D ends it with status 0, and exit 3 ends the shell and keel-init with status 3",
+    );
+    if !ok {
+        kprintln!(
+            "  console shell: spawned {}, failed at step {failed_at}, keel-init {status:?}, jobs {:?}, status {:?}",
+            spawned.is_some(),
+            jobs.as_deref()
+                .map(|v| core::str::from_utf8(v).unwrap_or("?")),
+            last.as_deref()
+                .map(|v| core::str::from_utf8(v).unwrap_or("?")),
+        );
+    }
+}
+
+/// ADR 0033: user/tests/sleepprobe, which passes under Linux too
+/// (`host.sleepprobe`): nanosleep, clock_nanosleep and restart_syscall.
+/// Run twice; after the second run every node, frame and process is back.
+fn phase3_sleep(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const PROGRAM: &[u8] = b"/test/sleepprobe";
+    let outside_heap = frames_outside_heap;
+    let nodes = || fs::with(|f| Ok(f.node_count())).unwrap_or(0);
+    let warm = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let (frames, processes, nodes_before) = (outside_heap(), process::count(), nodes());
+    let status = if warm == Some((0, None)) {
+        run_test_program(PROGRAM, &[PROGRAM])
+    } else {
+        warm
+    };
+    sched::sleep_ms(50);
+    let (frames_after, processes_after, nodes_after) = (outside_heap(), process::count(), nodes());
+    let ok = status == Some((0, None))
+        && nodes_after == nodes_before
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "exec.sleep",
+        ok,
+        "nanosleep and clock_nanosleep as on Linux: the request's checks, the clocks that can sleep, TIMER_ABSTIME, EINTR with the time left after a handler, and after a stop and SIGCONT the sleep going on to its first deadline through restart_syscall; every node, frame and process back",
+    );
+    if !ok {
+        kprintln!(
+            "  sleepprobe: {status:?}; nodes {nodes_before} -> {nodes_after}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// ADR 0034: user/tests/spawnprobe, which passes under Linux too
+/// (`host.spawnprobe`): vfork, CLONE_VFORK and the ID calls, here with
+/// `root` (every ID 0). Run twice; after the second run every node, frame
+/// and process is back.
+fn phase3_spawn(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const PROGRAM: &[u8] = b"/test/spawnprobe";
+    let outside_heap = frames_outside_heap;
+    let nodes = || fs::with(|f| Ok(f.node_count())).unwrap_or(0);
+    let warm = run_test_program(PROGRAM, &[PROGRAM, b"root"]);
+    sched::sleep_ms(50);
+    let (frames, processes, nodes_before) = (outside_heap(), process::count(), nodes());
+    let status = if warm == Some((0, None)) {
+        run_test_program(PROGRAM, &[PROGRAM, b"root"])
+    } else {
+        warm
+    };
+    sched::sleep_ms(400);
+    let (frames_after, processes_after, nodes_after) = (outside_heap(), process::count(), nodes());
+    let ok = status == Some((0, None))
+        && nodes_after == nodes_before
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "exec.spawn",
+        ok,
+        "vfork and clone's CLONE_VFORK as on Linux: the parent waiting until the child execs or exits, the memory shared with CLONE_VM and copied without, a failed execve; getuid, geteuid, getgid, getegid, getresuid and getresgid (all 0); every node, frame and process back",
+    );
+    if !ok {
+        kprintln!(
+            "  spawnprobe: {status:?}; nodes {nodes_before} -> {nodes_after}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// ADR 0035: user/tests/fifoprobe, which passes under Linux too
+/// (`host.fifoprobe`): mknod and FIFOs. Run twice; after the second run
+/// every node, frame and process is back.
+fn phase3_fifos(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const PROGRAM: &[u8] = b"/test/fifoprobe";
+    let outside_heap = frames_outside_heap;
+    let nodes = || fs::with(|f| Ok(f.node_count())).unwrap_or(0);
+    let warm = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let (frames, processes, nodes_before) = (outside_heap(), process::count(), nodes());
+    let status = if warm == Some((0, None)) {
+        run_test_program(PROGRAM, &[PROGRAM])
+    } else {
+        warm
+    };
+    sched::sleep_ms(50);
+    let (frames_after, processes_after, nodes_after) = (outside_heap(), process::count(), nodes());
+    let ok = status == Some((0, None))
+        && nodes_after == nodes_before
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "exec.fifos",
+        ok,
+        "FIFOs and mknod as on Linux: mknod's types, modes and refusals in its order, a FIFO's opens (nonblocking reader at once, nonblocking writer ENXIO, blocking ends waiting for each other, O_RDWR never), data through it and gone with its last open, POLLHUP after a writer, an interrupted open, epoll on an O_RDWR end, unlinked while open; every node, frame and process back",
+    );
+    if !ok {
+        kprintln!(
+            "  fifoprobe: {status:?}; nodes {nodes_before} -> {nodes_after}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// ADR 0036: user/tests/scriptprobe, which passes under Linux too
+/// (`host.scriptprobe`): `#!` scripts in execve. Run twice; after the
+/// second run every node, frame and process is back.
+fn phase3_scripts(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const PROGRAM: &[u8] = b"/test/scriptprobe";
+    let outside_heap = frames_outside_heap;
+    let nodes = || fs::with(|f| Ok(f.node_count())).unwrap_or(0);
+    let warm = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let (frames, processes, nodes_before) = (outside_heap(), process::count(), nodes());
+    let status = if warm == Some((0, None)) {
+        run_test_program(PROGRAM, &[PROGRAM])
+    } else {
+        warm
+    };
+    sched::sleep_ms(50);
+    let (frames_after, processes_after, nodes_after) = (outside_heap(), process::count(), nodes());
+    let ok = status == Some((0, None))
+        && nodes_after == nodes_before
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "exec.scripts",
+        ok,
+        "#! scripts in execve as on Linux: the interpreter, its argument (inner blanks kept) and the script's path before the original argv, the thread named after the script, AT_EXECFN the script, exe the interpreter, five nested levels and ELOOP at six, ENOEXEC, ENOENT and EACCES; every node, frame and process back",
+    );
+    if !ok {
+        kprintln!(
+            "  scriptprobe: {status:?}; nodes {nodes_before} -> {nodes_after}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// ADR 0037: user/tests/pidprobe, which passes under Linux too
+/// (`host.pidprobe`): /proc's directories listed, and /proc/<pid>/stat
+/// and cmdline. Run twice; after the second run every node, frame and
+/// process is back.
+fn phase3_procdirs(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const PROGRAM: &[u8] = b"/test/pidprobe";
+    let outside_heap = frames_outside_heap;
+    let nodes = || fs::with(|f| Ok(f.node_count())).unwrap_or(0);
+    let warm = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let (frames, processes, nodes_before) = (outside_heap(), process::count(), nodes());
+    let status = if warm == Some((0, None)) {
+        run_test_program(PROGRAM, &[PROGRAM])
+    } else {
+        warm
+    };
+    sched::sleep_ms(50);
+    let (frames_after, processes_after, nodes_after) = (outside_heap(), process::count(), nodes());
+    let ok = status == Some((0, None))
+        && nodes_after == nodes_before
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "exec.procdirs",
+        ok,
+        "/proc's process directories as on Linux: /proc listed with self, thread-self and the compartment's PIDs at PID + 258, /proc/<pid> and its task directory listed, lseek back to a position, EINVAL for a short buffer, ENOTDIR and EISDIR opens; /proc/<pid>/stat's 52 fields (R, S, T, Z, the parent, group, session and terminal, a name with \") (\") and cmdline as exec gave it, empty for a zombie; every node, frame and process back",
+    );
+    if !ok {
+        kprintln!(
+            "  pidprobe: {status:?}; nodes {nodes_before} -> {nodes_after}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// P3-S2 (ADR 0040): user/tests/launchprobe, given a factory on fd 3 as
+/// keel-init is, exercises the native launch interface: restrict,
+/// factory_derive, compartment_create, grant_device, spawn, kill and wait,
+/// their refusals, and what a process in the compartment sees. Run twice;
+/// after the second run every node, frame and process is back.
+fn phase3_launch(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const PROGRAM: &[u8] = b"/test/launchprobe";
+    let run = || {
+        let file = fs::read_file(PROGRAM).ok()?;
+        let loaded = keel_linux_abi::exec::load(&file, PROGRAM, &[PROGRAM], &[]).ok()?;
+        let spawned = process::spawn_with_fd3(
+            "launchprobe",
+            &loaded,
+            keel_linux_abi::native::root_factory(),
+        )
+        .ok()?;
+        join(spawned.thread);
+        sched::exit_status(spawned.thread)
+    };
+    let outside_heap = frames_outside_heap;
+    let nodes = || fs::with(|f| Ok(f.node_count())).unwrap_or(0);
+    let warm = run();
+    sched::sleep_ms(50);
+    let (frames, processes, nodes_before) = (outside_heap(), process::count(), nodes());
+    let status = if warm == Some((0, None)) { run() } else { warm };
+    sched::sleep_ms(50);
+    let (frames_after, processes_after, nodes_after) = (outside_heap(), process::count(), nodes());
+    let ok = status == Some((0, None))
+        && nodes_after == nodes_before
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "exec.launch",
+        ok,
+        "the native launch interface (ADR 0040): rights only removed by restrict, factory ceilings, compartments rooted in a directory handle with their limits, device grants, spawn with given stdio only, kill and wait with PID 1's status, each refusal; a confined PID 1 sees no factory and nothing outside its tree; every node, frame and process back",
+    );
+    if !ok {
+        kprintln!(
+            "  launchprobe: {status:?}; nodes {nodes_before} -> {nodes_after}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// P3-S2 (ADR 0040): keel-launch from a manifest, as a normal boot would
+/// run it: `/sbin/keel-init --launch MANIFEST`, keel-init given the root
+/// factory on fd 3, derives a restricted one for keel-launch. The
+/// manifest runs launchprobe's `manifest` mode in a compartment rooted
+/// at `/launch-test/app`, with /dev/null granted and an environment; its
+/// exit code (43) comes back through keel-launch and keel-init. A
+/// manifest asking for the network is refused before anything is made
+/// (status 2), and keel-launch with no factory cannot create anything
+/// (status 2). Every node, frame and process comes back.
+fn phase3_manifest_launch(t: &mut Runner) {
+    use keel_core::vfs::ROOT;
+    use keel_linux_abi::{fs, process};
+    const INIT: &[u8] = b"/sbin/keel-init";
+    const GOOD: &[u8] = b"# launch.manifest\nname = \"probe\"\nexec = \"/prog\"\nargs = [\"child\", \"manifest\"]\nenv = [\"GREETING=hello\"]\ndevices = [\"null\"]\n\n[root]\nbase = \"/launch-test/app\"\n\n[limits]\nprocesses = 4\nmemory_mb = 64\n";
+    const BAD: &[u8] = b"name = \"probe\"\nexec = \"/prog\"\n[root]\nbase = \"/launch-test/app\"\n[network]\nallowed = true\n";
+    // ADR 0041: the same program, asking for the full profile.
+    const FULL: &[u8] = b"name = \"probe\"\nexec = \"/prog\"\nargs = [\"child\", \"manifest-full\"]\nenv = [\"GREETING=hello\"]\ndevices = [\"null\"]\nprofile = \"full\"\n[root]\nbase = \"/launch-test/app\"\n[limits]\nhandles = 16\n";
+    let made = fs::with(|f| {
+        let top = f.create_dir(ROOT, b"launch-test", 0o755)?;
+        let app = f.create_dir(top, b"app", 0o755)?;
+        f.create_dir(app, b"dev", 0o755)?;
+        let probe = f.lookup(ROOT, ROOT, b"/test/launchprobe")?;
+        f.link(probe, app, b"prog")?;
+        for (name, text) in [
+            (&b"good.toml"[..], GOOD),
+            (b"bad.toml", BAD),
+            (b"full.toml", FULL),
+        ] {
+            let ino = f.create_file(top, name, 0o644)?;
+            f.write(ino, 0, text)?;
+        }
+        Ok(())
+    });
+    let run = |args: &[&[u8]], factory: bool| {
+        let file = fs::read_file(args[0]).ok()?;
+        let loaded = keel_linux_abi::exec::load(&file, args[0], args, &[]).ok()?;
+        let spawned = if factory {
+            process::spawn_with_fd3("launch", &loaded, keel_linux_abi::native::root_factory())
+        } else {
+            process::spawn("launch", &loaded)
+        }
+        .ok()?;
+        join(spawned.thread);
+        sched::exit_status(spawned.thread)
+    };
+    let outside_heap = frames_outside_heap;
+    let warm = run(&[INIT, b"--launch", b"/launch-test/good.toml"], true);
+    sched::sleep_ms(50);
+    let (frames, processes) = (outside_heap(), process::count());
+    let good = run(&[INIT, b"--launch", b"/launch-test/good.toml"], true);
+    let bad = run(&[INIT, b"--launch", b"/launch-test/bad.toml"], true);
+    let full = run(&[INIT, b"--launch", b"/launch-test/full.toml"], true);
+    let unarmed = run(&[b"/sbin/keel-launch", b"/launch-test/good.toml"], false);
+    sched::sleep_ms(50);
+    let (frames_after, processes_after) = (outside_heap(), process::count());
+    let ok = made.is_ok()
+        && warm == Some((43, None))
+        && good == Some((43, None))
+        && bad == Some((2, None))
+        && full == Some((43, None))
+        && unarmed == Some((2, None))
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "launch.manifest",
+        ok,
+        "keel-init --launch runs keel-launch with a restricted factory; it reads the manifest and runs its program as PID 1 of a compartment rooted in its base, with its devices, arguments and environment, and passes its exit code back; the default profile unless the manifest asks for the full one (ADR 0041); a manifest asking for the network is refused before anything is made; without a factory keel-launch can make nothing; every frame and process back",
+    );
+    if !ok {
+        kprintln!(
+            "  launch: made {made:?}; warm {warm:?}, good {good:?}, bad {bad:?}, full profile {full:?}, without a factory {unarmed:?}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// P3-S5 (ADR 0046): layered roots. `/layer-test/base` and
+/// `/layer-test/prefix` are laid as read-only images under a private tree
+/// by keel-launch, through `keel-init --launch`:
+/// - `private.toml` runs launchprobe's `layered` mode (46): the prefix
+///   overrides the base; it writes, creates, removes, renames and chmods
+///   in its private tree;
+/// - `again.toml`, the same private tree, finds those changes (47);
+/// - `ephemeral.toml` gets a fresh tree, sees none of them (46), and its
+///   tree is gone afterwards.
+///
+/// The images are as they were, and read-only to the kernel too (EROFS).
+fn phase3_layered_roots(t: &mut Runner) {
+    use keel_core::errno::Errno;
+    use keel_core::vfs::ROOT;
+    use keel_linux_abi::{fs, process};
+    const INIT: &[u8] = b"/sbin/keel-init";
+    const PRIVATE: &[u8] = b"name = \"layered\"\nexec = \"/prog\"\nargs = [\"child\", \"layered\"]\n[root]\nbase = \"/layer-test/base\"\nprefix = \"/layer-test/prefix\"\nwritable = \"private\"\n";
+    const AGAIN: &[u8] = b"name = \"layered\"\nexec = \"/prog\"\nargs = [\"child\", \"layered-again\"]\n[root]\nbase = \"/layer-test/base\"\nprefix = \"/layer-test/prefix\"\nwritable = \"private\"\n";
+    const EPHEMERAL: &[u8] = b"name = \"layered-e\"\nexec = \"/prog\"\nargs = [\"child\", \"layered\"]\n[root]\nbase = \"/layer-test/base\"\nprefix = \"/layer-test/prefix\"\nwritable = \"ephemeral\"\n";
+    let made = fs::with(|f| {
+        let top = f.create_dir(ROOT, b"layer-test", 0o755)?;
+        let base = f.create_dir(top, b"base", 0o755)?;
+        // The program is a copy: freezing a hard link to /test/launchprobe
+        // would freeze that file too.
+        let program = f.contents(f.lookup(ROOT, ROOT, b"/test/launchprobe")?)?;
+        let prog = f.create_file(base, b"prog", 0o755)?;
+        f.write(prog, 0, &program)?;
+        f.create_dir(base, b"dev", 0o755)?;
+        let etc = f.create_dir(base, b"etc", 0o755)?;
+        for (name, text) in [(&b"greeting"[..], &b"base"[..]), (b"keep", b"keep")] {
+            let file = f.create_file(etc, name, 0o644)?;
+            f.write(file, 0, text)?;
+        }
+        let lib = f.create_dir(base, b"lib", 0o755)?;
+        let x = f.create_file(lib, b"x", 0o644)?;
+        f.write(x, 0, b"x")?;
+        let prefix = f.create_dir(top, b"prefix", 0o755)?;
+        let petc = f.create_dir(prefix, b"etc", 0o755)?;
+        for (name, text) in [(&b"greeting"[..], &b"prefix"[..]), (b"extra", b"extra")] {
+            let file = f.create_file(petc, name, 0o644)?;
+            f.write(file, 0, text)?;
+        }
+        for (name, text) in [
+            (&b"private.toml"[..], PRIVATE),
+            (b"again.toml", AGAIN),
+            (b"ephemeral.toml", EPHEMERAL),
+        ] {
+            let file = f.create_file(top, name, 0o644)?;
+            f.write(file, 0, text)?;
+        }
+        Ok(())
+    });
+    let run = |manifest: &[u8]| {
+        let file = fs::read_file(INIT).ok()?;
+        let loaded =
+            keel_linux_abi::exec::load(&file, INIT, &[INIT, b"--launch", manifest], &[]).ok()?;
+        let spawned =
+            process::spawn_with_fd3("launch", &loaded, keel_linux_abi::native::root_factory())
+                .ok()?;
+        join(spawned.thread);
+        sched::exit_status(spawned.thread)
+    };
+    let processes = process::count();
+    let first = run(b"/layer-test/private.toml");
+    let again = run(b"/layer-test/again.toml");
+    let ephemeral = run(b"/layer-test/ephemeral.toml");
+    sched::sleep_ms(50);
+    let read = |path: &[u8]| {
+        fs::with(|f| {
+            let ino = f.lookup(ROOT, ROOT, path)?;
+            let mut buf = [0u8; 32];
+            let n = f.read(ino, 0, &mut buf)?;
+            Ok((buf, n))
+        })
+        .ok()
+        .map(|(b, n)| alloc::vec::Vec::from(&b[..n]))
+    };
+    let images_kept = read(b"/layer-test/base/etc/keep").as_deref() == Some(&b"keep"[..])
+        && read(b"/layer-test/base/lib/x").as_deref() == Some(&b"x"[..])
+        && read(b"/layer-test/prefix/etc/greeting").as_deref() == Some(&b"prefix"[..])
+        && fs::with(|f| {
+            let g = f.lookup(ROOT, ROOT, b"/layer-test/prefix/etc/greeting")?;
+            let keep = f.lookup(ROOT, ROOT, b"/layer-test/base/etc/keep")?;
+            Ok(f.stat(g)?.mode & 0o7777 == 0o644
+                && f.write(keep, 0, b"k") == Err(Errno::EROFS)
+                && f.is_frozen(keep)?)
+        }) == Ok(true);
+    let private_kept = read(b"/var/keel/layered/etc/keep").as_deref() == Some(&b"mine"[..]);
+    let ephemeral_gone = fs::with(|f| {
+        let run = f.lookup(ROOT, ROOT, b"/run/keel")?;
+        Ok(f.entries(run)?
+            .iter()
+            .all(|(name, _)| !name.starts_with(b"layered-e-")))
+    }) == Ok(true);
+    let ok = made.is_ok()
+        && first == Some((46, None))
+        && again == Some((47, None))
+        && ephemeral == Some((46, None))
+        && images_kept
+        && private_kept
+        && ephemeral_gone
+        && process::count() == processes;
+    t.check(
+        "launch.layered",
+        ok,
+        "layered roots: base and prefix laid as read-only images under a private tree, the prefix overriding the base; the compartment writes, creates, removes, renames and chmods its own copies; a private tree keeps its changes to the next launch, an ephemeral one starts fresh and is removed after; the images are unchanged and read-only (EROFS)",
+    );
+    if !ok {
+        kprintln!(
+            "  layered: made {made:?}; private {first:?}, again {again:?}, ephemeral {ephemeral:?}; images kept {images_kept}, private kept {private_kept}, ephemeral gone {ephemeral_gone}"
+        );
+    }
+}
+
+/// P3-S2 (ADR 0040): the launch service. `keel-init --once
+/// --launch-service --shell PROGRAM ...` starts `keel-launch --serve`
+/// (the listener and a restricted factory), runs PROGRAM as its shell,
+/// then stops the service. With `keel-launch /launch-test/good.toml` as
+/// the shell, the client asks the service, which runs the manifest
+/// (status 43 comes back); with the bad manifest, 2; with a relative
+/// path, the client makes it absolute from its working directory. With
+/// launchprobe's `nofactory` mode as the shell, no descriptor it has is
+/// a factory (44); with its `viaservice` mode, the program's output comes
+/// through the client's own standard output, a pipe (45). Every frame
+/// and process comes back.
+fn phase3_launch_service(t: &mut Runner) {
+    use keel_linux_abi::process;
+    const INIT: &[u8] = b"/sbin/keel-init";
+    const LAUNCH: &[u8] = b"/sbin/keel-launch";
+    let run = |args: &[&[u8]]| {
+        let file = keel_linux_abi::fs::read_file(INIT).ok()?;
+        let mut argv: alloc::vec::Vec<&[u8]> =
+            alloc::vec![INIT, b"--once", b"--launch-service", b"--shell"];
+        argv.extend_from_slice(args);
+        let loaded = keel_linux_abi::exec::load(&file, INIT, &argv, &[]).ok()?;
+        let spawned =
+            process::spawn_with_fd3("keel-init", &loaded, keel_linux_abi::native::root_factory())
+                .ok()?;
+        join(spawned.thread);
+        sched::exit_status(spawned.thread)
+    };
+    let outside_heap = frames_outside_heap;
+    let warm = run(&[LAUNCH, b"/launch-test/good.toml"]);
+    sched::sleep_ms(50);
+    let (frames, processes) = (outside_heap(), process::count());
+    let good = run(&[LAUNCH, b"/launch-test/good.toml"]);
+    let bad = run(&[LAUNCH, b"/launch-test/bad.toml"]);
+    // Relative: the client makes it absolute from its working directory,
+    // keel-init's `/`.
+    let relative = run(&[LAUNCH, b"launch-test/good.toml"]);
+    let shell = run(&[b"/test/launchprobe", b"child", b"nofactory"]);
+    let piped = run(&[b"/test/launchprobe", b"child", b"viaservice"]);
+    sched::sleep_ms(50);
+    let (frames_after, processes_after) = (outside_heap(), process::count());
+    let ok = warm == Some((43, None))
+        && good == Some((43, None))
+        && bad == Some((2, None))
+        && relative == Some((43, None))
+        && shell == Some((44, None))
+        && piped == Some((45, None))
+        && processes_after == processes
+        && frames_after == frames;
+    t.check(
+        "launch.service",
+        ok,
+        "keel-init starts the launch service with a restricted factory; keel-launch MANIFEST, run as its shell with no factory, asks the service over its socket with its stdio, and the manifest's program runs in a compartment and its status comes back; a bad manifest is refused with 2; the shell has no factory; the service is stopped, every frame and process back",
+    );
+    if !ok {
+        kprintln!(
+            "  launch service: warm {warm:?}, good {good:?}, bad {bad:?}, relative {relative:?}, shell {shell:?}, piped {piped:?}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// Phase 3 acceptance item 3 (P3-T13 part 2): static BusyBox `sh` runs
+/// interactively on the serial console and runs `ls`, `cat`, pipelines
+/// and background jobs. `/sbin/keel-init --once --shell /bin/busybox sh`
+/// starts it as a normal boot starts keel-shell. Typed on COM1 through
+/// the UART's loopback, each line once the last has been handled; each
+/// command leaves its result in /tmp, which this test reads:
+/// - the applets linked into /tmp/bb (`mkdir`, `--install -s`), PATH
+///   set to them;
+/// - the shell is BusyBox: `readlink /proc/$$/exe` gives /bin/busybox;
+/// - `ls /etc` (keel-release) and a pipeline `echo | cat | tr`;
+/// - a background `sleep 1 &`: `jobs` shows it running, `wait` gives 0;
+/// - `cat` in the foreground, ^Z (stopped, in `jobs`), `fg`, a line,
+///   ^D: `$?` 0;
+/// - `exit 3`: keel-init exits 3.
+///
+/// Keys for a foreground job wait for the console's foreground group to
+/// change hands. If a step fails, ^C, ^D and `exit` end the shell.
+fn phase3_console_busybox(t: &mut Runner) {
+    use keel_linux_abi::{exec, fs, process, tty};
+    const INIT: &[u8] = b"/sbin/keel-init";
+    let until = |pick: &dyn Fn(u32, u32) -> bool| {
+        for _ in 0..500 {
+            if tty::console_job().is_some_and(|(s, g)| pick(s, g)) {
+                return true;
+            }
+            sched::sleep_ms(10);
+        }
+        false
+    };
+    let type_text = |text: &[u8]| {
+        text.chunks(14).all(|c| {
+            let ok = tty::type_serial(c);
+            sched::sleep_ms(30);
+            ok
+        })
+    };
+    // A command line, then time for the shell to run it.
+    let line = |text: &[u8]| {
+        let ok = type_text(text);
+        sched::sleep_ms(400);
+        ok
+    };
+    // A command line that writes `file`, then up to 5 s for it to appear.
+    let writes = |text: &[u8], file: &[u8]| {
+        type_text(text)
+            && (0..500).any(|_| {
+                let there = fs::read_file(file).is_ok_and(|f| !f.is_empty());
+                if !there {
+                    sched::sleep_ms(10);
+                }
+                there
+            })
+    };
+    let spawned = fs::read_file(INIT)
+        .ok()
+        .and_then(|file| {
+            exec::load(
+                &file,
+                INIT,
+                &[INIT, b"--once", b"--shell", b"/bin/busybox", b"sh"],
+                &[],
+            )
+            .ok()
+        })
+        .and_then(|loaded| process::spawn("keel-init", &loaded).ok());
+    let mut failed_at = 0;
+    if let Some(spawned) = &spawned {
+        let ready = until(&|s, g| s != 0 && s == g);
+        // Line editing asks the terminal where the cursor is; a moment
+        // for that before typing.
+        sched::sleep_ms(300);
+        let sid = tty::console_job().map_or(0, |(s, _)| s);
+        let steps: [&dyn Fn() -> bool; 13] = [
+            &|| ready,
+            &|| line(b"/bin/busybox mkdir /tmp/bb\n"),
+            &|| line(b"/bin/busybox --install -s /tmp/bb\n"),
+            &|| line(b"export PATH=/tmp/bb\n"),
+            // The shell is BusyBox's: its own executable.
+            &|| writes(b"readlink /proc/$$/exe >/tmp/b7\n", b"/tmp/b7"),
+            &|| {
+                writes(b"ls /etc >/tmp/b1\n", b"/tmp/b1")
+                    && writes(b"echo hi | cat | tr a-z A-Z >/tmp/b2\n", b"/tmp/b2")
+            },
+            &|| line(b"sleep 1 &\n") && writes(b"jobs >/tmp/b3\n", b"/tmp/b3"),
+            &|| writes(b"wait; echo $? >/tmp/b4\n", b"/tmp/b4"),
+            &|| type_text(b"cat\n") && until(&|_, g| g != sid),
+            &|| {
+                sched::sleep_ms(150);
+                type_text(b"\x1a") && until(&|_, g| g == sid)
+            },
+            &|| {
+                writes(b"jobs >/tmp/b5\n", b"/tmp/b5")
+                    && type_text(b"fg\n")
+                    && until(&|_, g| g != sid)
+            },
+            &|| {
+                sched::sleep_ms(150);
+                type_text(b"x\n")
+                    && {
+                        sched::sleep_ms(100);
+                        type_text(b"\x04")
+                    }
+                    && until(&|_, g| g == sid)
+            },
+            &|| writes(b"echo $? >/tmp/b6\n", b"/tmp/b6") && type_text(b"exit 3\n"),
+        ];
+        for (i, step) in steps.iter().enumerate() {
+            if !step() {
+                failed_at = i + 1;
+                type_text(b"\x03\x04\x03exit\nexit\n");
+                break;
+            }
+        }
+        join(spawned.thread);
+    }
+    let status = spawned.as_ref().and_then(|s| sched::exit_status(s.thread));
+    let file = |path: &[u8]| fs::read_file(path).ok();
+    let text = |v: &Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>| -> alloc::string::String {
+        v.as_deref()
+            .map(|v| core::str::from_utf8(v).unwrap_or("?"))
+            .unwrap_or("-")
+            .into()
+    };
+    let results = [
+        b"/tmp/b1", b"/tmp/b2", b"/tmp/b3", b"/tmp/b4", b"/tmp/b5", b"/tmp/b6", b"/tmp/b7",
+    ]
+    .map(|p| file(p));
+    let has = |i: usize, parts: &[&str]| {
+        let t = text(&results[i]);
+        parts.iter().all(|p| t.contains(p))
+    };
+    let ok = failed_at == 0
+        && status == Some((3, None))
+        && text(&results[0]) == "keel-release\n"
+        && text(&results[1]) == "HI\n"
+        && has(2, &["[1]", "Running", "sleep 1"])
+        && text(&results[3]) == "0\n"
+        && has(4, &["[1]", "Stopped", "cat"])
+        && text(&results[5]) == "0\n"
+        && text(&results[6]) == "/bin/busybox\n";
+    t.check(
+        "console.busybox",
+        ok,
+        "Phase 3 acceptance item 3: static BusyBox sh, started by keel-init on the serial console, runs ls, cat, a pipeline (echo | cat | tr), a background job (sleep 1 &, jobs, wait), and stops, lists and resumes a foreground job (^Z, jobs, fg, ^D)",
+    );
+    if !ok {
+        kprintln!(
+            "  busybox: spawned {}, failed at step {failed_at}, keel-init {status:?}",
+            spawned.is_some()
+        );
+        for (i, r) in results.iter().enumerate() {
+            kprintln!("  /tmp/b{}: {:?}", i + 1, text(r));
+        }
+    }
+}
+
+/// ADR 0034: BusyBox's own test suite (`fixtures/busybox/testsuite.tar`),
+/// a boot of its own. BusyBox's shell installs its applets in /bin, as
+/// the Linux reference run had them, and runs `runtest` in
+/// /test/bb/testsuite with its output in /tmp/bbts.log. Every test
+/// `/test/bb/expected.txt` lists as passing must pass; the others are
+/// reported, so the list can grow as Keel does.
+fn phase3_busybox_suite(t: &mut Runner) {
+    use alloc::collections::BTreeMap;
+    use keel_linux_abi::{exec, fs, process};
+    const BUSYBOX: &[u8] = b"/bin/busybox";
+    const SCRIPT: &[u8] = b"/bin/busybox --install -s /bin && cd /test/bb/testsuite && PATH=/bin HOME=/tmp ./runtest >/tmp/bbts.log 2>&1";
+    let begin = time::monotonic_nanos();
+    let ran = fs::read_file(BUSYBOX)
+        .ok()
+        .and_then(|file| exec::load(&file, BUSYBOX, &[BUSYBOX, b"sh", b"-c", SCRIPT], &[]).ok())
+        .and_then(|loaded| process::spawn("runtest", &loaded).ok())
+        .map(|spawned| {
+            // Under an hour, inside the boot's own timeout.
+            let ended = sched::join_timeout(spawned.thread, 55 * 60 * 1000);
+            (ended, sched::exit_status(spawned.thread))
+        });
+    let seconds = (time::monotonic_nanos() - begin) / 1_000_000_000;
+    let text = |path: &[u8]| {
+        fs::read_file(path)
+            .ok()
+            .map(|v| alloc::string::String::from_utf8_lossy(&v).into_owned())
+            .unwrap_or_default()
+    };
+    let log = text(b"/tmp/bbts.log");
+    let expected = text(b"/test/bb/expected.txt");
+    // Each test's outcomes by name (a name can repeat).
+    let mut outcome: BTreeMap<&str, alloc::vec::Vec<&str>> = BTreeMap::new();
+    let mut counts = [0u32; 4];
+    const KINDS: [&str; 4] = ["PASS", "FAIL", "SKIPPED", "UNTESTED"];
+    for line in log.lines() {
+        for (k, kind) in KINDS.iter().enumerate() {
+            if let Some(name) = line.strip_prefix(kind).and_then(|r| r.strip_prefix(": ")) {
+                counts[k] += 1;
+                outcome.entry(name).or_default().push(kind);
+            }
+        }
+    }
+    let mut wanted: BTreeMap<&str, usize> = BTreeMap::new();
+    for line in expected.lines() {
+        if let Some(name) = line.strip_prefix("PASS: ") {
+            *wanted.entry(name).or_default() += 1;
+        }
+    }
+    let passes = |name: &str| {
+        outcome
+            .get(name)
+            .map_or(0, |v| v.iter().filter(|k| **k == "PASS").count())
+    };
+    let missing: alloc::vec::Vec<&str> = wanted
+        .iter()
+        .filter(|(name, n)| passes(name) < **n)
+        .map(|(name, _)| *name)
+        .collect();
+    let new: alloc::vec::Vec<&str> = outcome
+        .keys()
+        .filter(|name| passes(name) > wanted.get(*name).copied().unwrap_or(0))
+        .copied()
+        .collect();
+    kprintln!(
+        "busybox testsuite: {} PASS, {} FAIL, {} SKIPPED, {} UNTESTED in {seconds} s; runtest {ran:?}",
+        counts[0],
+        counts[1],
+        counts[2],
+        counts[3]
+    );
+    for line in log.lines().filter(|l| l.starts_with("FAIL: ")) {
+        kprintln!("  {line}");
+    }
+    for name in &new {
+        kprintln!("  passes, not yet in expected.txt: {name}");
+    }
+    for name in &missing {
+        kprintln!("  REGRESSION: expected to pass: {name}");
+    }
+    t.check(
+        "busybox.testsuite",
+        ran.is_some_and(|(ended, _)| ended) && counts[0] > 0 && missing.is_empty(),
+        "BusyBox 1.37.0's own test suite, run by its shell on Keel: every test fixtures/busybox/keel-expected.txt lists passes",
+    );
 }
 
 /// The scheduler keeps the last 1024 exit statuses. A thread whose 1100
@@ -2009,6 +4955,8 @@ fn phase3_hostile_executables(t: &mut Runner) {
         memory_frames: 8192,
         tmpfs_bytes: 1 << 20,
         tmpfs_nodes: 64,
+        handles: usize::MAX,
+        profile: &keel_core::profile::FULL,
     };
     let (Ok(_), Ok(c)) = (made, compartment::create(b"/comp/hostile", limits)) else {
         t.check(
@@ -2043,7 +4991,7 @@ fn phase3_hostile_executables(t: &mut Runner) {
 fn phase3_shared_frame_limit(t: &mut Runner) {
     const PROGRAM: &[u8] = b"/test/forkprobe";
     const LIMIT: u16 = 12;
-    let outside_heap = || memory::free_frames() as i64 + keel_hal::heap::mapped_pages() as i64;
+    let outside_heap = frames_outside_heap;
     let before = outside_heap();
     let previous = memory::set_reference_limit(LIMIT);
     let status = run_test_program(PROGRAM, &[PROGRAM, b"sharers"]);
@@ -2073,7 +5021,7 @@ fn phase3_fork(t: &mut Runner) {
     // after a run: the scheduler keeps the exit statuses of the last 1024
     // threads (audit 2, A7.2), and this run ends 22, so that table grows
     // until it is full. Every other frame must come back.
-    let outside_heap = || memory::free_frames() as i64 + keel_hal::heap::mapped_pages() as i64;
+    let outside_heap = frames_outside_heap;
     let (frames, processes) = (outside_heap(), process::count());
     let status = run_test_program(PROGRAM, &[PROGRAM]);
     let (frames_after, processes_after) = (outside_heap(), process::count());
@@ -2149,7 +5097,7 @@ fn phase3_execve(t: &mut Runner) {
     const PROGRAM: &[u8] = b"/test/execprobe";
     // Frames outside the kernel heap, which may keep a page for the
     // tables a run grows (as in exec.fork_wait).
-    let outside_heap = || memory::free_frames() as i64 + keel_hal::heap::mapped_pages() as i64;
+    let outside_heap = frames_outside_heap;
     let before = outside_heap();
     let status = run_test_program(PROGRAM, &[PROGRAM]);
     let after = outside_heap();
@@ -2210,9 +5158,11 @@ fn phase3_file_mappings(t: &mut Runner) {
             let last = (size - 1) / 4096 * 4096;
             let map = |at, offset| {
                 let backing = Backing {
-                    object: u64::from(ino),
+                    object: ino,
                     offset,
                     may_exec: false,
+                    shared: false,
+                    may_write: false,
                 };
                 space.map_file(
                     Placement::Fixed(at),
@@ -2501,8 +5451,11 @@ pub fn phase1_fuzz_smoke(t: &mut Runner) {
     let report = fuzz_session(0x6b65_656c, u64::MAX, 3, 200, false);
     t.check(
         "fuzz.smoke",
-        report.hung.is_none() && report.runs == 3 && report.worst_wake_ms <= FUZZ_MAX_WAKE_MS,
-        "three runs of random system calls end without a kernel panic or a hung call",
+        report.hung.is_none()
+            && report.escaped.is_none()
+            && report.runs == 3
+            && report.worst_wake_ms <= FUZZ_MAX_WAKE_MS,
+        "three runs of random system calls in a compartment end without a kernel panic, a hung call or an escape",
     );
     kprintln!(
         "  fuzz smoke: {} runs, {} system calls, {} ended by a fault",
@@ -2640,6 +5593,50 @@ pub fn phase1_exec(t: &mut Runner) {
         readline == Some((true, true, (0, None))),
         "a program blocked reading /dev/console gets the typed line, then end of file at Ctrl+D",
     );
+    // P3-T12: COM1's input reaches /dev/console too, by its interrupt:
+    // "kel", DEL (erasing the l), "el", Enter (CR), Ctrl+D, through the
+    // UART's loopback mode.
+    let serial = keel_linux_abi::fs::read_file(b"/test/readline")
+        .ok()
+        .and_then(|file| {
+            let loaded = exec::load(&file, b"/test/readline", &[b"/test/readline"], &[]).ok()?;
+            let spawned = keel_linux_abi::process::spawn("readline", &loaded).ok()?;
+            sched::sleep_ms(20);
+            let was_waiting = sched::exit_status(spawned.thread).is_none();
+            let typed = keel_linux_abi::tty::type_serial(b"kel\x7fel\r\x04");
+            // Up to two seconds for it to finish; if the line never came,
+            // the keyboard ends it, so a failure cannot hang the run.
+            let mut arrived = false;
+            for _ in 0..200 {
+                if sched::exit_status(spawned.thread).is_some() {
+                    arrived = true;
+                    break;
+                }
+                sched::sleep_ms(10);
+            }
+            if !arrived {
+                let keys = [
+                    0x25, 0xa5, 0x12, 0x92, 0x12, 0x92, 0x26, 0xa6, 0x1c, 0x9c, 0x1d, 0x20, 0xa0,
+                    0x9d,
+                ];
+                let _ = keel_linux_abi::tty::type_scancodes(&keys);
+            }
+            join(spawned.thread);
+            Some((
+                was_waiting,
+                typed && arrived,
+                sched::exit_status(spawned.thread)?,
+            ))
+        });
+    t.check(
+        "console.serial_line",
+        serial == Some((true, true, (0, None))),
+        "a program blocked reading /dev/console gets a line typed on COM1 (received by interrupt, edited by the line discipline), then end of file",
+    );
+    if serial != Some((true, true, (0, None))) {
+        let (interrupts, bytes) = keel_hal::console::serial_input_counts();
+        kprintln!("  serial: {serial:?}; COM1 interrupts {interrupts}, bytes {bytes}");
+    }
 
     t.check(
         "process.teardown",
@@ -2965,7 +5962,7 @@ fn run_user_program_with(
             Prot::READ_WRITE,
         )
         .ok()?;
-    let id = sched::spawn_user("user-test", space.clone(), CODE, STACK_TOP, argument).ok()?;
+    let id = sched::spawn_user("user-test", space.clone(), CODE, STACK_TOP, argument, 0).ok()?;
     join(id);
     let (status, fault) = sched::exit_status(id)?;
     Some((status, fault, space))

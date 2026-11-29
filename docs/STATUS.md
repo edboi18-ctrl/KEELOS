@@ -182,8 +182,126 @@ Started 2026-11-22, after the Phase 2 audit cleared it
 | P3-T3 (second part) | Processes: `fork`, `wait4`, `getppid` | Done (ADR 0018). `fork` gives a copy-on-write child in the same compartment (process and memory limits apply), sharing open files, with the caller's registers, segment bases and FPU state. `wait4` follows Linux's kernel_wait4. Zombies keep their slot until reaped, so exits cannot pile up. `forkprobe` passes under Linux and on Keel: copy-on-write, shared offsets, `WNOHANG`, status encoding, a crash as signal 11, twenty zombies, `ECHILD`/`EINVAL`. No frame is lost outside the kernel heap. `compartment.fork_bomb`: 7 children in a compartment of 8, `EAGAIN` beyond, zombies still counted, another compartment unaffected (security acceptance P3 item 3, processes). This covers Phase 2 audit item 4 for fork from user mode. The reference-count limit is reached from user mode too: `vm.shared_frame_limit` lowers it to 12 (the real 65,534 is host-tested), and the 12th fork gets `ENOMEM`, with nothing leaked and the program still running. When `duplicate` ignores the refusal, 3,500 frames leak and the test fails. Next: `clone` (P3-T4), process groups. |
 | P3-T4 | Threads: clone, per-thread state, exit_group | Done for musl's and the Wine trace's thread flags (ADR 0019). Threads have their own TID and `clear_child_tid` and take compartment slots. Thread exit clears the TID word and wakes a waiter. A fault ends the whole process. `exit_group` and `kill(SIGKILL)` end every thread through a scheduler exit request, which also wakes a blocked thread and catches a spinning one at the next tick. `fixtures/musl-dynamic/threads` (musl pthreads: mutex contention, condition variables, TLS, join, a raw `CLONE_CHILD_CLEARTID` wake, `exit_group` ending a blocked and a spinning thread) passes under Linux and on Keel. `threadprobe` checks the refusals against Linux. Not yet: `vfork`, `CLONE_VFORK`. |
 | P3-T5 (first part) | Futexes | WAIT, WAKE, REQUEUE, CMP_REQUEUE keyed by (address space, address), with Linux's errors (ADR 0019). Shared keys come with `MAP_SHARED`; timed waits poll every millisecond for now. |
-| P3-S1 (first part) | Compartment kernel object; per-compartment root and PID space | Done for files and PIDs (ADR 0014). `keel_core::compartment`: every process belongs to one compartment, which fixes its root (so absolute paths and `AT_FDCWD` cannot reach outside it: Phase 2 audit item 2) and numbers its processes from 1 (`getpid`, now implemented). Boot and test programs run in the system compartment (root `/`). `compartment.files_confined`: two compartments cannot name each other's files, or the system's, in either direction. With the system root given to every process again, all three probe runs fail. Socket names, IPC names, the procfs view and signals become per compartment as each arrives (ADR 0014, "Not yet covered"). |
-| P3-S4 (in part) | Per-compartment limits and accounting | Processes and memory done (ADR 0014). Processes: `EAGAIN` at the limit, as fork(2) at `RLIMIT_NPROC`. Memory: every user page and user page table an address space holds is charged to its compartment's budget. A fault past the limit ends the program, and all frames come back. `compartment.memory_limit`: 64 MiB of touches against 17 MiB stop within the limit, the budget and the free frame count return to where they were, and another compartment runs normally (security acceptance P3 item 3, for memory). Each rule fails its test when removed. tmpfs: each compartment's file bytes and created nodes are capped by its own quota. Bytes are charged to a file's owner; a file the kernel placed is charged to the first compartment that grows it. `ENOSPC` at the limit. `compartment.tmpfs_quota`: two compartments each reach exactly their own 64 KiB and 8 nodes, and truncation gives bytes back. This closes Phase 2 audit item 1. Each rule fails its test when removed. Left for P3-S4: none of the audit's items. Handles are bounded per process (1024) and processes per compartment. |
+| P3-S1 | Compartment kernel object; per-compartment root, PID space, Unix-socket namespaces, IPC names and procfs view | Done (ADR 0014). `keel_core::compartment`: every process belongs to one compartment, which fixes its root (so absolute paths and `AT_FDCWD` cannot reach outside it: Phase 2 audit item 2) and numbers its processes from 1 (`getpid`, now implemented). Boot and test programs run in the system compartment (root `/`). `compartment.files_confined`: two compartments cannot name each other's files, or the system's, in either direction. With the system root given to every process again, all three probe runs fail. Socket names, the procfs view and signals were made per compartment as each arrived; there are no shared IPC names (ADR 0014, "Covered since"). `compartment.side_by_side` (security acceptance P3 item 2): two compartments running at once cannot see each other's processes, files or sockets, checked in both directions; four mutations each caught. |
+| P3-S4 | Per-compartment limits and accounting | Processes and memory done (ADR 0014). Processes: `EAGAIN` at the limit, as fork(2) at `RLIMIT_NPROC`. Memory: every user page and user page table an address space holds is charged to its compartment's budget. A fault past the limit ends the program, and all frames come back. `compartment.memory_limit`: 64 MiB of touches against 17 MiB stop within the limit, the budget and the free frame count return to where they were, and another compartment runs normally (security acceptance P3 item 3, for memory). Each rule fails its test when removed. tmpfs: each compartment's file bytes and created nodes are capped by its own quota. Bytes are charged to a file's owner; a file the kernel placed is charged to the first compartment that grows it. `ENOSPC` at the limit. `compartment.tmpfs_quota`: two compartments each reach exactly their own 64 KiB and 8 nodes, and truncation gives bytes back. This closes Phase 2 audit item 1. Each rule fails its test when removed. None of the Phase 2 audit's items is left. CPU share and handles (ADR 0042): the scheduler's ready queue is fair between compartments (each busy compartment an equal share, however many threads it has), and `[limits] handles` caps each process's descriptors. `compartment.under_load` (security acceptance P3 item 3): a fork bomb (16 spinning children at its process limit) and a memory hog (ended by a fault at its limit) in one compartment leave another, and the system compartment, responsive (sleeps and forks within 100 ms; measured at most 50 ms, and 160 to 365 ms with one queue), and a shell runs; the first is then killed cleanly, everything back. |
+
+Phase 3 acceptance progress (the task rows above stop at P3-S4; ADRs
+0020 to 0039 record the later tasks). All four functional items pass:
+- Item 2 (a dynamically linked musl program using pthreads, a signal
+  handler on an alternate stack, and a Unix socket to a forked child):
+  `acceptance.musl_threads_signals_socket`, from
+  `fixtures/musl-dynamic/acceptance2`, which also passes under Linux
+  (`host.musl-acceptance2`). Its line is required on serial. Two
+  mutations of the kernel, SA_ONSTACK ignored and tgkill sent to the
+  process instead of the thread, each make it fail.
+- Item 3 (static BusyBox `sh` on the serial console): `console.busybox`
+  (ADR 0034). BusyBox's own suite passes the 896 tests
+  `fixtures/busybox/keel-expected.txt` lists (`busybox.testsuite`).
+- Item 4 (one hour of randomized fork, thread and signal stress, no
+  panic, the frame count back to baseline): `cargo xtask stress
+  --minutes 60 --seed 20261126` passed (ADR 0038). After a 20-second
+  warm-up, the hour forked and reaped 89,360 children, with 19,816 stops,
+  46,572 signals and 29,926 thread pairs. Every frame outside the kernel
+  heap came back, and the heap's live bytes ended where they started
+  (3,218,777 to 3,235,513, no growth over the hour). Free frames ended
+  12 below the baseline: heap pages kept from its peak, holding nothing.
+  On the way it found and fixed a kernel heap leak (192 bytes per fork
+  and clone, 61 MiB an hour) and two windows in which kill(2) of an
+  ending child was ESRCH. `stress.short` runs 20 seconds of it in every
+  phase 3 boot.
+- Item 1 (all conformance tests match Linux reference output): ADR
+  0039. `cargo xtask linux-test` records the 40 programs' exit status
+  and standard output under Linux in `user/tests/reference/` (CI checks
+  them with `--check`). The phase 3 `conformance` boot runs each in a
+  compartment of its own and reports on the results channel, and xtask
+  compares: all 40 match. The first run found that ptys did not work in
+  a compartment (fixed: each compartment's own `/dev/pts`), and three
+  programs whose output depended on where they ran.
+
+Security work: P3-S2 (the native launch interface, `keel-launch` and
+manifests) is done (ADR 0040): seven native calls (eight with ADR 0045's `audit_open`) behind a factory
+handle that only keel-init gets; keel-init starts the launch service
+(`keel-launch --serve`) with a restricted one, and a user at the shell
+runs `keel-launch MANIFEST` to run an application in a compartment of
+its own (`exec.launch`, `launch.manifest`, `launch.service`); the manifest parser is fuzzed on the
+host (`cargo xtask fuzz-manifest`, 30 minutes, no failure).
+
+P3-S3 (allowlist profiles) is done (ADR 0041). Each compartment has a
+profile, fixed with its limits:
+- `default`: the Wine trace's calls, and of `clone`, `fcntl`, `prctl`,
+  `madvise` and `ioctl` (per kind of object) only the traced operations;
+- `full`: every call Keel implements.
+
+Calls outside the profile are ENOSYS, operations EINVAL, ioctl requests
+ENOTTY. Each refusal is counted and the first few logged. The
+never-implemented calls are in no profile (host tests), and the 32-bit
+entry paths fault (`compartment.profiles`). A manifest gets `default`
+unless it asks for `full` (`launch.manifest`).
+
+P3-S5 (layered roots, ADR 0046) is done. A manifest with `[root]
+writable = "private"` or `"ephemeral"` gets a private tree over its
+`base` and `prefix`, which become read-only images: frozen for good
+(EROFS to every process), their directories copied into the private
+tree and their files shared until the compartment changes one, which
+then gets its own copy, charged to it. A private tree keeps its changes
+between launches; an ephemeral one is fresh each launch and removed
+when the compartment ends (`launch.layered`, `exec.launch` check 13).
+
+P3-S6 (the audit log, ADR 0045) is done: compartment creations, device
+grants and denied operations (profile refusals and native calls above
+a ceiling, rate-limited per compartment: 32, then 1 a second, the
+suppressed ones counted and reported) are kept in a kernel log of
+1,024 records. Only the root factory, which keel-init alone holds, can
+open it (`audit_open`), and read(2) gives whole lines (`audit.log`,
+`exec.launch` check 12). Refusals no longer go to the console.
+
+P3-S7 (memfd sealing, ADR 0044) is done: MFD_ALLOW_SEALING, F_ADD_SEALS
+and F_GET_SEALS, with F_SEAL_SHRINK, F_SEAL_GROW and F_SEAL_SEAL
+enforced as Linux v6.12 does, a write past the end under F_SEAL_GROW
+cut at a page boundary as Linux cuts it (`exec.seals`, and
+`user/tests/sealprobe` matching Linux in the conformance boot). The
+write and exec seals are refused, not accepted unenforced.
+
+P3-S9 (release builds, ADR 0043) is done. The self-tests and their
+command-line options are in kernels built with the `selftest` feature,
+and the new `trace=syscalls|faults|signals|sched` and `trace.pid=`
+options only in kernels built with `debug-tracing` (SR-21). A release
+kernel has neither: its binary holds none of their code
+(`sr21.release_kernel`), and booted with every such option it ignores
+each, saying so (`sr21.release_ignores_options`).
+
+P3-S8 (the escape suite and in-compartment fuzzing, ADR 0047) is done.
+`user/sectests` holds four escape programs and a neighbour. They run in
+a compartment holding nothing but copies of themselves, with the full
+profile and small limits, while the neighbour runs in another. They
+cover:
+- the filesystem (`..`, symbolic links pointing out and swapped during
+  lookups, hard links, `/proc`, device nodes);
+- other compartments' processes and sockets, and guessed handle numbers;
+- the never-implemented calls, forbidden clone, prctl and arch_prctl
+  values, the 32-bit entries and writable-and-executable mappings;
+- fresh memory, which must read zero;
+- every resource limit.
+
+Each attempt fails with its documented errno (`sec.escape_fs`,
+`sec.escape_processes`, `sec.escape_calls`, `sec.escape_limits`).
+Afterwards nothing outside has changed and the neighbour was not reached
+(`sec.escape_outside`). Writing the suite found two problems, both
+fixed:
+- **F-0012:** `linkat(AT_EMPTY_PATH)` could name a descriptor's file,
+  such as a read-only file from outside or the console, in the caller's
+  tree.
+- **O_CREAT through a dangling link** created nothing, where Linux
+  creates the target.
+
+The system-call fuzzer now runs in a compartment of its own and forks.
+After every run, its compartment must empty and nothing outside it may
+have changed. The nightly workflow runs eight 60-minute shards and the
+escape suite alone. Its first two runs found F-0013 (a process forked
+during a compartment's SIGKILL survived it) and F-0014 (SIGKILL did not
+end a process waiting with no timeout), both fixed with regression
+tests. The third run (run 9, commit 2214775) passed all eight shards:
+security acceptance P3 item 4, eight hours with no panic and no escape.
 
 ## Test results (local, QEMU 8.2.2 TCG, OVMF, Ubuntu 24.04)
 

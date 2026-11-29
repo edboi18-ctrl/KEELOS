@@ -200,6 +200,7 @@ pub fn futex(
             while !woken()
                 && time::monotonic_nanos() < deadline
                 && sched::exit_requested().is_none()
+                && !sched::interrupted()
             {
                 sched::sleep_ms(1);
             }
@@ -207,8 +208,15 @@ pub fn futex(
     }
     if leave(me) {
         Ok(0)
-    } else if sched::exit_requested().is_some() {
-        Err(Errno::EINTR)
+    } else if sched::exit_requested().is_some() || sched::interrupted() {
+        // futex(2): "EINTR: A FUTEX_WAIT ... operation was interrupted by
+        // a signal". Untimed, Linux restarts it (ERESTARTSYS); timed it
+        // uses a restart block, which Keel does not have: EINTR (ADR 0031).
+        Err(if deadline.is_none() {
+            Errno::ERESTARTSYS
+        } else {
+            Errno::EINTR
+        })
     } else {
         Err(Errno::ETIMEDOUT)
     }

@@ -5,13 +5,16 @@
 
 mod audit;
 mod build;
+mod conformance;
 mod cpio;
 mod dist;
 mod fetch;
+mod fuzzmanifest;
 mod fuzzpe;
 mod limine;
 mod qemu;
 mod syscalls;
+mod tar;
 mod util;
 mod verify;
 
@@ -25,14 +28,31 @@ Usage: cargo xtask <command> [options]
 
 Commands:
   build                     Build the kernel and initramfs; populate target/esp
-  run   [--gdb] [--kvm] [--accel NAME]
+  run   [--gdb] [--kvm] [--accel NAME] [--trace 'trace=WHAT[,WHAT] [trace.pid=N]']
                             Build, then boot in QEMU with serial on stdio
-  test  [--phase N] [--kvm] [--accel NAME] [--timeout SECONDS]
+                            (--trace: a kernel built with debug tracing;
+                            WHAT is syscalls, faults, signals or sched)
+  test  [--phase N [--scenario NAME]] [--kvm] [--accel NAME] [--timeout SECONDS]
                             Build, boot headless, run the in-guest tests
+                            (--scenario: only that boot of the phase, or
+                            `main` for the phase's main boot alone, or
+                            `release` with phase 3 for SR-21's checks of
+                            the release kernel)
   fuzz  [--minutes N] [--seed S] [--kvm] [--accel NAME]
                             Boot the in-guest system-call fuzzer for N
                             minutes (default 60); fails on a kernel panic
                             or a hung fuzz process
+  stress [--minutes N] [--seed S] [--kvm] [--accel NAME]
+                            Boot the fork, thread and signal stress test
+                            for N minutes (default 60); fails on a kernel
+                            panic, a failed check or a leaked frame
+  linux-test [--check]      Run the conformance programs under Linux and
+                            record their output in user/tests/reference
+                            (--check: compare with it instead)
+  fuzz-manifest [--minutes N] [--seed S]
+                            Fuzz the compartment-manifest parser on the
+                            host for N minutes (default 30); fails on a
+                            panic or an invalid manifest accepted
   fuzz-pe [--minutes N] [--seed S]
                             Fuzz the PE parser on the host for N minutes
                             (default 30); fails on a parser panic
@@ -119,14 +139,33 @@ fn dispatch(mut args: Vec<String>) -> Result<()> {
         }
         "run" => {
             let options = run_options(&mut args)?;
+            // Debug tracing (ADR 0043): a kernel built with it, and only
+            // trace words on its command line.
+            let trace = take_value(&mut args, "--trace")?;
             no_extra_args(&args)?;
-            qemu::run(&options)
+            let trace = match trace {
+                Some(words) => {
+                    if !words
+                        .split_ascii_whitespace()
+                        .all(|w| w.starts_with("trace=") || w.starts_with("trace.pid="))
+                    {
+                        return Err("--trace takes only trace= and trace.pid= words".into());
+                    }
+                    Some(&*Box::leak(words.into_boxed_str()))
+                }
+                None => None,
+            };
+            qemu::run(&options, trace)
         }
         "test" => {
             let options = run_options(&mut args)?;
             let phase = take_value(&mut args, "--phase")?
                 .map(|v| v.parse::<u32>().map_err(|_| "--phase needs a number"))
                 .transpose()?;
+            let scenario = take_value(&mut args, "--scenario")?;
+            if scenario.is_some() && phase.is_none() {
+                return Err("--scenario needs --phase".into());
+            }
             let timeout = take_value(&mut args, "--timeout")?
                 .map(|v| v.parse::<u64>().map_err(|_| "--timeout needs seconds"))
                 .transpose()?
@@ -135,7 +174,12 @@ fn dispatch(mut args: Vec<String>) -> Result<()> {
             if options.gdb {
                 return Err("--gdb is only for `cargo xtask run`".into());
             }
-            qemu::test(phase, &options, timeout)
+            qemu::test(phase, scenario.as_deref(), &options, timeout)
+        }
+        "linux-test" => {
+            let check = take_flag(&mut args, "--check");
+            no_extra_args(&args)?;
+            conformance::linux_test(check)
         }
         "fuzz" => {
             let options = run_options(&mut args)?;
@@ -156,6 +200,40 @@ fn dispatch(mut args: Vec<String>) -> Result<()> {
                 return Err("--gdb is only for `cargo xtask run`".into());
             }
             qemu::fuzz(minutes, seed, &options)
+        }
+        "stress" => {
+            let options = run_options(&mut args)?;
+            let minutes = take_value(&mut args, "--minutes")?
+                .map(|v| v.parse::<u64>().map_err(|_| "--minutes needs a number"))
+                .transpose()?
+                .unwrap_or(60);
+            // Without --seed, one from the clock; it is printed, so the
+            // session can be repeated.
+            let seed = match take_value(&mut args, "--seed")? {
+                Some(v) => v.parse::<u64>().map_err(|_| "--seed needs a number")?,
+                None => std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as u64),
+            };
+            no_extra_args(&args)?;
+            if options.gdb {
+                return Err("--gdb is only for `cargo xtask run`".into());
+            }
+            qemu::stress(minutes, seed, &options)
+        }
+        "fuzz-manifest" => {
+            let minutes = take_value(&mut args, "--minutes")?
+                .map(|v| v.parse::<u64>().map_err(|_| "--minutes needs a number"))
+                .transpose()?
+                .unwrap_or(30);
+            let seed = match take_value(&mut args, "--seed")? {
+                Some(v) => v.parse::<u64>().map_err(|_| "--seed needs a number")?,
+                None => std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as u64),
+            };
+            no_extra_args(&args)?;
+            fuzzmanifest::fuzz_manifest(minutes, seed)
         }
         "fuzz-pe" => {
             let minutes = take_value(&mut args, "--minutes")?

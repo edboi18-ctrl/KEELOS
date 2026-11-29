@@ -26,7 +26,10 @@ the same as `fixtures/musl-hello`. The build writes these files to `out/`:
 - `ld-musl.owner`, the package that owns the dynamic linker:
   `musl-1.2.6-r3`;
 - `greet` and `libkeelgreet.so`, with `greet.sha256` and
-  `libkeelgreet.sha256`.
+  `libkeelgreet.sha256`;
+- `threads`, `signals`, `acceptance2` and `stress`, with
+  `threads.sha256`, `signals.sha256`, `acceptance2.sha256` and
+  `stress.sha256`.
 
 ## Reference build
 
@@ -49,12 +52,31 @@ These were built on 2026-11-23 and committed:
 - `threads` (P3-T4, musl pthreads; see the comments in `threads.c`):
   SHA-256
   `5f9a6dba8d4a4bd87868874b984f1ae605dd4a97ab4ab2d0845ba0b7d5206f57`.
+- `signals` (P3-T6, signal delivery; see the comments in `signals.c`):
+  SHA-256
+  `57ac1a919156ed1a40d624171d7f84f7720c2304aba82cfccdb42d8a2c81ae6d`.
+  Adding it changed no other output or `packages.txt`.
 
 Two more builds with `--no-cache` gave the same hashes and the same
 `packages.txt`. Adding `greet` changed neither `hello` nor the dynamic
 linker. The toolchain was gcc 15.2.0-r5, musl 1.2.6-r3 and
 binutils 2.45.1-r1, on Alpine 3.24.4. `cargo xtask build` refuses either
 file if its hash differs.
+
+- `acceptance2` (Phase 3 acceptance item 2: threads, signal handlers on
+  each thread's alternate stack, and a Unix socket to a forked child; see
+  the comments in `acceptance2.c`): SHA-256
+  `7784073c339971e050451b0effd581eae76dd64d2918bb7cd5065cb80c3fbbd6`.
+  Built on 2026-11-26, twice with `--no-cache`, giving the same hash.
+  Every other output was byte-for-byte the same as before. Alpine had
+  updated one toolchain dependency, zstd-libs 1.5.7-r2 to 1.6.0-r1, and
+  `packages.txt` now records that build.
+- `stress` (Phase 3 acceptance item 4, the fork, thread and signal
+  stress test; see `stress.c` and ADR 0038): a static musl build (static
+  PIE), so it needs no dynamic linker in the compartment it runs in.
+  SHA-256 `c60e37f01f0acb1e99c234d9643fdf8ec1d8dc0f3c79932977241dd612d75083`,
+  built twice with `--no-cache`, giving the same hash; no other output
+  changed.
 
 Under Linux, `cargo xtask test` runs each program as
 `ld-musl-x86_64.so.1 program`, since musl's dynamic linker can be run as

@@ -72,16 +72,25 @@ pub const PHASES: &[Phase] = &[
     Phase {
         number: 3,
         complete: false,
-        scenarios: &[],
+        // BusyBox's test suite, in a boot of its own (ADR 0034).
+        // and the conformance programs, each in a compartment, whose
+        // output must match Linux's (ADR 0039).
+        scenarios: &[crate::build::BUSYBOX_SUITE, crate::conformance::SCENARIO],
         // P3-T2 and P3-T7: the dynamically linked musl programs' lines.
         expect_lines: &[
             "Hello from dynamically linked musl on Keel",
             "Hello from a musl shared library on Keel (count 3)",
             "threads: 4 workers, counter 40000, results 100, thread-local values kept",
+            "signals: 24 checks passed",
+            // Acceptance P3 item 2.
+            "acceptance2: 4 threads took signals on their own alternate stacks; sum 10028 from a forked child over a Unix socket",
         ],
         expect_prefixes: &[],
     },
 ];
+
+/// The escape suite's scenario, run only on request (ADR 0047).
+pub const ESCAPE_SCENARIO: &str = "escape";
 
 /// First line of the kernel's panic output (`keel-kernel/src/main.rs`).
 const PANIC_BANNER: &str = "*** KEEL KERNEL PANIC ***";
@@ -219,8 +228,8 @@ fn base_command(disk: BootDisk, options: &RunOptions, results: Option<&Path>) ->
 }
 
 /// `cargo xtask run`: build, then boot interactively with serial on stdio.
-pub fn run(options: &RunOptions) -> Result<()> {
-    let esp = build::build(BootMode::Normal)?;
+pub fn run(options: &RunOptions, trace: Option<&'static str>) -> Result<()> {
+    let esp = build::build(trace.map_or(BootMode::Normal, BootMode::Traced))?;
     let mut command = base_command(BootDisk::Directory(&esp), options, None)?;
     command.arg("-no-shutdown");
     if options.gdb {
@@ -525,10 +534,44 @@ fn monitor_snapshot(port: u16) -> Vec<String> {
 
 fn print_tail(lines: &[String]) {
     let start = lines.len().saturating_sub(TAIL_LINES);
+    // A failed test's own lines may be far above the tail; CI keeps only
+    // this output, so print them first.
+    let details = failure_details(&lines[..start]);
+    if !details.is_empty() {
+        println!("xtask: failed tests above the tail, with their details:");
+        for line in &details {
+            println!("  | {line}");
+        }
+    }
     println!("xtask: last {} serial lines:", lines.len() - start);
     for line in &lines[start..] {
         println!("  | {line}");
     }
+}
+
+/// Each `TEST <name> FAIL ...` line in `lines`, with the indented detail
+/// lines the self-test prints right after it (at most
+/// `DETAIL_LINES_PER_FAILURE` of them).
+fn failure_details(lines: &[String]) -> Vec<String> {
+    const DETAIL_LINES_PER_FAILURE: usize = 20;
+    let mut out = Vec::new();
+    let mut taking = 0;
+    for line in lines {
+        let is_fail = line
+            .strip_prefix("TEST ")
+            .and_then(|rest| rest.split(' ').nth(1))
+            == Some("FAIL");
+        if is_fail {
+            out.push(line.clone());
+            taking = DETAIL_LINES_PER_FAILURE;
+        } else if taking > 0 && line.starts_with("  ") {
+            out.push(line.clone());
+            taking -= 1;
+        } else {
+            taking = 0;
+        }
+    }
+    out
 }
 
 /// Boots one phase's self-tests, or one of its scenarios, headless and
@@ -618,6 +661,21 @@ fn test_boot(
                     "  TEST results.channel_isolated PASS a program's forged result lines reached the console but not the result channel"
                 );
             }
+            // The conformance boot: each program's outcome against Linux's.
+            if scenario == Some(crate::conformance::SCENARIO) {
+                let (lines, all) = crate::conformance::compare(&capture.results)?;
+                for line in &lines {
+                    println!("  {line}");
+                }
+                if !all {
+                    return Err(format!(
+                        "phase {number}: conformance FAILED: {} of {} programs differ from Linux",
+                        lines.iter().filter(|l| l.contains(" FAIL ")).count(),
+                        lines.len()
+                    )
+                    .into());
+                }
+            }
             // Where this boot put the kernel and the direct map (KASLR).
             let layout = capture
                 .results
@@ -679,6 +737,49 @@ pub fn fuzz(minutes: u64, seed: u64, options: &RunOptions) -> Result<()> {
         Err(reason) => {
             print_tail(&capture.lines);
             Err(format!("fuzzing FAILED: {reason} (log: {})", log.display()).into())
+        }
+    }
+}
+
+/// `cargo xtask stress`: boots the fork, thread and signal stress test
+/// (Phase 3 acceptance item 4) for `minutes`, from `seed`. Passes when
+/// the kernel reports the session passed (no failed check, every frame
+/// outside the kernel heap back) and QEMU exited cleanly with no panic.
+/// The full serial log goes to `target/test-logs/stress.log`.
+pub fn stress(minutes: u64, seed: u64, options: &RunOptions) -> Result<()> {
+    println!("xtask: ---- fork, thread and signal stress: {minutes} min, seed {seed} ----");
+    let esp = build::build(BootMode::Stress { minutes, seed })?;
+    // The program may run 10 minutes past its time before the kernel
+    // calls it hung (STRESS_GRACE_S); boot takes well under five.
+    let timeout = Duration::from_secs(minutes * 60 + 600 + 300);
+    let capture = boot_headless(BootDisk::Directory(&esp), options, timeout, |_| false)?;
+    let mut text = capture.lines.join("\n");
+    text.push('\n');
+    let log = util::workspace_root()
+        .join("target")
+        .join("test-logs")
+        .join("stress.log");
+    util::write(&log, text.as_bytes())?;
+    let result = if capture.timed_out {
+        Err(format!("timed out after {} s", timeout.as_secs()))
+    } else {
+        verdict(None, &capture.results, &capture.lines, capture.exit_code)
+    };
+    match result {
+        Ok(()) => {
+            for line in capture
+                .lines
+                .iter()
+                .filter(|l| l.starts_with("TEST ") || l.starts_with("stress: "))
+            {
+                println!("  {line}");
+            }
+            println!("xtask: stress PASSED (log: {})", log.display());
+            Ok(())
+        }
+        Err(reason) => {
+            print_tail(&capture.lines);
+            Err(format!("stress FAILED: {reason} (log: {})", log.display()).into())
         }
     }
 }
@@ -763,6 +864,116 @@ fn test_tampered_boot(options: &RunOptions, timeout: Duration) -> Result<()> {
                 print_tail(&capture.lines);
                 return Err(format!("TEST {name} FAIL {reason}").into());
             }
+        }
+    }
+    Ok(())
+}
+
+/// Strings only the code gated by the `selftest` and `debug-tracing`
+/// features holds (SR-21, ADR 0043): each must be in a test kernel, so it
+/// still names gated code, and none may be in a release kernel.
+pub const GATED_MARKERS: [&str; 3] = [
+    "TEST SUMMARY passed=",
+    "trace: on (",
+    "trace: sched: thread",
+];
+
+/// The command-line words the SR-21 boot gives the release kernel: every
+/// test and trace option.
+const RELEASE_IGNORES: &str =
+    "test=3 scenario=conformance fuzz=1 stress=1 seed=5 trace=syscalls,sched trace.pid=1";
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|w| w == needle.as_bytes())
+}
+
+/// SR-21's check of the binaries: the markers in `test`, none in
+/// `release`.
+pub fn gating_verdict(release: &[u8], test: &[u8]) -> std::result::Result<(), String> {
+    for marker in GATED_MARKERS {
+        if !contains(test, marker) {
+            return Err(format!(
+                "the test kernel lacks {marker:?}: the marker no longer names gated code"
+            ));
+        }
+        if contains(release, marker) {
+            return Err(format!("the release kernel contains {marker:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// SR-21's check of a release boot given `words`: it reaches the shell,
+/// says each word is ignored, and runs no test, traces nothing and prints
+/// no kernel address.
+pub fn release_boot_verdict(lines: &[String], words: &str) -> std::result::Result<(), String> {
+    if !lines
+        .iter()
+        .any(|l| l.starts_with("keel-init: starting /bin/keel-shell"))
+    {
+        return Err("the release kernel did not reach the shell".into());
+    }
+    for word in words.split_ascii_whitespace() {
+        let said = format!("boot: {word} ignored: ");
+        if !lines.iter().any(|l| l.starts_with(&said)) {
+            return Err(format!("no line says {word} was ignored"));
+        }
+    }
+    if let Some(line) = lines.iter().find(|l| {
+        l.starts_with("TEST ")
+            || l.starts_with("trace:")
+            || l.starts_with("boot: HHDM offset")
+            || l.starts_with("boot: kernel at virt")
+            || l.starts_with("boot: regions heap")
+    }) {
+        return Err(format!("the release kernel acted on an option: {line:?}"));
+    }
+    Ok(())
+}
+
+/// SR-21 (P3-S9, ADR 0043): a release kernel has no self-tests and no
+/// tracing. Its binary holds none of the gated code's strings, and booted
+/// with every test and trace option on its command line it ignores each,
+/// saying so, and boots to the shell.
+fn test_release_gating(options: &RunOptions, timeout: Duration) -> Result<()> {
+    let root = util::workspace_root();
+    let tree = build::build_tree(BootMode::ReleaseWith(RELEASE_IGNORES))?;
+    let release = tree
+        .files
+        .iter()
+        .find(|(path, _)| *path == build::KERNEL_PATH)
+        .map(|(_, data)| data.clone())
+        .ok_or("no kernel in the tree")?;
+    let test = util::read(&build::build_kernel(
+        &root,
+        BootMode::Test(3, None).kernel_features(),
+    )?)?;
+    match gating_verdict(&release, &test) {
+        Ok(()) => println!(
+            "  TEST sr21.release_kernel PASS the release kernel holds none of the self-tests' or tracing's code ({} markers checked, each present in a test kernel)",
+            GATED_MARKERS.len()
+        ),
+        Err(reason) => return Err(format!("TEST sr21.release_kernel FAIL {reason}").into()),
+    }
+    let esp = root.join("target").join("esp-release-with");
+    if esp.exists() {
+        std::fs::remove_dir_all(&esp)?;
+    }
+    for (path, data) in &tree.files {
+        util::write(&esp.join(path), data)?;
+    }
+    let capture = boot_headless(BootDisk::Directory(&esp), options, timeout, |line| {
+        line.starts_with("keel-init: starting /bin/keel-shell") || line.contains(PANIC_BANNER)
+    })?;
+    match release_boot_verdict(&capture.lines, RELEASE_IGNORES) {
+        Ok(()) => println!(
+            "  TEST sr21.release_ignores_options PASS booted with every test and trace option, the release kernel ignores each, says so, and boots to the shell"
+        ),
+        Err(reason) => {
+            print_tail(&capture.lines);
+            return Err(format!("TEST sr21.release_ignores_options FAIL {reason}").into());
         }
     }
     Ok(())
@@ -1013,7 +1224,22 @@ fn regions_vary(layouts: &[&String]) -> Result<()> {
     }
 }
 
-pub fn test(phase: Option<u32>, options: &RunOptions, timeout: Duration) -> Result<()> {
+/// A scenario's boot timeout: the BusyBox suite runs about a thousand
+/// tests, so it gets at least an hour (it takes minutes with KVM).
+fn scenario_timeout(scenario: &str, timeout: Duration) -> Duration {
+    if scenario == crate::build::BUSYBOX_SUITE || scenario == crate::conformance::SCENARIO {
+        timeout.max(Duration::from_secs(3600))
+    } else {
+        timeout
+    }
+}
+
+pub fn test(
+    phase: Option<u32>,
+    only_scenario: Option<&str>,
+    options: &RunOptions,
+    timeout: Duration,
+) -> Result<()> {
     let selected: Vec<&Phase> = match phase {
         None => PHASES.iter().collect(),
         Some(n) => match PHASES.iter().find(|p| p.number == n) {
@@ -1029,10 +1255,49 @@ pub fn test(phase: Option<u32>, options: &RunOptions, timeout: Duration) -> Resu
     if selected.iter().any(|p| p.number >= 1) {
         test_user_programs_on_host()?;
     }
+    if let (Some("main"), [phase]) = (only_scenario, selected.as_slice()) {
+        test_boot(phase, None, options, timeout)?;
+        println!("xtask: phase {} main boot PASSED", phase.number);
+        return Ok(());
+    }
+    // `--phase 3 --scenario release`: SR-21's checks of the release
+    // kernel alone (ADR 0043).
+    if let (Some("release"), [phase]) = (only_scenario, selected.as_slice())
+        && phase.number == 3
+    {
+        test_release_gating(options, timeout)?;
+        println!("xtask: phase 3 release checks PASSED");
+        return Ok(());
+    }
+    // `--phase 3 --scenario escape`: the escape suite alone (ADR 0047),
+    // for the nightly security workflow and for work on it. The main boot
+    // runs it too, so a full run does not boot it again.
+    if let (Some(ESCAPE_SCENARIO), [phase]) = (only_scenario, selected.as_slice())
+        && phase.number == 3
+    {
+        // Five programs of at most 30 s each, as the kernel bounds them.
+        let timeout = timeout.max(Duration::from_secs(600));
+        test_boot(phase, Some(ESCAPE_SCENARIO), options, timeout)?;
+        println!("xtask: phase 3 scenario {ESCAPE_SCENARIO} PASSED");
+        return Ok(());
+    }
+    if let (Some(name), [phase]) = (only_scenario, selected.as_slice()) {
+        let scenario = phase
+            .scenarios
+            .iter()
+            .copied()
+            .find(|s| *s == name)
+            .ok_or_else(|| format!("phase {} has no scenario {name}", phase.number))?;
+        let timeout = scenario_timeout(scenario, timeout);
+        test_boot(phase, Some(scenario), options, timeout)?;
+        println!("xtask: phase {} scenario {name} PASSED", phase.number);
+        return Ok(());
+    }
     for phase in selected {
         let mut layouts = Vec::new();
         layouts.push(test_boot(phase, None, options, timeout)?);
         for &scenario in phase.scenarios {
+            let timeout = scenario_timeout(scenario, timeout);
             layouts.push(test_boot(phase, Some(scenario), options, timeout)?);
         }
         // Phase 1 has the boots (main and six scenarios) to compare.
@@ -1041,6 +1306,9 @@ pub fn test(phase: Option<u32>, options: &RunOptions, timeout: Duration) -> Resu
         }
         if phase.number == 0 {
             test_tampered_boot(options, timeout)?;
+        }
+        if phase.number == 3 {
+            test_release_gating(options, timeout)?;
         }
         if phase.complete {
             println!("xtask: phase {} PASSED", phase.number);
@@ -1057,6 +1325,27 @@ pub fn test(phase: Option<u32>, options: &RunOptions, timeout: Duration) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_details_are_the_fail_lines_and_their_indented_details() {
+        let lines: Vec<String> = [
+            "TEST a PASS fine",
+            "  not a detail of a failure",
+            "TEST b FAIL broken",
+            "  b: status 3",
+            "  b: more",
+            "other output",
+            "  not b's any more",
+            "TEST SUMMARY passed=1 failed=1",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            failure_details(&lines),
+            ["TEST b FAIL broken", "  b: status 3", "  b: more"]
+        );
+    }
 
     fn lines(text: &str) -> Vec<String> {
         text.lines().map(str::to_string).collect()
@@ -1126,6 +1415,52 @@ mod tests {
         // A panic banner on the console still fails the run.
         let panic = lines("*** KEEL KERNEL PANIC ***");
         assert!(verdict(P0, &lines(GOOD), &panic, Some(33)).is_err());
+    }
+
+    #[test]
+    fn gating_needs_every_marker_in_the_test_kernel_and_none_in_release() {
+        let test = GATED_MARKERS.join(" ").into_bytes();
+        assert_eq!(gating_verdict(b"plain kernel", &test), Ok(()));
+        assert!(
+            gating_verdict(&test, &test)
+                .unwrap_err()
+                .contains("release kernel contains")
+        );
+        assert!(
+            gating_verdict(b"plain", b"TEST SUMMARY passed=")
+                .unwrap_err()
+                .contains("lacks")
+        );
+    }
+
+    #[test]
+    fn a_release_boot_must_ignore_every_word_and_reach_the_shell() {
+        let words = "test=3 trace=syscalls";
+        let good = lines(
+            "boot: test=3 ignored: no self-tests\nboot: trace=syscalls ignored: no tracing\nkeel-init: starting /bin/keel-shell",
+        );
+        assert_eq!(release_boot_verdict(&good, words), Ok(()));
+        let silent = lines("boot: test=3 ignored: x\nkeel-init: starting /bin/keel-shell");
+        assert!(
+            release_boot_verdict(&silent, words)
+                .unwrap_err()
+                .contains("trace=syscalls")
+        );
+        let mut acted = good.clone();
+        acted.push("TEST exec.x PASS".into());
+        assert!(
+            release_boot_verdict(&acted, words)
+                .unwrap_err()
+                .contains("acted")
+        );
+        let mut traced = good.clone();
+        traced.push("trace: c0 pid 1 tid 3: write(1)".into());
+        assert!(release_boot_verdict(&traced, words).is_err());
+        assert!(
+            release_boot_verdict(&good[..2], words)
+                .unwrap_err()
+                .contains("shell")
+        );
     }
 
     #[test]

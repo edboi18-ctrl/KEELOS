@@ -14,7 +14,205 @@ F-0005 to F-0009 were found on 2026-11-22 by the system-call fuzzer
 (`cargo xtask fuzz`, security acceptance P1 item 6), each a denial of
 service reachable from an unprivileged user program. F-0010, of the same
 kind, was found the same day by CI. F-0011 was found by the second Phase 1
-audit (`docs/PHASE1-AUDIT-2.md`, A1), which reproduced it.
+audit (`docs/PHASE1-AUDIT-2.md`, A1), which reproduced it. F-0012 was
+found on 2026-11-28 while writing the escape suite (P3-S8, ADR 0047),
+and F-0013 and F-0014 the same day by the in-compartment fuzzer's CI
+runs. F-0015 is the Phase 3 audit's finding E1 (`docs/PHASE3-AUDIT.md`).
+F-0016 was found on 2026-11-29 while designing F-0015's fix.
+
+### F-0016: a FIFO in a shared image was a channel between compartments
+
+Found 2026-11-29 by reading `fs.freeze` and `fs.layer` while designing
+ADR 0048, and confirmed: compartment B read the bytes compartment A wrote
+into the same FIFO.
+
+Cause. A read-only image's nodes are shared by every private tree laid
+over it (ADR 0046), and a FIFO's pipe was kept by node (ADR 0035). Two
+compartments over an image holding a FIFO therefore opened one pipe. Only
+whoever prepared the image could put the FIFO there, but nothing else lets
+two compartments communicate (SR-2).
+
+Fix (ADR 0049): a FIFO's pipe is kept by compartment and node. Within a
+compartment a FIFO behaves as on Linux; two compartments never share its
+pipe.
+
+Regression test: `compartment.fifo_per_compartment`. A holds an image's
+FIFO open with "secret" in it; B, over the same image, reads end of file
+and has a working FIFO of its own. With the pipe kept by node alone, B
+reads A's 6 bytes.
+
+### F-0015: kernel memory a compartment's programs held was charged to no one
+
+Found 2026-11-28 by the Phase 3 audit (E1, blocking), with a proof of
+concept. A compartment limited to 8 MiB held 3.1 GiB of socket data (15
+children, 206 MiB each), and `compartment.under_load` failed.
+
+Cause. A compartment's memory budget counted only user pages and page
+tables. The kernel heap holding socket queues and pipe buffers was
+charged to no one, and its frames bypassed the user reserve. Driven
+further:
+- free memory reaches the kernel's reserve;
+- every compartment's calls are ENOMEM;
+- an allocation that cannot fail panics the kernel (F-0011's failure,
+  through an uncharged path).
+
+Writing the fix found two more ways:
+- **1-byte writes:** a stream's room counted bytes, not each part's
+  bookkeeping. 1-byte writes could hold about 20 MiB per socket, a
+  hundred times SO_SNDBUF.
+- **Rings:** a socket sent over itself and closed keeps its queue for
+  ever (no descriptor garbage collector, ADR 0028), beyond the
+  compartment's life, so repeated launches could leak without limit.
+
+Fix (ADR 0048):
+- **One limit:** kernel memory held for a compartment's objects is
+  charged, in bytes and frame by frame, to the same budget as its user
+  pages, so the manifest's one memory limit bounds both. The objects:
+  sockets and their queued parts, pipes and their buffers, epoll
+  instances and registrations, eventfds.
+- **truesize:** a queued part costs its bytes and 768, Linux's measured
+  truesize, against SO_SNDBUF as well as the budget.
+- **Refusals:** past the budget, each call answers ENOMEM, as Linux's
+  accounted allocations do at a memory cgroup's limit.
+- **Rings:** the queues of sockets whose compartment has no process left
+  are emptied whenever a compartment is made, which frees every ring.
+
+Regression test: `compartment.kernel_memory` runs `user/tests/kmemhog` in
+each of five modes in a fresh 8 MiB compartment (1-byte and 4096-byte
+stream writes, pipes, datagrams, epoll registrations). Each mode's 4
+children fill their kind of object until refused, and each leaves a
+ring. Each mode must:
+- keep the budget within its limit;
+- make the system lose at most the limit and a margin (measured: 753 to
+  1921 frames, against 79,506 with charging removed);
+- leave another program able to run;
+- after the kill and the purge, give back every charge and frame.
+
+Part 2 charged what other limits bounded but the memory limit did not:
+- VMAs, three times their tree entry, before each change;
+- each thread's kernel stack and FPU page;
+- each process's structure and descriptor table;
+- pty pairs.
+
+Four more modes (`maps`, `procs`, `threads`, `pty`) test them, and four
+more mutations are caught. Left (ADR 0048, "Not yet covered"): PTY_MAX,
+64 pairs, is system-wide, so a compartment granted /dev/ptmx can take
+them all.
+
+### F-0014: SIGKILL did not end a process waiting with no timeout
+
+Found 2026-11-28 by the second in-compartment fuzzing run (security.yml
+on the F-0013 fix). All eight shards stopped within 12 minutes on a run
+that did not end within 600 s of SIGKILL. The previous commit's kernel
+failed the same way on the same seed (737889220485), so the F-0013 fix
+did not cause it; the first run's seeds had not met it.
+
+Finding the call:
+- the kernel's own syscall trace (`trace=syscalls`, a test kernel)
+  showed the run's last completed call;
+- a host replay of the fuzzer's generator found the one that never
+  returned: epoll_wait(3, ..., timeout), with a timeout whose low 32
+  bits are negative, so no timeout, on an epoll instance with nothing
+  ready.
+
+Cause. Keel's SIGKILL asks each thread to exit (`request_exit`), which
+wakes a sleeping thread. But the waits in epoll_wait, poll and select,
+nanosleep and clock_nanosleep, rt_sigsuspend and a FIFO's open looped
+on "a signal pending that the thread does not block, or the thread
+interrupted", and SIGKILL is neither. Each saw nothing to stop for and
+slept again: the process could not be killed. rt_sigsuspend would have
+spun instead, since the wait returns at once once an exit is asked.
+
+On Linux, SIGKILL sets every thread's pending flag (`complete_signal`,
+`signal_wake_up(t, 1)`, `kernel/signal.c`), so `signal_pending` holds
+and every interruptible or killable wait returns.
+
+Fix: `signal::should_stop` is true for a pending unblocked signal, an
+interrupted thread, or a thread asked to exit. Those five waits use it,
+and the terminal write loop checks the exit request too. A process that
+cannot be killed defeats the native `compartment_kill` and every
+compartment limit that relies on ending a compartment.
+
+Regression test: `compartment.kill_waiting` runs `user/tests/waiter` in
+each of nine endless waits: epoll_wait, poll and select with no timeout,
+a day's nanosleep, sigsuspend, a FIFO's open, an empty pipe's read,
+accept, and wait4 for a sleeping child. Each must end by SIGKILL within
+a second, status 137. With the old check, epoll, poll, select and the
+sleep are not ended, which fills the test's compartment.
+
+### F-0013: a process forked during a compartment's SIGKILL survived it
+
+Found 2026-11-28 by the nightly fuzzer's first in-compartment run
+(security.yml, shard 6, seed 737679503508, after 1,390 runs and 2.7
+million calls). After the harness killed the fuzzer's compartment, one
+process and 31 frames were still there ten minutes later. The seed did
+not reproduce it: it depends on timing. `compartment.kill_during_fork`
+(below) reproduced it in about half its boots.
+
+Cause. Killing a compartment, or every process in it, sent SIGKILL to
+each process in a list taken first. There were two windows:
+- **A fork completing during the kill.** Its child was not on the list,
+  and nothing killed it. The same held for the native `compartment_kill`
+  (keel-launch's way to end an application) and for kill(-1, SIGKILL).
+  Linux holds `tasklist_lock` across the walk (`kill_something_info`,
+  `kernel/signal.c`), and `copy_process` takes it too, then checks
+  `fatal_signal_pending` ("Let kill terminate clone/fork in the middle",
+  `kernel/fork.c`).
+- **Marking the child after unlocking the process table.** The first
+  version of the fix killed such a child just after releasing the table
+  lock. Releasing it re-enabled interrupts, so the child could run first
+  and fork a grandchild before it was marked. The diagnostics showed this
+  exactly: unmarked survivors whose PIDs were just above every PID
+  signalled, and whose parents were already dead.
+
+Fix:
+- `fork_with` checks, under the process table's lock and after the child
+  is in the table, whether the parent has been killed. If so, it kills
+  the child before unlocking. `clone_thread` does the same for a new
+  thread.
+- `process::kill_every` sends SIGKILL to every process of a compartment,
+  then lists them again, until no unsignalled one is left. Every fork
+  that completes before its parent is signalled is in a later list. Every
+  fork that completes after sees the mark.
+- It is used by the native `compartment_kill`, kill(-1, SIGKILL) and the
+  kernel's tests.
+
+Regression test: `compartment.kill_during_fork` runs `user/tests/forkstorm`,
+in which every process forks as fast as it can up to its compartment's
+limit of 16. It kills the compartment 40 times, at moments from 2 to
+80 ms in, and the compartment must empty within 2 s each time.
+
+### F-0012: linkat(AT_EMPTY_PATH) named a descriptor's file in the caller's tree
+
+Found 2026-11-28 by reading `linkat` while writing the escape suite's
+hard-link attempts (ADR 0047); it was not reached from a compartment
+before the fix.
+
+Cause. `linkat(fd, "", newdirfd, newpath, AT_EMPTY_PATH)` gave the file
+of any descriptor the caller held, needing only the descriptor's STAT
+right, a new name wherever the caller could create one. A descriptor can
+name a file outside the caller's tree: a file handed to a compartment as
+standard input, a file received over a Unix socket, or the console device
+(`/dev/console`, standard error of every process the kernel starts). With
+a name in its own tree, a compartment could:
+- open a file it had been given read-only again for writing, and change
+  it outside its tree (a rights escalation, against SR-1);
+- give itself a console device node, so any of its processes could open
+  the console without being handed it, and a private tree (ADR 0046)
+  would keep the node for later launches.
+
+Linux v6.12 refuses the same call (ENOENT) unless the descriptor was
+opened with the caller's own credentials or the caller has
+CAP_DAC_READ_SEARCH (`fs/namei.c`, `path_init` with LOOKUP_LINKAT_EMPTY).
+
+Fix: Keel keeps no record of who opened a file, so `linkat` refuses an
+empty path with AT_EMPTY_PATH and a descriptor (not AT_FDCWD) with ENOENT,
+after checking the descriptor is open (EBADF otherwise, as Linux).
+Nothing in Keel's programs or the Wine trace uses it.
+
+Regression test: `sec.escape_fs`, `escfs` checks 57 (its standard input,
+the read-only secret outside its tree) and 58 (the console). With the
+check removed, check 57 fails (the link is made).
 
 ### F-0011: user programs could exhaust kernel memory and panic the kernel
 

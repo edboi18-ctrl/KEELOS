@@ -61,12 +61,20 @@ struct Thread {
     /// whenever this thread is switched in. The kernel never uses FS or GS
     /// itself (ADR 0005), so these need no saving on kernel entry.
     user_bases: [u64; 2],
-    /// Set by `exec_current` during a system call: the new program's RIP
-    /// and RSP, which the system-call return path puts in the frame.
-    pending_exec: Option<(u64, u64)>,
+    /// Set during a system call by `exec_current` (the new program's
+    /// entry) or `set_pending_frame` (rt_sigreturn): the user registers the
+    /// system-call return path puts in the frame in place of the caller's.
+    pending_frame: Option<crate::arch::x86_64::idt::TrapFrame>,
+    /// Set by `interrupt`: a signal is waiting for this thread, so a
+    /// blocking system call should return early (EINTR). Cleared by
+    /// `clear_interrupt` once the signal code has looked.
+    interrupted: bool,
     /// Set by `request_exit`: the thread ends with this status the next
     /// time it would return to user mode, and stops blocking meanwhile.
     exit_request: Option<i64>,
+    /// Its group for CPU share: its compartment's ID, 0 for kernel
+    /// threads and the system compartment (ADR 0042).
+    group: u32,
 }
 
 /// A user thread's first entry to user mode.
@@ -115,10 +123,19 @@ struct Scheduler {
     /// Boxed so a thread's `rsp` field stays at a fixed address while the
     /// map changes.
     threads: BTreeMap<u64, Box<Thread>>,
-    ready: VecDeque<u64>,
+    /// Ready threads, fair between groups (ADR 0042).
+    ready: keel_core::fairq::FairQueue,
     current: u64,
     idle: u64,
     next_id: u64,
+}
+
+impl Scheduler {
+    /// Queues thread `id`, which must be Ready, in its group.
+    fn make_ready(&mut self, id: u64) {
+        let group = self.threads.get(&id).map_or(0, |t| t.group);
+        self.ready.push(group, id);
+    }
 }
 
 static SCHED: IrqMutex<Option<Scheduler>> = IrqMutex::new(None);
@@ -155,12 +172,14 @@ pub fn init() -> Result<(), SchedError> {
         space: None,
         user_entry: None,
         user_bases: [0; 2],
-        pending_exec: None,
+        pending_frame: None,
+        interrupted: false,
         exit_request: None,
+        group: 0,
     });
     let mut sched = Scheduler {
         threads: BTreeMap::new(),
-        ready: VecDeque::new(),
+        ready: keel_core::fairq::FairQueue::new(),
         current: 0,
         idle: 1,
         next_id: 2,
@@ -241,8 +260,10 @@ fn new_thread(name: &'static str, entry: fn(), id: u64) -> Result<Box<Thread>, S
         space: None,
         user_entry: None,
         user_bases: [0; 2],
-        pending_exec: None,
+        pending_frame: None,
+        interrupted: false,
         exit_request: None,
+        group: 0,
     }))
 }
 
@@ -254,6 +275,7 @@ pub fn spawn_user(
     rip: u64,
     rsp: u64,
     argument: u64,
+    group: u32,
 ) -> Result<ThreadId, SchedError> {
     let id = {
         let mut guard = SCHED.lock();
@@ -265,10 +287,13 @@ pub fn spawn_user(
     let mut thread = new_thread(name, user_thread_start, id)?;
     thread.space = Some(space);
     thread.user_entry = Some(UserEntry::Start(rip, rsp, argument));
+    thread.group = group;
     let mut guard = SCHED.lock();
     let sched = guard.as_mut().ok_or(SchedError::NotInitialised)?;
     sched.threads.insert(id, thread);
-    sched.ready.push_back(id);
+    sched.make_ready(id);
+    drop(guard);
+    trace_thread("made", id, name, None);
     Ok(ThreadId(id))
 }
 
@@ -284,7 +309,16 @@ fn user_thread_start() {
     };
     match entry {
         Some(UserEntry::Start(rip, rsp, argument)) => entry::enter_user(rip, rsp, argument),
-        Some(UserEntry::Frame(frame)) => entry::enter_user_frame(*frame),
+        Some(UserEntry::Frame(boxed)) => {
+            // `enter_user_frame` never returns, so nothing in this arm is
+            // ever dropped: moving the frame out with `*boxed` would leave
+            // the box's 192 bytes allocated for good, one leak per fork and
+            // clone (found by the stress test, ADR 0038). Copy it out and
+            // free the box first.
+            let frame = *boxed;
+            drop(boxed);
+            entry::enter_user_frame(frame)
+        }
         None => exit_with(-1),
     }
 }
@@ -306,13 +340,16 @@ pub fn spawn_user_copy(
     if fs_base.is_some_and(|base| base >= keel_core::vm::USER_END) {
         return Err(SchedError::NotInitialised);
     }
-    let bases = {
+    // The new thread is the caller's copy (fork, clone): same segment
+    // bases and the same group, since a process never leaves its
+    // compartment (SR-2).
+    let (bases, group) = {
         let guard = SCHED.lock();
         let sched = guard.as_ref().ok_or(SchedError::NotInitialised)?;
         sched
             .threads
             .get(&sched.current)
-            .map_or([0; 2], |t| t.user_bases)
+            .map_or(([0; 2], 0), |t| (t.user_bases, t.group))
     };
     let id = {
         let mut guard = SCHED.lock();
@@ -325,6 +362,7 @@ pub fn spawn_user_copy(
     thread.fpu.save();
     thread.space = Some(space);
     thread.user_bases = bases;
+    thread.group = group;
     if let Some(base) = fs_base {
         thread.user_bases[SegmentBase::Fs as usize] = base;
     }
@@ -332,7 +370,9 @@ pub fn spawn_user_copy(
     let mut guard = SCHED.lock();
     let sched = guard.as_mut().ok_or(SchedError::NotInitialised)?;
     sched.threads.insert(id, thread);
-    sched.ready.push_back(id);
+    sched.make_ready(id);
+    drop(guard);
+    trace_thread("made", id, name, None);
     Ok(ThreadId(id))
 }
 
@@ -362,7 +402,9 @@ pub fn spawn(name: &'static str, entry: fn()) -> Result<ThreadId, SchedError> {
     let mut guard = SCHED.lock();
     let sched = guard.as_mut().ok_or(SchedError::NotInitialised)?;
     sched.threads.insert(id, thread);
-    sched.ready.push_back(id);
+    sched.make_ready(id);
+    drop(guard);
+    trace_thread("made", id, name, None);
     Ok(ThreadId(id))
 }
 
@@ -600,7 +642,12 @@ pub fn exec_current(space: Arc<AddressSpace>, rip: u64, rsp: u64) -> Result<(), 
         // area for the next switch.
         fresh.restore();
         thread.fpu = fresh;
-        thread.pending_exec = Some((rip, rsp));
+        thread.pending_frame = Some(crate::arch::x86_64::idt::TrapFrame {
+            rip,
+            rsp,
+            rflags: crate::arch::x86_64::entry::RFLAGS_FIXED,
+            ..Default::default()
+        });
     }
     drop(old);
     Ok(())
@@ -627,7 +674,7 @@ pub fn request_exit(id: ThreadId, status: i64) -> bool {
     thread.exit_request.get_or_insert(status);
     if matches!(thread.state, State::Blocked | State::Sleeping { .. }) {
         thread.state = State::Ready;
-        sched.ready.push_back(id.0);
+        sched.make_ready(id.0);
     }
     true
 }
@@ -641,13 +688,128 @@ pub fn exit_requested() -> Option<i64> {
         .and_then(|t| t.exit_request)
 }
 
-/// The entry point and stack `exec_current` left for the running thread,
-/// taken (so they are used once).
-pub(crate) fn take_pending_exec() -> Option<(u64, u64)> {
+/// The user registers `exec_current` or `set_pending_frame` left for the
+/// running thread, taken (so they are used once).
+pub(crate) fn take_pending_frame() -> Option<crate::arch::x86_64::idt::TrapFrame> {
     let mut guard = SCHED.lock();
     let sched = guard.as_mut()?;
     let current = sched.current;
-    sched.threads.get_mut(&current)?.pending_exec.take()
+    sched.threads.get_mut(&current)?.pending_frame.take()
+}
+
+/// Makes the running thread's current system call return to user mode
+/// with `frame`'s registers instead of the caller's (rt_sigreturn). Only
+/// the registers are taken: the selectors stay the user ones, and RFLAGS,
+/// RIP and RSP are made safe by `prepare_user_return`, as on every return.
+pub fn set_pending_frame(frame: crate::arch::x86_64::idt::TrapFrame) {
+    let mut guard = SCHED.lock();
+    if let Some(sched) = guard.as_mut() {
+        let current = sched.current;
+        if let Some(thread) = sched.threads.get_mut(&current) {
+            thread.pending_frame = Some(frame);
+        }
+    }
+}
+
+/// Tells thread `id` a signal is waiting for it: if it is blocked or
+/// sleeping it is made ready, and `WaitQueue::wait_until` returns early for
+/// it, so a blocking system call can return EINTR (signal(7), "Interruption
+/// of system calls and library functions by signal handlers"). Returns
+/// whether the thread exists and has not exited.
+pub fn interrupt(id: ThreadId) -> bool {
+    let mut guard = SCHED.lock();
+    let Some(sched) = guard.as_mut() else {
+        return false;
+    };
+    let Some(thread) = sched.threads.get_mut(&id.0) else {
+        return false;
+    };
+    if thread.state == State::Exited {
+        return false;
+    }
+    thread.interrupted = true;
+    if matches!(thread.state, State::Blocked | State::Sleeping { .. }) {
+        thread.state = State::Ready;
+        sched.make_ready(id.0);
+    }
+    true
+}
+
+/// Whether the running thread has been interrupted (`interrupt`) since the
+/// last `clear_interrupt`.
+pub fn interrupted() -> bool {
+    SCHED
+        .lock()
+        .as_ref()
+        .and_then(|s| s.threads.get(&s.current))
+        .is_some_and(|t| t.interrupted)
+}
+
+/// Clears the running thread's interrupt flag (the signal code calls it on
+/// the way back to user mode, when it has seen what is pending).
+pub fn clear_interrupt() {
+    let mut guard = SCHED.lock();
+    if let Some(sched) = guard.as_mut() {
+        let current = sched.current;
+        if let Some(thread) = sched.threads.get_mut(&current) {
+            thread.interrupted = false;
+        }
+    }
+}
+
+/// The running thread's user FPU/SSE/AVX registers, in the save format
+/// (XSAVE standard form, or FXSAVE), for a signal frame. The CPU's
+/// registers are the running thread's own (they are switched eagerly), so
+/// they are saved first.
+pub fn save_user_fpu() -> Option<Vec<u8>> {
+    let mut guard = SCHED.lock();
+    let sched = guard.as_mut()?;
+    let current = sched.current;
+    let thread = sched.threads.get_mut(&current)?;
+    thread.fpu.save();
+    Some(thread.fpu.bytes().to_vec())
+}
+
+/// Loads `bytes` into the running thread's FPU registers (rt_sigreturn),
+/// if they pass `fpu::valid_user_area`; returns whether they did. Saved
+/// area and registers change together under the scheduler lock, so a
+/// switch in between cannot overwrite one with the other.
+pub fn load_user_fpu(bytes: &[u8]) -> bool {
+    let mut guard = SCHED.lock();
+    let Some(sched) = guard.as_mut() else {
+        return false;
+    };
+    let current = sched.current;
+    let Some(thread) = sched.threads.get_mut(&current) else {
+        return false;
+    };
+    if !thread.fpu.load_bytes(bytes) {
+        return false;
+    }
+    thread.fpu.restore();
+    true
+}
+
+/// Puts the running thread's FPU registers in their initial state (x87
+/// control word 037FH, MXCSR 1F80H): what a signal handler starts with,
+/// as Linux's fpu__clear_user_states (`arch/x86/kernel/fpu/core.c`).
+pub fn reset_user_fpu() -> bool {
+    let Some(fresh) = FpuState::new() else {
+        return false;
+    };
+    let mut guard = SCHED.lock();
+    let Some(sched) = guard.as_mut() else {
+        return false;
+    };
+    let current = sched.current;
+    let Some(thread) = sched.threads.get_mut(&current) else {
+        return false;
+    };
+    fresh.restore();
+    let old = core::mem::replace(&mut thread.fpu, fresh);
+    drop(guard);
+    drop(old);
+    true
 }
 
 /// Ends the running thread.
@@ -655,9 +817,42 @@ pub fn exit() -> ! {
     exit_with(0)
 }
 
+/// `trace=sched` (ADR 0043): threads made and ended are logged. Only in
+/// `debug-tracing` builds (SR-21).
+#[cfg(feature = "debug-tracing")]
+static TRACE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "debug-tracing")]
+pub fn set_trace(on: bool) {
+    TRACE.store(on, Ordering::Relaxed);
+}
+
+/// Logs a thread made or ended, if `trace=sched` is on. Call with no
+/// lock held.
+#[cfg(feature = "debug-tracing")]
+fn trace_thread(what: &str, id: u64, name: &str, status: Option<i64>) {
+    if TRACE.load(Ordering::Relaxed) {
+        match status {
+            Some(status) => {
+                crate::kprintln!("trace: sched: thread {id} ({name}) {what}, status {status}")
+            }
+            None => crate::kprintln!("trace: sched: thread {id} ({name}) {what}"),
+        }
+    }
+}
+
+#[cfg(not(feature = "debug-tracing"))]
+fn trace_thread(_: &str, _: u64, _: &str, _: Option<i64>) {}
+
 /// Ends the running thread with an exit status.
 pub fn exit_with(status: i64) -> ! {
     let id = current().0;
+    trace_thread(
+        "ended",
+        id,
+        thread_name(ThreadId(id)).unwrap_or("?"),
+        Some(status),
+    );
     let fault = FAULTS.lock().remove(&id);
     let hook = *EXIT_HOOK.lock();
     if let Some(hook) = hook {
@@ -739,12 +934,14 @@ fn schedule(next_state: State) {
             }
         }
     }
-    sched.ready.extend(due);
+    for id in due {
+        sched.make_ready(id);
+    }
     NEXT_WAKE_NS.store(next_wake, Ordering::Relaxed);
 
     let current_id = sched.current;
     let keep_running = next_state == State::Ready;
-    let next_id = match sched.ready.pop_front() {
+    let next_id = match sched.ready.pop() {
         Some(id) => id,
         None if keep_running && current_id != sched.idle => return,
         None => sched.idle,
@@ -768,7 +965,7 @@ fn schedule(next_state: State) {
             next_state
         };
         if keep_running && current_id != sched.idle {
-            sched.ready.push_back(current_id);
+            sched.make_ready(current_id);
         }
     }
     let current = sched
@@ -892,14 +1089,15 @@ impl WaitQueue {
     /// Blocks until `condition` returns true.
     /// Blocks until `condition` returns true, and returns true; or returns
     /// false early if the running thread has been asked to exit
-    /// (`request_exit`), so its system call can end.
+    /// (`request_exit`) or interrupted by a signal (`interrupt`), so its
+    /// system call can end.
     pub fn wait_until(&self, mut condition: impl FnMut() -> bool) -> bool {
         loop {
             let mut waiters = self.waiters.lock();
             if condition() {
                 return true;
             }
-            if exit_requested().is_some() {
+            if exit_requested().is_some() || interrupted() {
                 return false;
             }
             let me = SCHED.lock().as_ref().map_or(0, |s| s.current);
@@ -912,6 +1110,53 @@ impl WaitQueue {
             if interrupts_were_enabled {
                 crate::interrupts::enable_after_switch();
             }
+            // Woken by `wake_all` (which took us off the queue) or by a
+            // signal or exit request (which did not): leave the queue
+            // either way, so no later wake reaches this thread elsewhere.
+            self.waiters.lock().retain(|&id| id != me);
+        }
+    }
+
+    /// As `wait_until`, but gives up at `deadline` (monotonic nanoseconds;
+    /// None waits without one): the timed waits of poll, select, epoll and
+    /// pipes (P3-T10, ADR 0025). The thread sleeps until woken or the
+    /// deadline, whichever comes first, and is taken off the queue if the
+    /// deadline wakes it, so a later `wake_all` cannot wake it from some
+    /// other sleep.
+    pub fn wait_until_deadline(
+        &self,
+        mut condition: impl FnMut() -> bool,
+        deadline: Option<u64>,
+    ) -> Waited {
+        let Some(deadline) = deadline else {
+            return if self.wait_until(condition) {
+                Waited::Ready
+            } else {
+                Waited::Interrupted
+            };
+        };
+        loop {
+            let mut waiters = self.waiters.lock();
+            if condition() {
+                return Waited::Ready;
+            }
+            if exit_requested().is_some() || interrupted() {
+                return Waited::Interrupted;
+            }
+            if time::monotonic_nanos() >= deadline {
+                return Waited::TimedOut;
+            }
+            let me = SCHED.lock().as_ref().map_or(0, |s| s.current);
+            waiters.push_back(me);
+            NEXT_WAKE_NS.fetch_min(deadline, Ordering::Relaxed);
+            let interrupts_were_enabled = waiters.release_keep_interrupts_disabled();
+            schedule(State::Sleeping { until_ns: deadline });
+            if interrupts_were_enabled {
+                crate::interrupts::enable_after_switch();
+            }
+            // Woken by the deadline (or a signal), not by `wake_all`: leave
+            // the queue.
+            self.waiters.lock().retain(|&id| id != me);
         }
     }
 
@@ -925,14 +1170,25 @@ impl WaitQueue {
         if let Some(sched) = guard.as_mut() {
             for id in woken {
                 if let Some(t) = sched.threads.get_mut(&id)
-                    && t.state == State::Blocked
+                    && matches!(t.state, State::Blocked | State::Sleeping { .. })
                 {
                     t.state = State::Ready;
-                    sched.ready.push_back(id);
+                    sched.make_ready(id);
                 }
             }
         }
     }
+}
+
+/// How a timed wait ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waited {
+    /// The condition held.
+    Ready,
+    /// The deadline passed first.
+    TimedOut,
+    /// A signal or an exit request cut it short.
+    Interrupted,
 }
 
 impl Default for WaitQueue {

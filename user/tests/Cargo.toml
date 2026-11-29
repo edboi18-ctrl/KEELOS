@@ -41,6 +41,26 @@ test = false
 bench = false
 
 [[bin]]
+name = "fifopeer"
+test = false
+bench = false
+
+[[bin]]
+name = "kmemhog"
+test = false
+bench = false
+
+[[bin]]
+name = "waiter"
+test = false
+bench = false
+
+[[bin]]
+name = "forkstorm"
+test = false
+bench = false
+
+[[bin]]
 name = "forger"
 test = false
 bench = false
@@ -102,6 +122,101 @@ test = false
 bench = false
 
 [[bin]]
+name = "sharemap"
+test = false
+bench = false
+
+[[bin]]
+name = "fsprobe"
+test = false
+bench = false
+
+[[bin]]
+name = "fdprobe"
+test = false
+bench = false
+
+[[bin]]
+name = "procprobe"
+test = false
+bench = false
+
+[[bin]]
+name = "pipeprobe"
+test = false
+bench = false
+
+[[bin]]
+name = "epollprobe"
+test = false
+bench = false
+
+[[bin]]
+name = "sockprobe"
+test = false
+bench = false
+
+[[bin]]
+name = "scmprobe"
+test = false
+bench = false
+
+[[bin]]
+name = "ttyprobe"
+test = false
+bench = false
+
+[[bin]]
+name = "jobprobe"
+test = false
+bench = false
+
+[[bin]]
+name = "scriptprobe"
+test = false
+bench = false
+
+[[bin]]
+name = "pidprobe"
+test = false
+bench = false
+
+[[bin]]
+name = "launchprobe"
+test = false
+bench = false
+
+[[bin]]
+name = "fifoprobe"
+test = false
+bench = false
+
+[[bin]]
+name = "spawnprobe"
+test = false
+bench = false
+
+[[bin]]
+name = "sleepprobe"
+test = false
+bench = false
+
+[[bin]]
+name = "shellprobe"
+test = false
+bench = false
+
+[[bin]]
+name = "ctrlc"
+test = false
+bench = false
+
+[[bin]]
+name = "stopprobe"
+test = false
+bench = false
+
+[[bin]]
 name = "execprobe"
 test = false
 bench = false
@@ -118,5 +233,25 @@ bench = false
 
 [[bin]]
 name = "threadprobe"
+test = false
+bench = false
+
+[[bin]]
+name = "sidebyside"
+test = false
+bench = false
+
+[[bin]]
+name = "profileprobe"
+test = false
+bench = false
+
+[[bin]]
+name = "loadprobe"
+test = false
+bench = false
+
+[[bin]]
+name = "sealprobe"
 test = false
 bench = false

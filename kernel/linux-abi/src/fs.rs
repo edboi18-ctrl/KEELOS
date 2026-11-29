@@ -64,11 +64,13 @@ impl core::fmt::Display for InitError {
 
 /// The device nodes in `/dev`. Only these exist; `/dev/mem`, `/dev/kmem`
 /// and `/dev/port` cannot be created (SR-9).
-const DEVICES: [(&[u8], Device); 4] = [
+const DEVICES: [(&[u8], Device); 6] = [
     (b"console", Device::Console),
     (b"null", Device::Null),
     (b"zero", Device::Zero),
     (b"urandom", Device::Urandom),
+    (b"ptmx", Device::Ptmx),
+    (b"tty", Device::Tty),
 ];
 
 /// Builds the tree from the initramfs boot module and adds `/dev`.
@@ -79,6 +81,9 @@ pub fn init() -> Result<Report, InitError> {
     let entries = cpio::parse(module.data).map_err(InitError::Archive)?;
     let mut fs = Fs::new(TMPFS_LIMIT);
     fs.set_allocation_check(may_allocate);
+    fs.set_clock(now);
+    // A freed file's shared pages go with it (ADR 0021, 0022).
+    fs.set_free_hook(keel_hal::vm::shared_forget);
     let skipped = fs.unpack(ROOT, &entries).map_err(InitError::Unpack)?;
     let dev = match fs.lookup(ROOT, ROOT, b"/dev") {
         Ok(dev) => dev,
@@ -91,12 +96,50 @@ pub fn init() -> Result<Report, InitError> {
         fs.create_device(dev, name, device)
             .map_err(InitError::Unpack)?;
     }
+    // /dev/pts, where the pty slaves appear (devpts, mounted there on
+    // Linux: its root is mode 0755).
+    fs.create_dir(dev, b"pts", 0o755)
+        .map_err(InitError::Unpack)?;
+    // /tmp, as on Linux (the Filesystem Hierarchy Standard 3.0, section
+    // 3.18: "/tmp : Temporary files"); Wine keeps its server directory
+    // under it. Mode 1777 (world-writable and sticky), as Linux
+    // distributions create it.
+    if fs.lookup(ROOT, ROOT, b"/tmp").is_err() {
+        fs.create_dir(ROOT, b"tmp", 0o1777)
+            .map_err(InitError::Unpack)?;
+    }
     *FS.lock() = Some(fs);
     Ok(Report {
         archive_bytes: module.data.len(),
         members: entries.len(),
         skipped,
     })
+}
+
+/// Timestamps: the realtime clock, which counts from the epoch as if the
+/// machine booted at 1970-01-01 until Keel reads a real-time clock (as
+/// clock_gettime's CLOCK_REALTIME).
+fn now() -> keel_core::vfs::Timespec {
+    let nanos = keel_hal::time::monotonic_nanos();
+    keel_core::vfs::Timespec {
+        sec: (nanos / 1_000_000_000) as i64,
+        nsec: (nanos % 1_000_000_000) as u32,
+    }
+}
+
+/// The VM's object hook (ADR 0022): an address space that starts mapping
+/// a file pins it, and one that stops releases it, so a mapped file
+/// outlives its last name and descriptor, as Linux's `vm_file` reference
+/// keeps it.
+pub fn object_mapped(object: u64, mapped: bool) {
+    let _ = with(|fs| {
+        if mapped {
+            fs.pin(object);
+        } else {
+            fs.unpin(object);
+        }
+        Ok(())
+    });
 }
 
 /// Runs `f` on the filesystem. Fails with ENOENT before `init`.
@@ -116,12 +159,14 @@ pub fn read_file(path: &[u8]) -> Result<Arc<Vec<u8>>, Errno> {
     })
 }
 
-/// Reads from a device. `/dev/console` waits for a line from the
-/// keyboard (see `tty`); call it with no lock held.
-pub fn device_read(device: Device, buf: &mut [u8]) -> usize {
-    match device {
+/// Reads from a device that is not a terminal (terminals are read through
+/// their open file's `tty`: EIO here).
+pub fn device_read(device: Device, buf: &mut [u8]) -> Result<usize, Errno> {
+    Ok(match device {
         Device::Null => 0,
-        Device::Console => crate::tty::read(buf),
+        Device::Console | Device::Ptmx | Device::Pts(_) | Device::Tty => {
+            return Err(Errno::EIO);
+        }
         Device::Zero => {
             buf.fill(0);
             buf.len()
@@ -131,12 +176,14 @@ pub fn device_read(device: Device, buf: &mut [u8]) -> usize {
             random::fill(buf);
             buf.len()
         }
-    }
+    })
 }
 
 /// Writes to a device; returns the bytes consumed.
 pub fn device_write(device: Device, data: &[u8]) -> usize {
-    if device == Device::Console {
+    if device.is_tty() {
+        // Terminals are written through their open file's `tty`; this is
+        // the kernel's own path to the screen.
         console::write_user_bytes(data);
     }
     // null, zero and urandom discard writes, as on Linux.

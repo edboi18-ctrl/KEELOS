@@ -20,6 +20,29 @@ pub enum BootMode {
     /// Run the system-call fuzzer for `minutes` from `seed` (with the
     /// phase 1 test programs in the initramfs), then exit QEMU.
     Fuzz { minutes: u64, seed: u64 },
+    /// Run the fork, thread and signal stress program for `minutes` from
+    /// `seed` (Phase 3 acceptance item 4), then exit QEMU.
+    Stress { minutes: u64, seed: u64 },
+    /// A normal boot of a kernel built with debug tracing, these `trace=`
+    /// words on its command line (`cargo xtask run --trace`, ADR 0043).
+    Traced(&'static str),
+    /// The release kernel with this command line. Only for checking that
+    /// it ignores test and trace options (SR-21, ADR 0043).
+    ReleaseWith(&'static str),
+}
+
+impl BootMode {
+    /// The kernel's Cargo features for this boot. A release (normal)
+    /// kernel has none: no self-tests and no tracing (SR-21).
+    pub fn kernel_features(self) -> &'static [&'static str] {
+        match self {
+            BootMode::Normal | BootMode::ReleaseWith(_) => &[],
+            BootMode::Traced(_) => &["debug-tracing"],
+            BootMode::Test(..) | BootMode::Fuzz { .. } | BootMode::Stress { .. } => {
+                &["selftest", "debug-tracing"]
+            }
+        }
+    }
 }
 
 /// The files of a finished build, in the order they sit on the boot volume.
@@ -66,17 +89,21 @@ fn target_flags(root: &Path) -> Vec<String> {
     flags
 }
 
-/// Compiles the kernel and returns the path of the ELF file.
-fn build_kernel(root: &Path) -> Result<PathBuf> {
+/// Compiles the kernel with `features` and returns the path of the ELF
+/// file.
+pub fn build_kernel(root: &Path, features: &[&str]) -> Result<PathBuf> {
     // 0x1f separates CARGO_ENCODED_RUSTFLAGS entries (Cargo book,
     // "Environment variables").
-    util::run(
-        Command::new(util::cargo())
-            .current_dir(root)
-            .args(["build", "--release", "--locked", "--package", "keel-kernel"])
-            .args(["--target", KERNEL_TARGET])
-            .env("CARGO_ENCODED_RUSTFLAGS", target_flags(root).join("\x1f")),
-    )?;
+    let mut command = Command::new(util::cargo());
+    command
+        .current_dir(root)
+        .args(["build", "--release", "--locked", "--package", "keel-kernel"])
+        .args(["--target", KERNEL_TARGET])
+        .env("CARGO_ENCODED_RUSTFLAGS", target_flags(root).join("\x1f"));
+    if !features.is_empty() {
+        command.args(["--features", &features.join(",")]);
+    }
+    util::run(&mut command)?;
     Ok(root
         .join("target")
         .join(KERNEL_TARGET)
@@ -102,9 +129,83 @@ pub struct TestProgram {
 }
 
 pub const TEST_PROGRAMS: &[TestProgram] = &[
+    // The escape suite (`user/sectests`, P3-S8, ADR 0047): Keel only, run
+    // by `sec.escape` from copies inside a compartment.
+    TestProgram {
+        path: "sec/escfs",
+        binary: "escfs",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: false,
+    },
+    TestProgram {
+        path: "sec/escproc",
+        binary: "escproc",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: false,
+    },
+    TestProgram {
+        path: "sec/esccalls",
+        binary: "esccalls",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: false,
+    },
+    TestProgram {
+        path: "sec/esclimits",
+        binary: "esclimits",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: false,
+    },
+    TestProgram {
+        path: "sec/escneighbour",
+        binary: "escneighbour",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: false,
+    },
     TestProgram {
         path: "test/fuzz",
         binary: "fuzz",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: false,
+    },
+    TestProgram {
+        path: "test/fifopeer",
+        binary: "fifopeer",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: false,
+    },
+    TestProgram {
+        path: "test/kmemhog",
+        binary: "kmemhog",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: false,
+    },
+    TestProgram {
+        path: "test/waiter",
+        binary: "waiter",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: false,
+    },
+    TestProgram {
+        path: "test/forkstorm",
+        binary: "forkstorm",
         args: &[],
         env: &[],
         stdin: b"",
@@ -207,6 +308,196 @@ pub const TEST_PROGRAMS: &[TestProgram] = &[
         env: &[],
         stdin: b"",
         host: true,
+    },
+    TestProgram {
+        path: "test/sharemap",
+        binary: "sharemap",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: true,
+    },
+    TestProgram {
+        path: "test/fsprobe",
+        binary: "fsprobe",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: true,
+    },
+    TestProgram {
+        path: "test/fdprobe",
+        binary: "fdprobe",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: true,
+    },
+    TestProgram {
+        path: "test/procprobe",
+        binary: "procprobe",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: true,
+    },
+    TestProgram {
+        path: "test/pipeprobe",
+        binary: "pipeprobe",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: true,
+    },
+    TestProgram {
+        path: "test/epollprobe",
+        binary: "epollprobe",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: true,
+    },
+    TestProgram {
+        path: "test/sockprobe",
+        binary: "sockprobe",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: true,
+    },
+    TestProgram {
+        path: "test/scmprobe",
+        binary: "scmprobe",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: true,
+    },
+    TestProgram {
+        path: "test/ttyprobe",
+        binary: "ttyprobe",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: true,
+    },
+    TestProgram {
+        path: "test/jobprobe",
+        binary: "jobprobe",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: true,
+    },
+    TestProgram {
+        path: "test/stopprobe",
+        binary: "stopprobe",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: true,
+    },
+    TestProgram {
+        path: "test/scriptprobe",
+        binary: "scriptprobe",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: true,
+    },
+    TestProgram {
+        path: "test/pidprobe",
+        binary: "pidprobe",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: true,
+    },
+    // P3-S2 (ADR 0040): the native launch interface, Keel's own.
+    TestProgram {
+        path: "test/launchprobe",
+        binary: "launchprobe",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: false,
+    },
+    // P3-S7 (ADR 0044): memfd sealing, as Linux.
+    TestProgram {
+        path: "test/sealprobe",
+        binary: "sealprobe",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: true,
+    },
+    // P3-S4 (ADR 0042): one compartment under load, another responsive.
+    TestProgram {
+        path: "test/loadprobe",
+        binary: "loadprobe",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: false,
+    },
+    // P3-S3 (ADR 0041): allowlist profiles, Keel's own.
+    TestProgram {
+        path: "test/profileprobe",
+        binary: "profileprobe",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: false,
+    },
+    // P3-S1: two compartments side by side (security acceptance P3 item 2).
+    TestProgram {
+        path: "test/sidebyside",
+        binary: "sidebyside",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: false,
+    },
+    TestProgram {
+        path: "test/fifoprobe",
+        binary: "fifoprobe",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: true,
+    },
+    TestProgram {
+        path: "test/spawnprobe",
+        binary: "spawnprobe",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: true,
+    },
+    TestProgram {
+        path: "test/sleepprobe",
+        binary: "sleepprobe",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: true,
+    },
+    TestProgram {
+        path: "test/shellprobe",
+        binary: "shellprobe",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: true,
+    },
+    // Needs the console as its terminal: Keel only.
+    TestProgram {
+        path: "test/ctrlc",
+        binary: "ctrlc",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: false,
     },
     TestProgram {
         path: "test/execprobe",
@@ -346,6 +637,38 @@ pub const TEST_FIXTURES: &[TestFixture] = &[
         stdout: Some("threads: 4 workers, counter 40000, results 100, thread-local values kept\n"),
         host_via: Some("lib/ld-musl-x86_64.so.1"),
     },
+    // P3-T6: signal delivery on musl (handlers, masks, the alternate
+    // stack, faults with an edited context, FPU state, default actions,
+    // per-thread signals and EINTR).
+    TestFixture {
+        path: "test/musl-signals",
+        file: "fixtures/musl-dynamic/signals",
+        hash_file: "fixtures/musl-dynamic/signals.sha256",
+        stdout: Some("signals: 24 checks passed\n"),
+        host_via: Some("lib/ld-musl-x86_64.so.1"),
+    },
+    // Phase 3 acceptance item 2: POSIX threads, signal handlers on each
+    // thread's alternate stack, and a Unix socket to a forked child, in
+    // one dynamically linked musl program.
+    TestFixture {
+        path: "test/musl-acceptance2",
+        file: "fixtures/musl-dynamic/acceptance2",
+        hash_file: "fixtures/musl-dynamic/acceptance2.sha256",
+        stdout: Some(
+            "acceptance2: 4 threads took signals on their own alternate stacks; sum 10028 from a forked child over a Unix socket\n",
+        ),
+        host_via: Some("lib/ld-musl-x86_64.so.1"),
+    },
+    // Phase 3 acceptance item 4: the fork, thread and signal stress
+    // program, static so that it runs in a compartment with an empty tree.
+    // Under Linux it runs for its default 5 seconds.
+    TestFixture {
+        path: "test/musl-stress",
+        file: "fixtures/musl-dynamic/stress",
+        hash_file: "fixtures/musl-dynamic/stress.sha256",
+        stdout: Some("stress: passed\n"),
+        host_via: None,
+    },
     TestFixture {
         path: "lib/libkeelgreet.so",
         file: "fixtures/musl-dynamic/libkeelgreet.so",
@@ -360,6 +683,17 @@ pub const TEST_FIXTURES: &[TestFixture] = &[
         stdout: None,
         host_via: None,
     },
+    // P3-T13 part 2: static BusyBox 1.37.0 (fixtures/busybox, built by the
+    // owner from the pinned source). At /bin/busybox, the path it was
+    // configured with (CONFIG_BUSYBOX_EXEC_PATH), which `--install`
+    // links its applets to. Not run on the host.
+    TestFixture {
+        path: "bin/busybox",
+        file: "fixtures/busybox/busybox",
+        hash_file: "fixtures/busybox/busybox.sha256",
+        stdout: None,
+        host_via: None,
+    },
 ];
 
 /// Phase 2: Windows executables, run through `peldr` (not natively), with
@@ -371,6 +705,52 @@ pub const PE_FIXTURES: &[TestFixture] = &[TestFixture {
     stdout: Some("Hello from a Windows executable on Keel\r\n"),
     host_via: None,
 }];
+
+/// The phase 3 scenario that runs BusyBox's own test suite (ADR 0034).
+pub const BUSYBOX_SUITE: &str = "busybox_testsuite";
+
+/// Where the suite goes in the initramfs: `runtest` wants the busybox
+/// binary and its `.config` one directory above `testsuite/`.
+const BUSYBOX_SUITE_DIR: &str = "test/bb";
+
+/// BusyBox's test suite for its scenario's boot (ADR 0034):
+/// `test/bb/busybox` and `test/bb/.config` (the build's), the members of
+/// `fixtures/busybox/testsuite.tar` (checked against `testsuite.sha256`)
+/// with their modes under `test/bb/`, and the tests expected to pass on
+/// Keel (`fixtures/busybox/keel-expected.txt`) as `test/bb/expected.txt`.
+fn add_busybox_suite(root: &Path, archive: &mut cpio::Archive) -> Result<()> {
+    let busybox = TEST_FIXTURES
+        .iter()
+        .find(|f| f.path == "bin/busybox")
+        .ok_or("the busybox fixture is missing")?;
+    archive.add_file(
+        &format!("{BUSYBOX_SUITE_DIR}/busybox"),
+        load_fixture(root, busybox)?,
+    );
+    archive.add_file(
+        &format!("{BUSYBOX_SUITE_DIR}/.config"),
+        util::read(&root.join("fixtures/busybox/busybox.config"))?,
+    );
+    let suite = TestFixture {
+        path: "",
+        file: "fixtures/busybox/testsuite.tar",
+        hash_file: "fixtures/busybox/testsuite.sha256",
+        stdout: None,
+        host_via: None,
+    };
+    for entry in crate::tar::read(&load_fixture(root, &suite)?)? {
+        let path = format!("{BUSYBOX_SUITE_DIR}/{}", entry.path);
+        match entry.data {
+            Some(data) => archive.add_file_mode(&path, data, entry.mode),
+            None => archive.add_dir(&path),
+        }
+    }
+    archive.add_file(
+        &format!("{BUSYBOX_SUITE_DIR}/expected.txt"),
+        util::read(&root.join("fixtures/busybox/keel-expected.txt"))?,
+    );
+    Ok(())
+}
 
 /// Reads a fixture and checks it against its recorded SHA-256 (SR-29: every
 /// input is verified); a mismatch stops the build.
@@ -411,8 +791,14 @@ pub fn build_user_tests(root: &Path) -> Result<Vec<PathBuf>> {
                 "--locked",
                 "--package",
                 "keel-user-tests",
+                // The escape suite (P3-S8, ADR 0047).
+                "--package",
+                "keel-sectests",
                 "--package",
                 "keel-peldr",
+                // Beside the tests, so the host's shellprobe finds it.
+                "--package",
+                "keel-shell",
             ])
             .args(["--target", KERNEL_TARGET])
             .arg("--target-dir")
@@ -421,6 +807,43 @@ pub fn build_user_tests(root: &Path) -> Result<Vec<PathBuf>> {
     )?;
     let out = target_dir.join(KERNEL_TARGET).join("release");
     Ok(TEST_PROGRAMS.iter().map(|p| out.join(p.binary)).collect())
+}
+
+/// Keel's own system programs (P3-T13, ADR 0032), in the initramfs of
+/// every build: (path inside it, package and binary name).
+pub const SYSTEM_PROGRAMS: &[(&str, &str)] = &[
+    ("sbin/keel-init", "keel-init"),
+    ("bin/keel-shell", "keel-shell"),
+    ("sbin/keel-launch", "keel-launch"),
+];
+
+/// Compiles the system programs as the user tests are (static, non-PIE,
+/// the same target directory and flags) and returns the path of each, in
+/// `SYSTEM_PROGRAMS` order.
+pub fn build_system_programs(root: &Path) -> Result<Vec<PathBuf>> {
+    let target_dir = root.join("target").join("user");
+    let mut flags = target_flags(root);
+    flags.push("-Crelocation-model=static".to_string());
+    flags.push("-Cstrip=debuginfo".to_string());
+    let mut command = Command::new(util::cargo());
+    command
+        .current_dir(root)
+        .args(["build", "--release", "--locked"]);
+    for (_, package) in SYSTEM_PROGRAMS {
+        command.args(["--package", package]);
+    }
+    util::run(
+        command
+            .args(["--target", KERNEL_TARGET])
+            .arg("--target-dir")
+            .arg(&target_dir)
+            .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f")),
+    )?;
+    let out = target_dir.join(KERNEL_TARGET).join("release");
+    Ok(SYSTEM_PROGRAMS
+        .iter()
+        .map(|(_, binary)| out.join(binary))
+        .collect())
 }
 
 /// Target of the programs in `user/std-tests`, which use Rust's standard
@@ -507,10 +930,16 @@ pub fn limine_conf(kernel: &[u8], initramfs: &[u8], mode: BootMode) -> String {
     ));
     match mode {
         BootMode::Normal => {}
+        BootMode::Traced(words) | BootMode::ReleaseWith(words) => {
+            conf.push_str(&format!("    cmdline: {words}\n"))
+        }
         BootMode::Test(phase, None) => conf.push_str(&format!("    cmdline: test={phase}\n")),
         BootMode::Fuzz { minutes, seed } => {
             conf.push_str(&format!("    cmdline: test=1 fuzz={minutes} seed={seed}\n"))
         }
+        BootMode::Stress { minutes, seed } => conf.push_str(&format!(
+            "    cmdline: test=3 stress={minutes} seed={seed}\n"
+        )),
         BootMode::Test(phase, Some(scenario)) => {
             conf.push_str(&format!("    cmdline: test={phase} scenario={scenario}\n"))
         }
@@ -558,11 +987,14 @@ pub fn enroll_config(efi: &mut [u8], conf: &[u8]) -> Result<()> {
 pub fn build_tree(mode: BootMode) -> Result<BootTree> {
     let root = util::workspace_root();
     let limine = limine::ensure()?;
-    let kernel = util::read(&build_kernel(&root)?)?;
+    let kernel = util::read(&build_kernel(&root, mode.kernel_features())?)?;
 
     let mut archive = cpio::Archive::default();
     archive.add_tree(&root.join("initramfs"))?;
-    if let BootMode::Test(..) | BootMode::Fuzz { .. } = mode {
+    for ((path, _), binary) in SYSTEM_PROGRAMS.iter().zip(build_system_programs(&root)?) {
+        archive.add_file(path, util::read(&binary)?);
+    }
+    if let BootMode::Test(..) | BootMode::Fuzz { .. } | BootMode::Stress { .. } = mode {
         for (program, binary) in TEST_PROGRAMS.iter().zip(build_user_tests(&root)?) {
             archive.add_file(program.path, util::read(&binary)?);
         }
@@ -572,6 +1004,16 @@ pub fn build_tree(mode: BootMode) -> Result<BootTree> {
         for (program, binary) in STD_PROGRAMS.iter().zip(build_std_tests(&root)?) {
             archive.add_file(program.path, util::read(&binary)?);
         }
+    }
+    if let BootMode::Test(..) | BootMode::Fuzz { .. } | BootMode::Stress { .. } = mode {
+        let programs = crate::conformance::programs();
+        archive.add_file(
+            crate::conformance::LIST_PATH,
+            crate::conformance::list_text(&programs),
+        );
+    }
+    if let BootMode::Test(3, Some(BUSYBOX_SUITE)) = mode {
+        add_busybox_suite(&root, &mut archive)?;
     }
     let initramfs = archive.to_bytes()?;
 

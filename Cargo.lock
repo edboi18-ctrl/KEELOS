@@ -129,6 +129,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "keel-init"
+version = "0.0.0"
+dependencies = [
+ "keel-rt",
+]
+
+[[package]]
 name = "keel-kernel"
 version = "0.0.0"
 dependencies = [
@@ -138,12 +145,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "keel-launch"
+version = "0.0.0"
+dependencies = [
+ "keel-manifest",
+ "keel-rt",
+]
+
+[[package]]
 name = "keel-linux-abi"
 version = "0.0.0"
 dependencies = [
  "keel-core",
  "keel-hal",
 ]
+
+[[package]]
+name = "keel-manifest"
+version = "0.0.0"
 
 [[package]]
 name = "keel-peldr"
@@ -156,6 +175,20 @@ dependencies = [
 [[package]]
 name = "keel-rt"
 version = "0.0.0"
+
+[[package]]
+name = "keel-sectests"
+version = "0.0.0"
+dependencies = [
+ "keel-rt",
+]
+
+[[package]]
+name = "keel-shell"
+version = "0.0.0"
+dependencies = [
+ "keel-rt",
+]
 
 [[package]]
 name = "keel-std-tests"
@@ -221,6 +254,7 @@ dependencies = [
  "blake2",
  "fatfs",
  "keel-core",
+ "keel-manifest",
  "pe-fuzz",
  "sha2",
 ]

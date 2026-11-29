@@ -103,6 +103,163 @@ pub fn set_file_reader(reader: FileReader) {
     *FILE_READER.lock() = Some(reader);
 }
 
+/// Told when an address space starts (true) or stops (false) mapping a
+/// file, by `Backing::object`, so the owner of the files keeps a mapped
+/// file alive after its last name and handle are gone (ADR 0022). Called
+/// without any address-space lock held; it may take the filesystem lock.
+pub type ObjectHook = fn(object: u64, mapped: bool);
+
+static OBJECT_HOOK: IrqMutex<Option<ObjectHook>> = IrqMutex::new(None);
+
+pub fn set_object_hook(hook: ObjectHook) {
+    *OBJECT_HOOK.lock() = Some(hook);
+}
+
+/// Reports one operation's changes, netted per file (MAP_FIXED over a
+/// mapping of the same file removes and adds it in one operation, which
+/// must not look like an unmap): the hook sees a file only if the
+/// operation really started or stopped mapping it.
+fn report_objects(changes: alloc::vec::Vec<(u64, bool)>) {
+    if changes.is_empty() {
+        return;
+    }
+    let mut net: BTreeMap<u64, i64> = BTreeMap::new();
+    for (object, mapped) in changes {
+        *net.entry(object).or_insert(0) += if mapped { 1 } else { -1 };
+    }
+    let Some(hook) = *OBJECT_HOOK.lock() else {
+        return;
+    };
+    // Pins first, then unpins: nothing is freed that this operation also
+    // keeps.
+    for (&object, &n) in &net {
+        if n > 0 {
+            hook(object, true);
+        }
+    }
+    for (&object, &n) in &net {
+        if n < 0 {
+            hook(object, false);
+        }
+    }
+}
+
+/// The frames of file pages mapped MAP_SHARED (ADR 0021), by (file,
+/// page-aligned offset). Every shared mapping of a page maps this frame,
+/// so their stores are seen by each other; the cache holds one reference
+/// to each frame, each mapping one more. Pages enter at a mapping's first
+/// fault and stay while the file has them: `shared_truncate` drops those
+/// past a new end, `shared_forget` all of a file's. They are file data,
+/// bounded by the file's size (and so by the tmpfs limits and the owner's
+/// quota); each mapping charges its address space one frame per page, as
+/// for any present page.
+///
+/// Lock order: an address-space lock, then this one. The `FileReader` is
+/// called with neither this lock nor the filesystem's held by the caller
+/// beyond the call, and `keel-linux-abi` takes this lock after the
+/// filesystem's, never the reverse.
+static SHARED_PAGES: IrqMutex<BTreeMap<(u64, u64), Frame>> = IrqMutex::new(BTreeMap::new());
+
+/// Copies the bytes of `object` from `offset` that shared pages hold over
+/// `buf` (which read(2) filled from the file): a store through a shared
+/// mapping is the file's newest data.
+pub fn shared_read(object: u64, offset: u64, buf: &mut [u8]) {
+    each_shared_page(object, offset, buf.len(), |frame, at, range| {
+        let _ = memory::read_frame_at(frame, at, &mut buf[range]);
+    });
+}
+
+/// Copies `data`, just written to `object` at `offset` by write(2), into
+/// the shared pages that hold that part of the file, so every mapping
+/// sees it.
+pub fn shared_write(object: u64, offset: u64, data: &[u8]) {
+    each_shared_page(object, offset, data.len(), |frame, at, range| {
+        let _ = memory::write_frame_at(frame, at, &data[range]);
+    });
+}
+
+/// Calls `f(frame, offset in frame, range of the caller's buffer)` for
+/// each shared page of `object` overlapping `[offset, offset + len)`.
+fn each_shared_page(
+    object: u64,
+    offset: u64,
+    len: usize,
+    mut f: impl FnMut(Frame, usize, core::ops::Range<usize>),
+) {
+    let Some(end) = offset.checked_add(len as u64) else {
+        return;
+    };
+    let pages = SHARED_PAGES.lock();
+    let first = offset & !(PAGE - 1);
+    for (&(_, page), &frame) in pages.range((object, first)..(object, end)) {
+        let from = page.max(offset);
+        let to = (page + PAGE).min(end);
+        f(
+            frame,
+            (from - page) as usize,
+            (from - offset) as usize..(to - offset) as usize,
+        );
+    }
+}
+
+/// The file `object` now ends at `len` (ftruncate(2)): its shared pages
+/// wholly past the end leave the cache, and the bytes past the end in the
+/// page that holds it become zero, as the file's own bytes do ("the
+/// extended part reads as null bytes" if it grows again). A mapping that
+/// already has a dropped page keeps its frame until unmapped; Linux would
+/// unmap it, so that a later access gets SIGBUS (ADR 0021).
+pub fn shared_truncate(object: u64, len: u64) {
+    let mut pages = SHARED_PAGES.lock();
+    let keep_to = len.next_multiple_of(PAGE);
+    let gone: alloc::vec::Vec<u64> = pages
+        .range((object, keep_to)..=(object, u64::MAX))
+        .map(|(&(_, page), _)| page)
+        .collect();
+    for page in gone {
+        if let Some(frame) = pages.remove(&(object, page)) {
+            let _ = memory::release(frame);
+        }
+    }
+    if !len.is_multiple_of(PAGE)
+        && let Some(&frame) = pages.get(&(object, len & !(PAGE - 1)))
+    {
+        let at = (len % PAGE) as usize;
+        let zeros = [0u8; PAGE as usize];
+        let _ = memory::write_frame_at(frame, at, &zeros[at..]);
+    }
+}
+
+/// Drops every shared page of `object` (the file is gone).
+pub fn shared_forget(object: u64) {
+    shared_truncate(object, 0);
+}
+
+/// Shared pages held in the cache (tests).
+pub fn shared_pages() -> usize {
+    SHARED_PAGES.lock().len()
+}
+
+/// The cached frame of `object`'s page at `offset`, made on first use
+/// from the file's bytes (zero past its end). None if the page starts at
+/// or past the end of the file, or memory runs out.
+fn shared_frame(object: u64, offset: u64) -> Option<Frame> {
+    if let Some(&frame) = SHARED_PAGES.lock().get(&(object, offset)) {
+        return Some(frame);
+    }
+    // Read the file before taking a frame (a page past the end costs
+    // nothing), without holding the cache lock.
+    let mut contents = [0u8; 4096];
+    let reader = (*FILE_READER.lock())?;
+    let filled = reader(object, offset, &mut contents)?.min(contents.len());
+    let frame = memory::allocate_zeroed_user()?;
+    if filled > 0 && memory::fill_frame(frame, &contents[..filled]).is_err() {
+        let _ = memory::release(frame);
+        return None;
+    }
+    SHARED_PAGES.lock().insert((object, offset), frame);
+    Some(frame)
+}
+
 /// Page-table rights for a user page with VMA protection `prot`.
 /// `writable` is false for pages shared copy-on-write.
 fn user_flags(prot: Prot, writable: bool) -> Flags {
@@ -123,6 +280,39 @@ struct Inner {
     /// protection maps the frame back.
     parked: BTreeMap<u64, Frame>,
     account: Account,
+    /// Frames charged for the layout's VMAs (ADR 0048), part of
+    /// `account`.
+    vma_frames: usize,
+}
+
+/// What one VMA takes on the kernel heap: the mapping and its share of the
+/// tree's nodes (a B-tree node holds up to 11 and is at least half full),
+/// with the allocator's slack. Twice the entry was measured too low (a
+/// space of single-page mappings cost the system 1.3 times its charge);
+/// three times covers it.
+/// Charged to the space's compartment with its pages (ADR 0048): F-0011
+/// capped the count at 65,530 a space, but that alone let a compartment
+/// hold that many in each of its processes, whatever its memory limit.
+const VMA_BYTES: usize = 3 * core::mem::size_of::<(u64, vm::Vma)>();
+
+impl Inner {
+    /// Charges the frames for the layout's VMAs and `extra` more (an
+    /// operation about to split one), or gives back those no longer
+    /// needed. False, changing nothing, if more do not fit.
+    fn settle_vmas(&mut self, extra: usize) -> bool {
+        let want = (self.layout.count() + extra)
+            .saturating_mul(VMA_BYTES)
+            .div_ceil(PAGE as usize);
+        if want > self.vma_frames {
+            if !self.account.charge(want - self.vma_frames) {
+                return false;
+            }
+        } else {
+            self.account.uncharge(self.vma_frames - want);
+        }
+        self.vma_frames = want;
+        true
+    }
 }
 
 /// One user address space, as two top-level tables:
@@ -183,6 +373,7 @@ impl AddressSpace {
                     frames: 0,
                     budget: None,
                 },
+                vma_frames: 0,
             }),
         }))
     }
@@ -278,19 +469,38 @@ impl AddressSpace {
         backing: Option<Backing>,
     ) -> Result<u64, AsError> {
         let mut inner = self.inner.lock();
-        let (start, replaced) = inner.layout.map_backed(placement, length, prot, backing)?;
+        // A new mapping can split the one it lands in: room for two more.
+        if !inner.settle_vmas(2) {
+            return Err(AsError::OutOfMemory);
+        }
+        let mapped = inner.layout.map_backed(placement, length, prot, backing);
+        inner.settle_vmas(0);
+        let (start, replaced) = mapped?;
         for (from, to) in replaced {
             self.unmap_pages(&mut inner, from, to);
         }
+        let changes = inner.layout.take_object_changes();
+        drop(inner);
+        report_objects(changes);
         Ok(start)
     }
 
     /// Removes a range (munmap) and frees its pages.
     pub fn unmap(&self, start: u64, length: u64) -> Result<(), AsError> {
         let mut inner = self.inner.lock();
-        for (from, to) in inner.layout.unmap(start, length)? {
+        // Unmapping the middle of a mapping splits it in two (munmap(2):
+        // ENOMEM when that would pass the limit on mappings).
+        if !inner.settle_vmas(1) {
+            return Err(AsError::OutOfMemory);
+        }
+        let unmapped = inner.layout.unmap(start, length);
+        inner.settle_vmas(0);
+        for (from, to) in unmapped? {
             self.unmap_pages(&mut inner, from, to);
         }
+        let changes = inner.layout.take_object_changes();
+        drop(inner);
+        report_objects(changes);
         Ok(())
     }
 
@@ -299,9 +509,22 @@ impl AddressSpace {
     pub fn protect(&self, start: u64, length: u64, prot: Prot) -> Result<(), AsError> {
         let mut inner = self.inner.lock();
         let none = prot == Prot::NONE;
+        // Protecting the middle of a mapping splits it in three.
+        if !inner.settle_vmas(2) {
+            return Err(AsError::OutOfMemory);
+        }
+        let changed = inner.layout.protect(start, length, prot);
+        inner.settle_vmas(0);
         // Only present pages and parked frames are visited, never every
         // page of the range: a range can be terabytes (a reservation).
-        for (from, to) in inner.layout.protect(start, length, prot)? {
+        for (from, to) in changed? {
+            // A shared file page is writable whoever else maps it; a
+            // private one only if no one else does (copy-on-write).
+            let file_shared = inner
+                .layout
+                .find(from)
+                .and_then(|v| v.backing)
+                .is_some_and(|b| b.shared);
             let mut at = from;
             while let Some(page) =
                 paging::next_present_small(&mut DirectMapTables, self.root, at, to)
@@ -314,7 +537,8 @@ impl AddressSpace {
                         inner.parked.insert(page, Frame::containing(phys));
                     }
                 } else if let Some(t) = paging::translate(&mut DirectMapTables, self.root, page) {
-                    let exclusive = memory::references(Frame::containing(t.phys)) == 1;
+                    let exclusive =
+                        file_shared || memory::references(Frame::containing(t.phys)) == 1;
                     let _ = paging::replace_small(
                         &mut DirectMapTables,
                         self.root,
@@ -338,7 +562,7 @@ impl AddressSpace {
                 let Some(frame) = inner.parked.remove(&page) else {
                     continue;
                 };
-                let exclusive = memory::references(frame) == 1;
+                let exclusive = file_shared || memory::references(frame) == 1;
                 let mapped = paging::map(
                     &mut UserTables(DirectMapTables, &mut inner.account),
                     self.root,
@@ -404,6 +628,11 @@ impl AddressSpace {
                 object,
                 offset,
             } => self.populate(&mut inner, page, prot, Some((object, offset))),
+            FaultAction::Shared {
+                prot,
+                object,
+                offset,
+            } => self.map_shared(&mut inner, page, prot, object, offset),
             FaultAction::CopyOnWrite(prot) => {
                 let Some(old) = paging::translate(&mut DirectMapTables, self.root, page) else {
                     return false;
@@ -486,14 +715,67 @@ impl AddressSpace {
         matches!(mapped, Ok(()) | Err(paging::MapError::AlreadyMapped))
     }
 
+    /// Maps the shared frame of `object` at `offset` at `page` (ADR 0021),
+    /// or, if the page is present (a write to it while it was mapped
+    /// read-only), gives it the VMA's rights: a shared page is never
+    /// copied. Charged one frame, as any present page.
+    fn map_shared(
+        &self,
+        inner: &mut Inner,
+        page: u64,
+        prot: Prot,
+        object: u64,
+        offset: u64,
+    ) -> bool {
+        if let Some(t) = paging::translate(&mut DirectMapTables, self.root, page) {
+            let replaced = paging::replace_small(
+                &mut DirectMapTables,
+                self.root,
+                page,
+                t.phys,
+                user_flags(prot, true),
+            );
+            cpu::invalidate_page(page);
+            return replaced.is_ok();
+        }
+        let Some(frame) = shared_frame(object, offset) else {
+            return false;
+        };
+        if !inner.account.charge(1) {
+            return false;
+        }
+        if memory::retain(frame).is_err() {
+            inner.account.uncharge(1);
+            return false;
+        }
+        let mapped = paging::map(
+            &mut UserTables(DirectMapTables, &mut inner.account),
+            self.root,
+            page,
+            frame.address(),
+            PageSize::Small,
+            user_flags(prot, true),
+        );
+        if mapped.is_err() {
+            let _ = memory::release(frame);
+            inner.account.uncharge(1);
+        }
+        self.sync_user_view();
+        matches!(mapped, Ok(()) | Err(paging::MapError::AlreadyMapped))
+    }
+
     /// A copy of this address space in which every present page is shared
-    /// copy-on-write (for fork). Both copies lose write access to shared
+    /// copy-on-write (for fork), except pages of shared file mappings,
+    /// which both copies keep mapping with their rights (fork(2): "the
+    /// child inherits ... memory mappings"; MAP_SHARED ones stay shared). Both copies lose write access to shared
     /// pages until they write.
     pub fn duplicate(&self) -> Result<Arc<AddressSpace>, AsError> {
         let child = AddressSpace::new()?;
         let inner = self.inner.lock();
         let mut child_inner = child.inner.lock();
-        child_inner.layout = inner.layout.clone();
+        // The child gets the layout only once every page is copied: if the
+        // copy fails, the child is dropped with an empty layout, so it
+        // reports no file it never reported mapping.
         let mut leaves = alloc::vec::Vec::new();
         paging::walk(&mut DirectMapTables, self.root, |virt, t| {
             if virt < vm::USER_END && t.size == PageSize::Small {
@@ -512,7 +794,8 @@ impl AddressSpace {
                 child_inner.account.uncharge(1);
                 return Err(AsError::OutOfMemory);
             }
-            let shared = user_flags(vma.prot, false);
+            let file_shared = vma.backing.is_some_and(|b| b.shared);
+            let shared = user_flags(vma.prot, file_shared);
             if paging::map(
                 &mut UserTables(DirectMapTables, &mut child_inner.account),
                 child.root,
@@ -528,8 +811,10 @@ impl AddressSpace {
                 child_inner.account.uncharge(1);
                 return Err(AsError::OutOfMemory);
             }
-            let _ = paging::replace_small(&mut DirectMapTables, self.root, virt, phys, shared);
-            cpu::invalidate_page(virt);
+            if !file_shared {
+                let _ = paging::replace_small(&mut DirectMapTables, self.root, virt, phys, shared);
+                cpu::invalidate_page(virt);
+            }
         }
         // Parked (PROT_NONE) pages are shared the same way: the child
         // parks the same frame, and whichever side raises the protection
@@ -544,9 +829,31 @@ impl AddressSpace {
             }
             child_inner.parked.insert(page, frame);
         }
+        child_inner.layout = inner.layout.clone();
+        // The copy's VMAs are the child's to hold (ADR 0048).
+        if !child_inner.settle_vmas(0) {
+            child_inner.layout = Layout::new();
+            return Err(AsError::OutOfMemory);
+        }
+        // The copy maps the same files.
+        let objects: alloc::vec::Vec<(u64, bool)> = child_inner
+            .layout
+            .objects()
+            .map(|object| (object, true))
+            .collect();
         drop(child_inner);
+        drop(inner);
+        report_objects(objects);
         child.sync_user_view();
         Ok(child)
+    }
+
+    /// Whether a mapping covers `address` (whatever its protection): a
+    /// fault there is an access error, SEGV_ACCERR, and elsewhere a
+    /// missing mapping, SEGV_MAPERR (Linux `arch/x86/mm/fault.c`,
+    /// bad_area and access_error).
+    pub fn is_mapped(&self, address: u64) -> bool {
+        self.inner.lock().layout.find(address).is_some()
     }
 
     /// Bytes of user address space covered by mappings (reserved or not).
@@ -588,6 +895,15 @@ pub fn live_address_spaces() -> u64 {
 impl Drop for AddressSpace {
     fn drop(&mut self) {
         LIVE.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+        // Every file it maps is no longer mapped by it.
+        let objects: alloc::vec::Vec<(u64, bool)> = self
+            .inner
+            .lock()
+            .layout
+            .objects()
+            .map(|object| (object, false))
+            .collect();
+        report_objects(objects);
         let mut inner = self.inner.lock();
         for (_, frame) in core::mem::take(&mut inner.parked) {
             let _ = memory::release(frame);
@@ -735,6 +1051,18 @@ pub fn user_range_ok(address: u64, length: usize) -> bool {
         .is_some_and(|end| address >= vm::USER_START && end <= vm::USER_END)
 }
 
+/// A copy of no bytes touches nothing: it succeeds for any address in the
+/// user half, mapped or not, as Linux's `access_ok(ptr, 0)` checks only
+/// `valid_user_address(ptr)` (`arch/x86/include/asm/uaccess_64.h`). So
+/// poll(2) of no entries at a dangling pointer is not EFAULT.
+fn empty_copy(address: u64) -> Result<(), Fault> {
+    if address < vm::USER_END {
+        Ok(())
+    } else {
+        Err(Fault)
+    }
+}
+
 fn copy(dst: *mut u8, src: *const u8, len: usize) -> Result<(), Fault> {
     if len == 0 {
         return Ok(());
@@ -755,6 +1083,9 @@ fn copy(dst: *mut u8, src: *const u8, len: usize) -> Result<(), Fault> {
 
 /// Copies `data` to user address `dst` in the active address space.
 pub fn copy_to_user(dst: u64, data: &[u8]) -> Result<(), Fault> {
+    if data.is_empty() {
+        return empty_copy(dst);
+    }
     if !user_range_ok(dst, data.len()) {
         return Err(Fault);
     }
@@ -763,6 +1094,9 @@ pub fn copy_to_user(dst: u64, data: &[u8]) -> Result<(), Fault> {
 
 /// Copies from user address `src` in the active address space into `buf`.
 pub fn copy_from_user(buf: &mut [u8], src: u64) -> Result<(), Fault> {
+    if buf.is_empty() {
+        return empty_copy(src);
+    }
     if !user_range_ok(src, buf.len()) {
         return Err(Fault);
     }

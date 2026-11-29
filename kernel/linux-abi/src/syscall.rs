@@ -21,7 +21,7 @@ use keel_hal::sched::{self, SegmentBase};
 use keel_hal::sync::IrqMutex;
 use keel_hal::syscall::SyscallArgs;
 use keel_hal::vm::{AsError, copy_from_user, copy_to_user};
-use keel_hal::{console, kprintln, random, time};
+use keel_hal::{kprintln, random, time};
 
 use crate::abi::*;
 use crate::fs;
@@ -49,32 +49,51 @@ pub mod nr {
     pub const CLONE: u64 = 56;
     pub const FORK: u64 = 57;
     pub const KILL: u64 = 62;
+    pub const RT_SIGRETURN: u64 = 15;
+    pub const TKILL: u64 = 200;
+    pub const TGKILL: u64 = 234;
     pub const GETTID: u64 = 186;
     pub const FUTEX: u64 = 202;
     pub const EXECVE: u64 = 59;
     pub const WAIT4: u64 = 61;
     pub const GETPPID: u64 = 110;
+    pub const GETUID: u64 = 102;
+    pub const GETGID: u64 = 104;
+    pub const GETEUID: u64 = 107;
+    pub const GETEGID: u64 = 108;
+    pub const GETRESUID: u64 = 118;
+    pub const GETRESGID: u64 = 120;
     pub const EXIT: u64 = 60;
     pub const FCNTL: u64 = 72;
     pub const SIGALTSTACK: u64 = 131;
     pub const ARCH_PRCTL: u64 = 158;
     pub const SET_TID_ADDRESS: u64 = 218;
     pub const CLOCK_GETTIME: u64 = 228;
+    pub const NANOSLEEP: u64 = 35;
+    pub const VFORK: u64 = 58;
+    pub const MKNOD: u64 = 133;
+    pub const MKNODAT: u64 = 259;
+    pub const RT_SIGSUSPEND: u64 = 130;
+    pub const RESTART_SYSCALL: u64 = 219;
+    pub const CLOCK_NANOSLEEP: u64 = 230;
     pub const EXIT_GROUP: u64 = 231;
     pub const OPENAT: u64 = 257;
+    pub const FTRUNCATE: u64 = 77;
     pub const GETRANDOM: u64 = 318;
 }
 
 /// Size of the kernel buffer user data passes through.
 const CHUNK: usize = 4096;
 
-type SysResult = Result<u64, Errno>;
+pub(crate) type SysResult = Result<u64, Errno>;
 
 /// Registers the handler and the exit hook. Call once at boot.
 pub fn init() {
     keel_hal::syscall::set_handler(handle);
     keel_hal::vm::set_file_reader(read_mapped_page);
+    keel_hal::vm::set_object_hook(crate::fs::object_mapped);
     sched::set_exit_hook(process::on_thread_exit);
+    crate::signal::init();
 }
 
 /// Which unimplemented numbers below TABLE_SIZE have been logged: a fixed
@@ -102,19 +121,249 @@ static TABLE: [Option<Handler>; TABLE_SIZE as usize] = {
     t[nr::WRITEV as usize] = Some(|p, a| writev(p, a[0] as u32 as i32, a[1], a[2]));
     t[nr::CLOSE as usize] = Some(|p, a| close(p, a[0] as u32 as i32));
     t[nr::FSTAT as usize] = Some(|p, a| fstat(p, a[0] as u32 as i32, a[1]));
-    t[nr::POLL as usize] = Some(|p, a| poll(p, a[0], a[1] as u32, a[2] as u32 as i32));
+    t[nr::POLL as usize] =
+        Some(|p, a| crate::ready::poll(p, a[0], a[1] as u32, a[2] as u32 as i32));
+    {
+        // P3-T10: pipes, eventfds, memfd and the other waits (ADR 0025).
+        use crate::ready as r;
+        t[22] = Some(|p, a| r::pipe2(p, a[0], 0));
+        t[293] = Some(|p, a| r::pipe2(p, a[0], a[1] as u32 as u64));
+        t[284] = Some(|p, a| r::eventfd2(p, a[0] as u32, 0));
+        t[290] = Some(|p, a| r::eventfd2(p, a[0] as u32, a[1] as u32 as u64));
+        t[319] = Some(|p, a| r::memfd_create(p, a[0], a[1] as u32 as u64));
+        t[23] = Some(|p, a| r::select(p, a[0] as u32 as i32, [a[1], a[2], a[3]], a[4]));
+        t[270] = Some(|p, a| r::pselect6(p, a[0] as u32 as i32, [a[1], a[2], a[3]], a[4], a[5]));
+        t[271] = Some(|p, a| r::ppoll(p, a[0], a[1] as u32, a[2], a[3], a[4]));
+        // P3-T10 part 2: epoll (ADR 0026).
+        use crate::epoll as e;
+        t[213] = Some(|p, a| e::epoll_create(p, a[0] as u32 as i32));
+        t[291] = Some(|p, a| e::epoll_create1(p, a[0] as u32 as u64));
+        t[233] = Some(|p, a| {
+            e::epoll_ctl(
+                p,
+                a[0] as u32 as i32,
+                a[1] as u32 as i32,
+                a[2] as u32 as i32,
+                a[3],
+            )
+        });
+        t[232] = Some(|p, a| {
+            e::epoll_wait(
+                p,
+                a[0] as u32 as i32,
+                a[1],
+                a[2] as u32 as i32,
+                a[3] as u32 as i32,
+            )
+        });
+        t[281] = Some(|p, a| {
+            let (epfd, max, ms) = (a[0] as u32 as i32, a[2] as u32 as i32, a[3] as u32 as i32);
+            e::epoll_pwait(p, epfd, a[1], max, ms, a[4], a[5])
+        });
+        // P3-T11: Unix domain sockets (ADR 0027).
+        use crate::socket as k;
+        t[41] = Some(|p, a| k::socket(p, a[0] as u32 as i32, a[1] as u32, a[2] as u32 as i32));
+        t[53] = Some(|p, a| {
+            k::socketpair(p, a[0] as u32 as i32, a[1] as u32, a[2] as u32 as i32, a[3])
+        });
+        t[49] = Some(|p, a| k::bind(p, a[0] as u32 as i32, a[1], a[2] as u32 as i32));
+        t[50] = Some(|p, a| k::listen(p, a[0] as u32 as i32, a[1] as u32 as i32));
+        t[42] = Some(|p, a| k::connect(p, a[0] as u32 as i32, a[1], a[2] as u32 as i32));
+        t[43] = Some(|p, a| k::accept4(p, a[0] as u32 as i32, a[1], a[2], 0));
+        t[288] = Some(|p, a| k::accept4(p, a[0] as u32 as i32, a[1], a[2], a[3] as u32));
+        t[51] = Some(|p, a| k::getname(p, a[0] as u32 as i32, a[1], a[2], false));
+        t[52] = Some(|p, a| k::getname(p, a[0] as u32 as i32, a[1], a[2], true));
+        t[48] = Some(|p, a| k::shutdown(p, a[0] as u32 as i32, a[1] as u32 as i32));
+        t[44] = Some(|p, a| {
+            k::sendto(
+                p,
+                a[0] as u32 as i32,
+                a[1],
+                a[2],
+                a[3] as u32,
+                a[4],
+                a[5] as u32 as i32,
+            )
+        });
+        t[45] =
+            Some(|p, a| k::recvfrom(p, a[0] as u32 as i32, a[1], a[2], a[3] as u32, a[4], a[5]));
+        t[46] = Some(|p, a| k::sendmsg(p, a[0] as u32 as i32, a[1], a[2] as u32));
+        t[47] = Some(|p, a| k::recvmsg(p, a[0] as u32 as i32, a[1], a[2] as u32));
+        t[54] = Some(|p, a| {
+            let (fd, level, name) = (a[0] as u32 as i32, a[1] as u32 as i32, a[2] as u32 as i32);
+            k::setsockopt(p, fd, level, name, a[3], a[4] as u32 as i32)
+        });
+        t[55] = Some(|p, a| {
+            let (fd, level, name) = (a[0] as u32 as i32, a[1] as u32 as i32, a[2] as u32 as i32);
+            k::getsockopt(p, fd, level, name, a[3], a[4])
+        });
+        t[441] = Some(|p, a| {
+            let (epfd, max) = (a[0] as u32 as i32, a[2] as u32 as i32);
+            e::epoll_pwait2(p, epfd, a[1], max, a[3], a[4], a[5])
+        });
+    }
     t[nr::OPENAT as usize] = Some(|p, a| openat(p, a[0] as u32 as i32, a[1], a[2], a[3]));
     // open(2) is openat(AT_FDCWD, ...), as Linux's sys_open (`fs/open.c`),
     // which also sets O_LARGEFILE on 64-bit (no effect here).
     t[nr::OPEN as usize] = Some(|p, a| openat(p, AT_FDCWD, a[0], a[1] | O_LARGEFILE, a[2]));
     t[nr::PREAD64 as usize] = Some(|p, a| pread64(p, a[0] as u32 as i32, a[1], a[2], a[3]));
     t[nr::FCNTL as usize] = Some(|p, a| fcntl(p, a[0] as u32 as i32, a[1] as u32, a[2]));
+    t[nr::FTRUNCATE as usize] = Some(|p, a| ftruncate(p, a[0] as u32 as i32, a[1] as i64));
+    // Filesystem calls (P3-T8, ADR 0022), numbers from syscall_64.tbl.
+    // The plain forms are the *at forms with AT_FDCWD and flags 0, as
+    // Linux defines them.
+    {
+        use crate::fscalls as f;
+        t[4] = Some(|p, a| f::stat(p, a[0], a[1]));
+        t[6] = Some(|p, a| f::lstat(p, a[0], a[1]));
+        t[8] = Some(|p, a| f::lseek(p, a[0] as u32 as i32, a[1] as i64, a[2] as u32));
+        t[21] = Some(|p, a| f::faccessat2(p, AT_FDCWD, a[0], a[1] as u32, 0));
+        t[79] = Some(|p, a| f::getcwd(p, a[0], a[1]));
+        t[80] = Some(|p, a| f::chdir(p, a[0]));
+        t[81] = Some(|p, a| f::fchdir(p, a[0] as u32 as i32));
+        t[82] = Some(|p, a| f::renameat2(p, AT_FDCWD, a[0], AT_FDCWD, a[1], 0));
+        t[83] = Some(|p, a| f::mkdirat(p, AT_FDCWD, a[0], a[1] as u32));
+        t[84] = Some(|p, a| f::unlinkat(p, AT_FDCWD, a[0], f::AT_REMOVEDIR));
+        t[86] = Some(|p, a| f::linkat(p, AT_FDCWD, a[0], AT_FDCWD, a[1], 0));
+        t[87] = Some(|p, a| f::unlinkat(p, AT_FDCWD, a[0], 0));
+        t[88] = Some(|p, a| f::symlinkat(p, a[0], AT_FDCWD, a[1]));
+        t[89] = Some(|p, a| f::readlinkat(p, AT_FDCWD, a[0], a[1], a[2] as u32 as i32));
+        t[90] = Some(|p, a| f::fchmodat(p, AT_FDCWD, a[0], a[1] as u32));
+        t[91] = Some(|p, a| f::fchmod(p, a[0] as u32 as i32, a[1] as u32));
+        t[95] = Some(|p, a| f::umask(p, a[0] as u32));
+        t[217] = Some(|p, a| f::getdents64(p, a[0] as u32 as i32, a[1], a[2] as u32));
+        t[258] = Some(|p, a| f::mkdirat(p, a[0] as u32 as i32, a[1], a[2] as u32));
+        t[262] = Some(|p, a| f::newfstatat(p, a[0] as u32 as i32, a[1], a[2], a[3] as u32));
+        t[263] = Some(|p, a| f::unlinkat(p, a[0] as u32 as i32, a[1], a[2] as u32));
+        t[264] =
+            Some(|p, a| f::renameat2(p, a[0] as u32 as i32, a[1], a[2] as u32 as i32, a[3], 0));
+        t[265] = Some(|p, a| {
+            f::linkat(
+                p,
+                a[0] as u32 as i32,
+                a[1],
+                a[2] as u32 as i32,
+                a[3],
+                a[4] as u32,
+            )
+        });
+        t[266] = Some(|p, a| f::symlinkat(p, a[0], a[1] as u32 as i32, a[2]));
+        t[267] = Some(|p, a| f::readlinkat(p, a[0] as u32 as i32, a[1], a[2], a[3] as u32 as i32));
+        t[268] = Some(|p, a| f::fchmodat(p, a[0] as u32 as i32, a[1], a[2] as u32));
+        t[269] = Some(|p, a| f::faccessat2(p, a[0] as u32 as i32, a[1], a[2] as u32, 0));
+        t[280] = Some(|p, a| f::utimensat(p, a[0] as u32 as i32, a[1], a[2], a[3] as u32));
+        t[316] = Some(|p, a| {
+            f::renameat2(
+                p,
+                a[0] as u32 as i32,
+                a[1],
+                a[2] as u32 as i32,
+                a[3],
+                a[4] as u32,
+            )
+        });
+        t[439] = Some(|p, a| f::faccessat2(p, a[0] as u32 as i32, a[1], a[2] as u32, a[3] as u32));
+        // Descriptor-level calls (P3-T8 second part, ADR 0023).
+        t[32] = Some(|p, a| f::dup(p, a[0] as u32 as i32));
+        t[33] = Some(|p, a| f::dup3(p, a[0] as u32 as i32, a[1] as u32 as i32, 0, true));
+        t[292] = Some(|p, a| {
+            f::dup3(
+                p,
+                a[0] as u32 as i32,
+                a[1] as u32 as i32,
+                a[2] as u32 as u64,
+                false,
+            )
+        });
+        t[19] = Some(|p, a| f::readv(p, a[0] as u32 as i32, a[1], a[2], None, 0));
+        t[295] = Some(|p, a| f::readv(p, a[0] as u32 as i32, a[1], a[2], Some(a[3] as i64), 0));
+        t[327] = Some(|p, a| {
+            let at = (a[3] as i64 != -1).then_some(a[3] as i64);
+            f::readv(p, a[0] as u32 as i32, a[1], a[2], at, a[5] as u32)
+        });
+        t[18] = Some(|p, a| {
+            if (a[3] as i64) < 0 {
+                return Err(Errno::EINVAL);
+            }
+            f::pwritev(p, a[0] as u32 as i32, &[(a[1], a[2])], Some(a[3] as i64), 0)
+        });
+        t[296] =
+            Some(|p, a| f::pwritev_user(p, a[0] as u32 as i32, a[1], a[2], Some(a[3] as i64), 0));
+        t[328] = Some(|p, a| {
+            let at = (a[3] as i64 != -1).then_some(a[3] as i64);
+            f::pwritev_user(p, a[0] as u32 as i32, a[1], a[2], at, a[5] as u32)
+        });
+        t[137] = Some(|p, a| f::statfs(p, a[0], a[1]));
+        // prctl (157): thread names (ADR 0024).
+        t[157] = Some(|p, a| crate::procfs::prctl(p, a[0], a[1]));
+        t[138] = Some(|p, a| f::fstatfs(p, a[0] as u32 as i32, a[1]));
+        {
+            use f::{XattrCall as C, XattrTarget as T};
+            t[188] = Some(|p, a| {
+                f::xattr(
+                    p,
+                    T::Path(a[0], true),
+                    C::Set {
+                        name: a[1],
+                        size: a[3],
+                        flags: a[4],
+                    },
+                )
+            });
+            t[189] = Some(|p, a| {
+                f::xattr(
+                    p,
+                    T::Path(a[0], false),
+                    C::Set {
+                        name: a[1],
+                        size: a[3],
+                        flags: a[4],
+                    },
+                )
+            });
+            t[190] = Some(|p, a| {
+                f::xattr(
+                    p,
+                    T::Fd(a[0] as u32 as i32),
+                    C::Set {
+                        name: a[1],
+                        size: a[3],
+                        flags: a[4],
+                    },
+                )
+            });
+            t[191] = Some(|p, a| f::xattr(p, T::Path(a[0], true), C::Get(a[1])));
+            t[192] = Some(|p, a| f::xattr(p, T::Path(a[0], false), C::Get(a[1])));
+            t[193] = Some(|p, a| f::xattr(p, T::Fd(a[0] as u32 as i32), C::Get(a[1])));
+            t[194] = Some(|p, a| f::xattr(p, T::Path(a[0], true), C::List));
+            t[195] = Some(|p, a| f::xattr(p, T::Path(a[0], false), C::List));
+            t[196] = Some(|p, a| f::xattr(p, T::Fd(a[0] as u32 as i32), C::List));
+            t[197] = Some(|p, a| f::xattr(p, T::Path(a[0], true), C::Remove(a[1])));
+            t[198] = Some(|p, a| f::xattr(p, T::Path(a[0], false), C::Remove(a[1])));
+            t[199] = Some(|p, a| f::xattr(p, T::Fd(a[0] as u32 as i32), C::Remove(a[1])));
+        }
+    }
     t[nr::EXECVE as usize] = Some(|p, a| execve(p, a[0], a[1], a[2]));
     t[nr::WAIT4 as usize] = Some(|p, a| wait4(p, a[0] as u32 as i32, a[1], a[2] as u32, a[3]));
     t[nr::GETPPID as usize] = Some(|p, _| Ok(u64::from(p.lock().parent_pid())));
+    // Process groups and sessions (ADR 0030).
+    t[109] = Some(|p, a| crate::jobs::setpgid(p, a[0] as u32 as i32, a[1] as u32 as i32));
+    t[111] = Some(|p, _| crate::jobs::getpgid(p, 0));
+    t[112] = Some(|p, _| crate::jobs::setsid(p));
+    t[121] = Some(|p, a| crate::jobs::getpgid(p, a[0] as u32 as i32));
+    t[124] = Some(|p, a| crate::jobs::getsid(p, a[0] as u32 as i32));
     t[nr::GETTID as usize] =
         Some(|p, _| process::with_current_thread(p, |t| u64::from(t.tid)).ok_or(Errno::ESRCH));
-    t[nr::KILL as usize] = Some(|p, a| process::kill(p, a[0] as u32 as i32, a[1] as u32 as i32));
+    t[nr::KILL as usize] = Some(|p, a| kill(p, a[0] as u32 as i32, a[1] as u32 as i32));
+    t[nr::TKILL as usize] = Some(|p, a| tgkill(p, None, a[0] as u32 as i32, a[1] as u32 as i32));
+    t[nr::TGKILL as usize] = Some(|p, a| {
+        tgkill(
+            p,
+            Some(a[0] as u32 as i32),
+            a[1] as u32 as i32,
+            a[2] as u32 as i32,
+        )
+    });
     t[nr::FUTEX as usize] = Some(|p, a| {
         let space = p.lock().space()?.id();
         crate::futex::futex(
@@ -139,7 +388,31 @@ static TABLE: [Option<Handler>; TABLE_SIZE as usize] = {
     t[nr::ARCH_PRCTL as usize] = Some(|_, a| arch_prctl(a[0], a[1]));
     t[nr::SET_TID_ADDRESS as usize] = Some(|p, a| Ok(set_tid_address(p, a[0])));
     t[nr::GETPID as usize] = Some(|p, _| Ok(u64::from(p.lock().pid())));
+    // Every Keel process is root in its compartment (ADR 0030, ADR 0034):
+    // real, effective and saved IDs 0.
+    t[nr::GETUID as usize] = Some(|_, _| Ok(0));
+    t[nr::GETGID as usize] = Some(|_, _| Ok(0));
+    t[nr::GETEUID as usize] = Some(|_, _| Ok(0));
+    t[nr::GETEGID as usize] = Some(|_, _| Ok(0));
+    t[nr::GETRESUID as usize] = Some(|_, a| getres_ids([a[0], a[1], a[2]]));
+    t[nr::GETRESGID as usize] = Some(|_, a| getres_ids([a[0], a[1], a[2]]));
     t[nr::CLOCK_GETTIME as usize] = Some(|_, a| clock_gettime(a[0] as u32 as u64, a[1]));
+    t[nr::NANOSLEEP as usize] = Some(|p, a| crate::sleep::nanosleep(p, a[0], a[1]));
+    t[nr::CLOCK_NANOSLEEP as usize] = Some(|p, a| {
+        crate::sleep::clock_nanosleep(
+            p,
+            i64::from(a[0] as u32 as i32),
+            a[1] as u32 as u64,
+            a[2],
+            a[3],
+        )
+    });
+    t[nr::RESTART_SYSCALL as usize] = Some(|p, _| crate::sleep::restart_syscall(p));
+    t[nr::MKNOD as usize] =
+        Some(|p, a| crate::fscalls::mknodat(p, AT_FDCWD, a[0], a[1] as u32, a[2] as u32));
+    t[nr::MKNODAT as usize] =
+        Some(|p, a| crate::fscalls::mknodat(p, a[0] as u32 as i32, a[1], a[2] as u32, a[3] as u32));
+    t[nr::RT_SIGSUSPEND as usize] = Some(|p, a| crate::signal::rt_sigsuspend(p, a[0], a[1]));
     t[nr::GETRANDOM as usize] = Some(|_, a| getrandom(a[0], a[1], a[2] as u32 as u64));
     t
 };
@@ -173,6 +446,25 @@ pub fn set_slow_log(on: bool) {
 /// The system-call entry point.
 pub fn handle(call: &SyscallArgs) -> i64 {
     CALLS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "debug-tracing")]
+    {
+        // exit and exit_group do not return, so they are traced first.
+        if matches!(call.number, nr::EXIT | nr::EXIT_GROUP)
+            && let Some(p) = process::current()
+        {
+            crate::trace::syscall(&p, call.number, &call.args, None);
+        }
+        let result = handle_untraced(call);
+        if let Some(p) = process::current() {
+            crate::trace::syscall(&p, call.number, &call.args, Some(result));
+        }
+        result
+    }
+    #[cfg(not(feature = "debug-tracing"))]
+    handle_untraced(call)
+}
+
+fn handle_untraced(call: &SyscallArgs) -> i64 {
     if !SLOW_LOG.load(Ordering::Relaxed) {
         return dispatch(call);
     }
@@ -221,9 +513,59 @@ fn may_run_on_reserve(number: u64) -> bool {
     matches!(number, nr::CLOSE | nr::MUNMAP | nr::BRK | nr::GETPID)
 }
 
+/// ADR 0041: whether the caller's compartment's profile allows `number`
+/// with `a`. Only Linux calls are checked: the native calls are reached
+/// only through handles a compartment is never given (ADR 0040), and any
+/// other number is ENOSYS anyway.
+fn permitted(p: &Arc<IrqMutex<Process>>, number: u64, a: &[u64; 6]) -> Result<(), Errno> {
+    use keel_core::profile::Denied;
+    let profile = p.lock().member.compartment().profile();
+    let Err(denied) = profile.check(number, a) else {
+        return Ok(());
+    };
+    let errno = match denied {
+        Denied::Call => Errno::ENOSYS,
+        Denied::Operation => Errno::EINVAL,
+    };
+    let op = match number {
+        nr::CLONE | 157 => Some(a[0]),
+        nr::FCNTL => Some(a[1]),
+        28 => Some(a[2]),
+        _ => None,
+    };
+    note_denied(p, number, op, errno);
+    Err(errno)
+}
+
+/// Counts a refusal by the caller's compartment's profile and records it
+/// in the audit log (SR-7: "returns an error and is logged"; SR-11: the
+/// audit log, rate-limited per compartment, ADR 0045). `op` is the
+/// operation argument of a multiplexer call.
+fn note_denied(p: &Arc<IrqMutex<Process>>, number: u64, op: Option<u64>, errno: Errno) {
+    let (compartment, pid) = {
+        let process = p.lock();
+        (process.member.compartment().clone(), process.pid())
+    };
+    compartment.note_denied();
+    crate::audit::denied(
+        &compartment,
+        pid,
+        names::name(number).unwrap_or("unknown"),
+        number,
+        op,
+        errno,
+    );
+}
+
 fn dispatch(call: &SyscallArgs) -> i64 {
     let a = call.args;
     let number = call.number;
+    if number < TABLE_SIZE
+        && let Some(p) = process::current()
+        && let Err(errno) = permitted(&p, number, &a)
+    {
+        return errno.to_return();
+    }
     let result: SysResult = match number {
         // exit ends the calling thread; exit_group the whole process.
         nr::EXIT => sched::exit_with((a[0] & 0xff) as i64),
@@ -242,10 +584,27 @@ fn dispatch(call: &SyscallArgs) -> i64 {
             Some(p) => process::fork(&p, &call.frame),
             None => unimplemented(number, &a),
         },
+        // vfork: CLONE_VM | CLONE_VFORK with SIGCHLD (ADR 0034).
+        nr::VFORK => match process::current() {
+            Some(p) => process::vfork(&p, &call.frame, process::Vfork::Share, 0),
+            None => unimplemented(number, &a),
+        },
+        // rt_sigreturn replaces every register, so it needs the caller's
+        // frame; its result is the restored RAX, not an errno.
+        nr::RT_SIGRETURN => match process::current() {
+            Some(p) => return crate::signal::rt_sigreturn(&p, &call.frame),
+            None => unimplemented(number, &a),
+        },
         nr::SIGALTSTACK => match process::current() {
             Some(p) => sigaltstack(&p, a[0], a[1], call.user_rsp),
             None => unimplemented(number, &a),
         },
+        n if (crate::native::BASE..crate::native::BASE + crate::native::COUNT).contains(&n) => {
+            match process::current() {
+                Some(p) => crate::native::dispatch(&p, n - crate::native::BASE, &a),
+                None => unimplemented(number, &a),
+            }
+        }
         _ if number < TABLE_SIZE => {
             // Spectre v1: the number is user-controlled; clamp it without
             // a branch before indexing (Linux does the same with
@@ -308,7 +667,7 @@ fn unimplemented(number: u64, a: &[u64; 6]) -> SysResult {
     Err(Errno::ENOSYS)
 }
 
-fn fault<T>(_: T) -> Errno {
+pub(crate) fn fault<T>(_: T) -> Errno {
     Errno::EFAULT
 }
 
@@ -317,7 +676,9 @@ fn vm_error(error: AsError) -> Errno {
         AsError::Vm(VmError::Invalid) => Errno::EINVAL,
         AsError::Vm(VmError::NoMemory) | AsError::OutOfMemory => Errno::ENOMEM,
         AsError::Vm(VmError::Exists) => Errno::EEXIST,
-        AsError::Vm(VmError::WriteExec | VmError::NotExecutable) => Errno::EACCES,
+        AsError::Vm(VmError::WriteExec | VmError::NotExecutable | VmError::NotWritable) => {
+            Errno::EACCES
+        }
         AsError::Vm(VmError::BadOffset) => Errno::EINVAL,
     }
 }
@@ -333,13 +694,39 @@ pub fn rights_refusals() -> u64 {
 
 /// The open file behind `fd`, if the handle has `required`. Every system
 /// call that acts on a descriptor's object comes through here.
-fn file(
+/// A pipe or eventfd is EINVAL here (as Linux's calls that need an inode
+/// operation pipefs lacks); callers that answer otherwise use [`file_or`].
+pub(crate) fn file(
     p: &Arc<IrqMutex<Process>>,
     fd: i32,
     required: Rights,
 ) -> Result<Arc<IrqMutex<OpenFile>>, Errno> {
+    file_or(p, fd, required, Errno::EINVAL)
+}
+
+/// As [`file`], with `not_file` for a descriptor that holds no file (a
+/// pipe or eventfd): ENOTDIR where a directory is wanted, ESPIPE for a
+/// seek, ENODEV for a mapping.
+pub(crate) fn file_or(
+    p: &Arc<IrqMutex<Process>>,
+    fd: i32,
+    required: Rights,
+    not_file: Errno,
+) -> Result<Arc<IrqMutex<OpenFile>>, Errno> {
+    match object(p, fd, required)? {
+        Object::File(file) => Ok(file),
+        _ => Err(not_file),
+    }
+}
+
+/// The object behind `fd`, if the handle has `required`.
+pub(crate) fn object(
+    p: &Arc<IrqMutex<Process>>,
+    fd: i32,
+    required: Rights,
+) -> Result<Object, Errno> {
     match p.lock().handles.check(fd, required) {
-        Ok(Object::File(file)) => Ok(file.clone()),
+        Ok(object) => Ok(object.clone()),
         Err(Refusal::MissingRights { .. }) => {
             RIGHTS_REFUSALS.fetch_add(1, Ordering::Relaxed);
             Err(Errno::EBADF)
@@ -350,12 +737,18 @@ fn file(
 
 /// Copies a NUL-terminated path from user memory, one page at a time so a
 /// string ending just before an unmapped page is still read.
-fn user_path(address: u64) -> Result<Vec<u8>, Errno> {
+pub(crate) fn user_path(address: u64) -> Result<Vec<u8>, Errno> {
     user_string(address, PATH_MAX, Errno::ENAMETOOLONG)
 }
 
 /// A NUL-terminated string from user memory, read a page at a time. With
 /// its NUL it must fit in `max` bytes, else `too_long`.
+/// A NUL-terminated string of at most `max` bytes with its NUL
+/// (ENAMETOOLONG past that).
+pub(crate) fn user_string_max(address: u64, max: usize) -> Result<Vec<u8>, Errno> {
+    user_string(address, max, Errno::ENAMETOOLONG)
+}
+
 fn user_string(address: u64, max: usize, too_long: Errno) -> Result<Vec<u8>, Errno> {
     let mut path = Vec::new();
     let mut at = address;
@@ -383,12 +776,11 @@ fn read(p: &Arc<IrqMutex<Process>>, fd: i32, buf: u64, count: u64) -> SysResult 
 /// wait4(2) (P3-T3). As Linux's kernel_wait4 (`kernel/exit.c` at v6.12):
 /// options other than WNOHANG, WUNTRACED, WCONTINUED, __WNOTHREAD,
 /// __WCLONE and __WALL are EINVAL; INT_MIN is ESRCH. -1 waits for any
-/// child. Keel has no process groups yet and every process of a
-/// compartment would be in one, so 0 (the caller's group) is any child,
-/// and another negative pgid finds none (ECHILD). No child matching:
-/// ECHILD. WNOHANG with none exited returns 0. Stopped and continued
-/// children do not exist until signals do, so WUNTRACED and WCONTINUED
-/// change nothing. The status is written if `status` is not NULL; a
+/// child, 0 for a child in the caller's process group, another negative
+/// value for one in that group (the child's group when wait4 looks, as
+/// `eligible_pid`; ADR 0030). No child matching:
+/// ECHILD. WNOHANG with none exited returns 0. WUNTRACED and WCONTINUED
+/// also report a child's stop and continuing, once each (ADR 0031). The status is written if `status` is not NULL; a
 /// `rusage` is written as all zero (no accounting yet).
 fn wait4(
     p: &Arc<IrqMutex<Process>>,
@@ -406,11 +798,17 @@ fn wait4(
     }
     let which = match pid {
         i32::MIN => return Err(Errno::ESRCH),
-        -1 | 0 => process::WaitFor::Any,
+        -1 => process::WaitFor::Any,
+        0 => process::WaitFor::Group(p.lock().pgid),
         pid if pid > 0 => process::WaitFor::Pid(pid as u32),
-        _ => return Err(Errno::ECHILD),
+        pid => process::WaitFor::Group(pid.unsigned_abs()),
     };
-    let Some((child, wait_status)) = process::wait(p, which, options & WNOHANG == 0)? else {
+    // WUNTRACED (WSTOPPED) 2 and WCONTINUED 8.
+    let also = process::WaitAlso {
+        stopped: options & 2 != 0,
+        continued: options & 8 != 0,
+    };
+    let Some((child, wait_status)) = process::wait(p, which, also, options & WNOHANG == 0)? else {
         return Ok(0);
     };
     // Like Linux, the child is already reaped when a copy-out fails.
@@ -432,7 +830,7 @@ const MAX_ARG_STRLEN: usize = 32 * PAGE as usize;
 /// The pointers (8 bytes each) and the strings together must fit the
 /// initial-stack limit (`exec::ARG_LIMIT`), else E2BIG, checked as they
 /// are read, so a huge array is refused without being read in full.
-fn user_strings(array: u64, budget: &mut usize) -> Result<Vec<Vec<u8>>, Errno> {
+pub(crate) fn user_strings(array: u64, budget: &mut usize) -> Result<Vec<Vec<u8>>, Errno> {
     let mut strings = Vec::new();
     if array == 0 {
         return Ok(strings);
@@ -473,6 +871,12 @@ fn user_strings(array: u64, budget: &mut usize) -> Result<Vec<Vec<u8>>, Errno> {
 /// not fit the stack, are E2BIG; a file that is not a regular file is
 /// EACCES; an unusable program ENOEXEC and an unusable interpreter
 /// ELIBBAD. Mode bits grant nothing (SR-6), so no execute bit is checked.
+///
+/// A file starting with `#!` is a script (`load_script`, ADR 0036): its
+/// interpreter runs instead, with argv rewritten, as many as five deep
+/// (`exec_binprm`: ELOOP beyond). The thread is still named after the
+/// file given, and AT_EXECFN is its path; /proc/<pid>/exe is the
+/// interpreter that finally runs.
 fn execve(p: &Arc<IrqMutex<Process>>, path: u64, argv: u64, envp: u64) -> SysResult {
     let path = user_path(path)?;
     let mut budget = crate::exec::ARG_LIMIT;
@@ -489,16 +893,55 @@ fn execve(p: &Arc<IrqMutex<Process>>, path: u64, argv: u64, envp: u64) -> SysRes
             process.member.compartment().clone(),
         )
     };
-    let file = fs::with(|fs| {
-        let ino = fs.lookup(root, cwd, &path)?;
-        if fs.kind(ino)? != Kind::File {
-            return Err(Errno::EACCES);
+    // `bprm->filename`: the path as given, for the thread's name and
+    // AT_EXECFN whatever runs in the end.
+    let given = path.clone();
+    let mut path = path;
+    let mut depth = 0;
+    let file = loop {
+        // `exec_binprm`: at most five rewrites by an interpreter.
+        if depth > 5 {
+            return Err(Errno::ELOOP);
         }
-        fs.contents(ino)
-    })?;
+        let file = fs::with(|fs| {
+            let ino = fs.lookup(root, cwd, &path)?;
+            if fs.kind(ino)? != Kind::File {
+                return Err(Errno::EACCES);
+            }
+            fs.contents(ino)
+        })?;
+        let Some(line) = keel_core::script::interpreter(&file) else {
+            break file;
+        };
+        let (name, arg) = line?;
+        // argv[0] goes; the interpreter, its argument and the script's
+        // path (the name this level was opened by) come first.
+        let mut rewritten = alloc::vec![name.to_vec()];
+        rewritten.extend(arg.map(<[u8]>::to_vec));
+        rewritten.push(path.clone());
+        rewritten.extend(args.drain(..).skip(1));
+        let added = name.len() + arg.map_or(0, |a| a.len() + 1 + 8) + path.len() + 2 + 16;
+        budget = budget.checked_sub(added).ok_or(Errno::E2BIG)?;
+        args = rewritten;
+        path = name.to_vec();
+        depth += 1;
+    };
     let args: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
     let env: Vec<&[u8]> = env.iter().map(Vec::as_slice).collect();
-    let loaded = crate::exec::load_in(root, &file, &path, &args, &env).map_err(|e| e.errno())?;
+    let loaded = crate::exec::load_in(root, &file, &given, &args, &env).map_err(|e| e.errno())?;
+    // /proc/<pid>/exe: the program's path from the root. A relative path
+    // is taken from the working directory; symbolic links in it are not
+    // resolved, where Linux reports the file's own path (ADR 0024).
+    let exe_path = if path.first() == Some(&b'/') {
+        path.clone()
+    } else {
+        let mut full = fs::with(|fs| fs.path_of(root, cwd)).unwrap_or_else(|_| b"/".to_vec());
+        if full.last() != Some(&b'/') {
+            full.push(b'/');
+        }
+        full.extend_from_slice(&path);
+        full
+    };
     loaded
         .space
         .attach_budget(compartment.memory().clone())
@@ -512,18 +955,35 @@ fn execve(p: &Arc<IrqMutex<Process>>, path: u64, argv: u64, envp: u64) -> SysRes
         let old = process.space.replace(loaded.space.clone());
         process.brk_start = loaded.brk_start;
         process.brk = loaded.brk_start;
+        process.cmdline = loaded.cmdline.clone();
+        process.start_stack = loaded.rsp;
         if let Some(t) = process.threads.get_mut(&sched::current().0) {
             t.clear_child_tid = 0;
+            // begin_new_exec: the thread is named after the file, as
+            // given (`kbasename(bprm->filename)`), a script's own name.
+            t.comm = process::comm_of(&given);
         }
+        process.exe = exe_path.clone();
+        // begin_new_exec clears PF_FORKNOEXEC (setpgid's EACCES).
+        process.execed = true;
         process.signals.reset_for_exec();
+        if let Some(t) = process.threads.get_mut(&sched::current().0) {
+            t.signals.reset_for_exec();
+        }
         (old, process.handles.take_close_on_exec())
     };
-    // Closed outside the process lock, as close(2) does.
-    drop(closed);
+    // Closed outside the process lock, as close(2) does, with their
+    // record locks (ADR 0023).
+    for handle in closed {
+        crate::fscalls::closed(p, handle);
+    }
     // The thread switches to the new space here; only then may the old
     // one (still the CPU's until now) be dropped.
     let switched = sched::exec_current(loaded.space, loaded.entry, loaded.rsp);
     drop(old_space);
+    // A vfork child has left its parent's memory: the parent goes on
+    // (`exec_mmap` -> `mm_release`, ADR 0034).
+    process::release_vfork(p);
     if switched.is_err() {
         // Past the point of no return there is nothing to return to: as
         // Linux's bprm_execve (force_fatal_sig(SIGSEGV), `fs/exec.c`), the
@@ -560,9 +1020,8 @@ fn fcntl(p: &Arc<IrqMutex<Process>>, fd: i32, cmd: u32, arg: u64) -> SysResult {
             Ok(0)
         }
         _ => {
-            // Still checks the descriptor first, as Linux's fdget does.
-            process.handles.rights(fd)?;
-            Err(Errno::EINVAL)
+            drop(process);
+            crate::fscalls::fcntl_more(p, fd, cmd, arg)
         }
     }
 }
@@ -582,6 +1041,17 @@ fn pread64(p: &Arc<IrqMutex<Process>>, fd: i32, buf: u64, count: u64, offset: u6
 }
 
 /// read(2) from the file position, or pread64(2) from `at`.
+/// read(2), pread64 and readv: `count` bytes into user memory at `buf`.
+pub(crate) fn read_into(
+    p: &Arc<IrqMutex<Process>>,
+    fd: i32,
+    buf: u64,
+    count: u64,
+    at: Option<u64>,
+) -> SysResult {
+    read_at(p, fd, buf, count, at)
+}
+
 fn read_at(
     p: &Arc<IrqMutex<Process>>,
     fd: i32,
@@ -589,9 +1059,30 @@ fn read_at(
     count: u64,
     at: Option<u64>,
 ) -> SysResult {
-    let file = file(p, fd, Rights::READ)?;
-    if at.is_some() && file.lock().kind == Kind::Device(Device::Console) {
-        return Err(Errno::ESPIPE);
+    let file = match object(p, fd, Rights::READ)? {
+        Object::File(file) => file,
+        // Pipes and eventfds have no position (`stream_open`, and no
+        // FMODE_PREAD for an anonymous inode): pread ESPIPE.
+        _ if at.is_some() => return Err(Errno::ESPIPE),
+        // The audit log: whole lines (ADR 0045).
+        Object::Audit(reader) => {
+            let mut out = vec![0u8; (count as usize).min(CHUNK)];
+            let n = reader.read(&mut out)?;
+            copy_to_user(buf, &out[..n]).map_err(fault)?;
+            return Ok(n as u64);
+        }
+        other => return crate::ready::read(&other, &[(buf, count)]).unwrap_or(Err(Errno::EINVAL)),
+    };
+    let (tty, nonblock) = {
+        let f = file.lock();
+        (f.tty.clone(), f.status & O_NONBLOCK != 0)
+    };
+    if let Some(tty) = tty {
+        // A terminal has no position (`nonseekable_open`).
+        if at.is_some() {
+            return Err(Errno::ESPIPE);
+        }
+        return crate::tty::read(&tty, nonblock, &[(buf, count)]);
     }
     let count = count.min(MAX_RW_COUNT) as usize;
     let mut chunk = vec![0u8; CHUNK.min(count)];
@@ -606,23 +1097,27 @@ fn read_at(
                     Some(at) => at.saturating_add(done as u64),
                     None => f.offset,
                 };
-                let n = fs::with(|fs| fs.read(f.node, from, &mut chunk[..want]))?;
+                let n = fs::with(|fs| {
+                    let n = fs.read(f.node, from, &mut chunk[..want])?;
+                    // file_accessed (relatime).
+                    fs.touch_atime(f.node);
+                    Ok(n)
+                })?;
+                // Stores through shared mappings are the newest data.
+                keel_hal::vm::shared_read(f.node, from, &mut chunk[..n]);
                 if at.is_none() {
                     f.offset += n as u64;
                 }
                 n
             }
             Kind::Directory => return Err(Errno::EISDIR),
+            // A descriptor never names a symbolic link itself (open
+            // follows it, O_NOFOLLOW refuses it).
+            // An open FIFO is a pipe end, never a file description.
+            Kind::Symlink | Kind::Socket | Kind::Fifo => return Err(Errno::EINVAL),
             // No lock held: a console read can wait for the keyboard.
-            Kind::Device(device) => fs::device_read(device, &mut chunk[..want]),
+            Kind::Device(device) => fs::device_read(device, &mut chunk[..want])?,
         };
-        // A terminal read returns at most one line.
-        if kind == Kind::Device(Device::Console) {
-            if n > 0 && copy_to_user(buf, &chunk[..n]).is_err() {
-                return Err(Errno::EFAULT);
-            }
-            return Ok(n as u64);
-        }
         if n == 0 {
             break;
         }
@@ -643,7 +1138,7 @@ fn read_at(
 
 /// Writes `count` bytes from user memory at `buf` to an open file.
 /// The tmpfs quota of the process's compartment, if it has one (P3-S4).
-fn quota_of(p: &Arc<IrqMutex<Process>>) -> Option<Arc<keel_core::compartment::Quota>> {
+pub(crate) fn quota_of(p: &Arc<IrqMutex<Process>>) -> Option<Arc<keel_core::compartment::Quota>> {
     p.lock().member.compartment().tmpfs().cloned()
 }
 
@@ -655,6 +1150,32 @@ fn write_to(
     count: u64,
     quota: Option<&Arc<keel_core::compartment::Quota>>,
 ) -> SysResult {
+    write_at(file, buf, count, quota, None, None)
+}
+
+/// write(2), and with `at` the positional writes (pwrite64, pwritev): at
+/// the file position (moving it) or at `at` (leaving it). `append`
+/// overrides the description's O_APPEND (pwritev2's RWF_APPEND and
+/// RWF_NOAPPEND); with O_APPEND or RWF_APPEND a file is written at its
+/// end, even by a positional write, as Linux does.
+pub(crate) fn write_at(
+    file: &Arc<IrqMutex<OpenFile>>,
+    buf: u64,
+    count: u64,
+    quota: Option<&Arc<keel_core::compartment::Quota>>,
+    at: Option<u64>,
+    append: Option<bool>,
+) -> SysResult {
+    let (tty, nonblock) = {
+        let f = file.lock();
+        (f.tty.clone(), f.status & O_NONBLOCK != 0)
+    };
+    if let Some(tty) = tty {
+        if at.is_some() {
+            return Err(Errno::ESPIPE);
+        }
+        return crate::tty::write(&tty, nonblock, &[(buf, count)]);
+    }
     let count = count.min(MAX_RW_COUNT) as usize;
     let mut chunk = vec![0u8; CHUNK.min(count)];
     let mut done = 0usize;
@@ -681,9 +1202,20 @@ fn write_to(
         }
         let written = {
             let mut f = file.lock();
+            if let Some(target) = &f.comm {
+                // /proc/.../comm renames a thread (ADR 0024).
+                // comm_write takes the first bytes and reports the whole
+                // count as written.
+                return crate::procfs::write_comm(target, &chunk[..want]).map(|_| count as u64);
+            }
             match f.kind {
                 Kind::File => {
-                    let (node, append, offset) = (f.node, f.append, f.offset);
+                    let append = append.unwrap_or(f.append);
+                    let offset = match at {
+                        Some(at) => at.saturating_add(done as u64),
+                        None => f.offset,
+                    };
+                    let node = f.node;
                     let result = fs::with(|fs| {
                         let at = if append { fs.stat(node)?.size } else { offset };
                         let n = fs.write_as(node, at, &chunk[..want], quota)?;
@@ -691,7 +1223,11 @@ fn write_to(
                     });
                     match result {
                         Ok((n, end)) => {
-                            f.offset = end;
+                            // Shared mappings of the file see the write.
+                            keel_hal::vm::shared_write(node, end - n as u64, &chunk[..n]);
+                            if at.is_none() {
+                                f.offset = end;
+                            }
                             n
                         }
                         // ENOSPC and the like: report what was written.
@@ -699,6 +1235,7 @@ fn write_to(
                         Err(_) => break,
                     }
                 }
+                Kind::Symlink | Kind::Socket | Kind::Fifo => return Err(Errno::EINVAL),
                 Kind::Directory => return Err(Errno::EISDIR),
                 Kind::Device(device) => fs::device_write(device, &chunk[..want]),
             }
@@ -712,12 +1249,17 @@ fn write_to(
 }
 
 fn write(p: &Arc<IrqMutex<Process>>, fd: i32, buf: u64, count: u64) -> SysResult {
-    let file = file(p, fd, Rights::WRITE)?;
+    let file = match object(p, fd, Rights::WRITE)? {
+        Object::File(file) => file,
+        other => {
+            return crate::ready::write(p, &other, &[(buf, count)]).unwrap_or(Err(Errno::EINVAL));
+        }
+    };
     write_to(&file, buf, count, quota_of(p).as_ref())
 }
 
 fn writev(p: &Arc<IrqMutex<Process>>, fd: i32, iov: u64, count: u64) -> SysResult {
-    let file = file(p, fd, Rights::WRITE)?;
+    let target = object(p, fd, Rights::WRITE)?;
     let quota = quota_of(p);
     if count > UIO_MAXIOV {
         return Err(Errno::EINVAL);
@@ -744,6 +1286,19 @@ fn writev(p: &Arc<IrqMutex<Process>>, fd: i32, iov: u64, count: u64) -> SysResul
             .filter(|&t| t <= i64::MAX as u64)
             .ok_or(Errno::EINVAL)?;
     }
+    let file = match target {
+        Object::File(file) => file,
+        // A pipe takes the vectors as one write (atomic up to PIPE_BUF).
+        other => return crate::ready::write(p, &other, &vectors).unwrap_or(Err(Errno::EINVAL)),
+    };
+    let (tty, nonblock) = {
+        let f = file.lock();
+        (f.tty.clone(), f.status & O_NONBLOCK != 0)
+    };
+    if let Some(tty) = tty {
+        // A terminal takes the vectors as one write (`tty_write`).
+        return crate::tty::write(&tty, nonblock, &vectors);
+    }
     let mut done = 0u64;
     for (base, len) in vectors {
         let len = len.min(MAX_RW_COUNT - done);
@@ -765,12 +1320,29 @@ fn writev(p: &Arc<IrqMutex<Process>>, fd: i32, iov: u64, count: u64) -> SysResul
 }
 
 fn close(p: &Arc<IrqMutex<Process>>, fd: i32) -> SysResult {
-    // Closing needs no right: the handle is the caller's own.
-    p.lock().handles.close(fd).map(|_| 0)
+    // Closing needs no right: the handle is the caller's own. Its record
+    // locks on the file go too (ADR 0023); the handle is dropped outside
+    // the process lock.
+    let handle = p.lock().handles.close(fd)?;
+    crate::fscalls::closed(p, handle);
+    Ok(0)
 }
 
 fn fstat(p: &Arc<IrqMutex<Process>>, fd: i32, buf: u64) -> SysResult {
-    let node = file(p, fd, Rights::STAT)?.lock().node;
+    let node = match object(p, fd, Rights::STAT)? {
+        Object::File(file) if file.lock().proc.is_some() => {
+            let node = file.lock().proc.ok_or(Errno::EBADF)?;
+            let b = crate::abi::stat_bytes_on(&crate::procfs::stat(node), crate::abi::PROCFS_DEV);
+            copy_to_user(buf, &b).map_err(fault)?;
+            return Ok(0);
+        }
+        Object::File(file) => file.lock().node,
+        other => {
+            let b = crate::ready::stat_bytes(&other).ok_or(Errno::EINVAL)?;
+            copy_to_user(buf, &b).map_err(fault)?;
+            return Ok(0);
+        }
+    };
     let stat = fs::with(|fs| fs.stat(node))?;
     copy_to_user(buf, &stat_bytes(&stat)).map_err(fault)?;
     Ok(0)
@@ -781,6 +1353,10 @@ fn openat(p: &Arc<IrqMutex<Process>>, dirfd: i32, path: u64, flags: u64, mode: u
         return Err(Errno::EINVAL);
     }
     let path = user_path(path)?;
+    let path = crate::fscalls::in_proc_dir(p, dirfd, &path).unwrap_or(path);
+    if let Some(hit) = crate::procfs::open(p, &path, flags) {
+        return open_proc(p, hit?, flags);
+    }
     let (root, cwd) = {
         let process = p.lock();
         (process.root, process.cwd)
@@ -801,6 +1377,8 @@ fn openat(p: &Arc<IrqMutex<Process>>, dirfd: i32, path: u64, flags: u64, mode: u
         } else {
             Rights::ENUMERATE
         };
+        // A pipe or eventfd is not a directory, whatever its rights.
+        file_or(p, dirfd, Rights::NONE, Errno::ENOTDIR)?;
         let dir = file(p, dirfd, needs)?;
         let dir = dir.lock();
         if dir.kind != Kind::Directory {
@@ -811,35 +1389,151 @@ fn openat(p: &Arc<IrqMutex<Process>>, dirfd: i32, path: u64, flags: u64, mode: u
     let access = flags & O_ACCMODE;
     let (read, write) = (access != O_WRONLY, access != O_RDONLY);
     let quota = quota_of(p);
+    let umask = crate::fscalls::umask_of(p);
+    // O_EXCL with O_CREAT, and O_NOFOLLOW, do not follow a symbolic link
+    // as the last component (open(2); `open_last_lookups`).
+    let follow = flags & O_NOFOLLOW == 0 && !(flags & O_CREAT != 0 && flags & O_EXCL != 0);
     let node = fs::with(|fs| {
-        let node = match fs.lookup(root, base, &path) {
+        let node = match fs.resolve(root, base, &path, follow) {
             Ok(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => return Err(Errno::EEXIST),
+            // A file of a read-only image opened for writing: the private
+            // tree's own copy (ADR 0046); within the image itself, EROFS,
+            // as open(2) answers on a read-only filesystem.
+            Ok(node) if write && fs.kind(node)? == Kind::File && fs.is_frozen(node)? => {
+                let node = fs.resolve_for_write(root, base, &path, follow, quota.as_ref())?;
+                if fs.is_frozen(node)? {
+                    return Err(Errno::EROFS);
+                }
+                node
+            }
             Ok(node) => node,
             Err(Errno::ENOENT) if flags & O_CREAT != 0 => {
-                let (dir, name) = fs.lookup_parent(root, base, &path)?;
-                // umask 022 until umask(2) exists.
-                fs.create_file_as(dir, name, (mode as u32) & 0o7777 & !0o022, quota.as_ref())?
+                // "name/" cannot be created as a file (EISDIR, as
+                // `open_last_lookups` for O_CREAT with a trailing slash).
+                if keel_core::vfs::has_trailing_slash(&path) {
+                    return Err(Errno::EISDIR);
+                }
+                // A dangling symbolic link as the last component creates
+                // its target, within the root (`Fs::create_parent`).
+                let (dir, name) = fs.create_parent(root, base, &path)?;
+                fs.create_file_as(dir, &name, (mode as u32) & 0o7777 & !umask, quota.as_ref())?
             }
             Err(error) => return Err(error),
         };
         let kind = fs.kind(node)?;
+        // O_NOFOLLOW on a symbolic link: ELOOP (open(2)).
+        if kind == Kind::Symlink {
+            return Err(Errno::ELOOP);
+        }
         if kind == Kind::Directory && (write || flags & O_CREAT != 0) {
             return Err(Errno::EISDIR);
         }
         if kind != Kind::Directory && flags & O_DIRECTORY != 0 {
             return Err(Errno::ENOTDIR);
         }
+        // A socket's name cannot be opened (`bad_sock_fops`: ENXIO).
+        if kind == Kind::Socket {
+            return Err(Errno::ENXIO);
+        }
         if kind == Kind::File && write && flags & O_TRUNC != 0 {
             fs.set_len_as(node, 0, quota.as_ref())?;
+            keel_hal::vm::shared_truncate(node, 0);
         }
+        // The open file description holds the node (ADR 0022); pinned
+        // here, under the same lock as the lookup, so it cannot go between.
+        fs.pin(node);
         Ok((node, kind))
     })?;
     let (node, kind) = node;
+    // A FIFO opens as a pipe end on the node's pipe (`fifo_open`, ADR
+    // 0035), which keeps the pin.
+    if kind == Kind::Fifo {
+        let object = crate::ready::open_fifo(p, node, flags)?;
+        let rights = Rights::STAT
+            | Rights::DUPLICATE
+            | if read { Rights::READ } else { Rights::NONE }
+            | if write { Rights::WRITE } else { Rights::NONE };
+        let handle = Handle {
+            object,
+            rights,
+            close_on_exec: flags & O_CLOEXEC != 0,
+        };
+        let fd = p.lock().handles.insert(handle)?;
+        return Ok(fd as u64);
+    }
     let open = OpenFile {
         node,
         kind,
         offset: 0,
         append: flags & O_APPEND != 0,
+        // f_flags: O_LARGEFILE added on 64-bit (`force_o_largefile`),
+        // O_CLOEXEC not kept (`build_open_flags`), and O_CREAT, O_EXCL,
+        // O_NOCTTY, O_TRUNC cleared after the open (`do_dentry_open`).
+        status: (flags | O_LARGEFILE) & !(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_CLOEXEC),
+        comm: None,
+        tty: None,
+        proc: None,
+    };
+    let mut open = open;
+    // A terminal: its end (a new pty pair for /dev/ptmx). On failure the
+    // description is dropped, which unpins the node.
+    if let Kind::Device(device) = kind {
+        open.tty = crate::tty::open(device, flags)?;
+    }
+    let handle = Handle {
+        object: Object::File(Arc::new(IrqMutex::new(open))),
+        rights: file_rights(read, write, kind),
+        close_on_exec: flags & O_CLOEXEC != 0,
+    };
+    let fd = p.lock().handles.insert(handle)?;
+    Ok(fd as u64)
+}
+
+/// openat of a `/proc` path (ADR 0024): a procfs file as a snapshot in a
+/// detached, pinned tmpfs node; a directory to be listed, with an empty
+/// detached node in its place (ADR 0037); a followed `exe` link as the
+/// program itself, read only (a running program is not opened for
+/// writing: ETXTBSY, as Linux's `deny_write_access`).
+fn open_proc(p: &Arc<IrqMutex<Process>>, hit: crate::procfs::Hit, flags: u64) -> SysResult {
+    let access = flags & O_ACCMODE;
+    let (read, write) = (access != O_WRONLY, access != O_RDONLY);
+    let mut dir = None;
+    let (node, comm) = match hit {
+        crate::procfs::Hit::Node(node) if node.kind() == keel_core::procfs::Kind::Directory => {
+            dir = Some(node);
+            let perms = node.permissions();
+            (fs::with(|fs| fs.create_detached(Vec::new(), perms))?, None)
+        }
+        crate::procfs::Hit::Node(node) => {
+            let (data, comm) = crate::procfs::contents(p, node)?;
+            let perms = node.permissions();
+            (fs::with(|fs| fs.create_detached(data, perms))?, comm)
+        }
+        crate::procfs::Hit::Real(ino) => {
+            if write {
+                return Err(Errno::ETXTBSY);
+            }
+            fs::with(|fs| {
+                fs.pin(ino);
+                Ok(())
+            })?;
+            (ino, None)
+        }
+    };
+    let kind = if dir.is_some() {
+        Kind::Directory
+    } else {
+        Kind::File
+    };
+    let open = OpenFile {
+        node,
+        kind,
+        offset: 0,
+        append: false,
+        status: (flags | O_LARGEFILE) & !(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_CLOEXEC),
+        comm,
+        tty: None,
+        proc: dir,
     };
     let handle = Handle {
         object: Object::File(Arc::new(IrqMutex::new(open))),
@@ -886,10 +1580,15 @@ fn mmap(
     }
     let prot = prot(protection)?;
     let length = page_length(length)?;
-    if flags & MAP_TYPE != MAP_PRIVATE {
-        // Shared mappings arrive with fork and file mappings (Phase 3).
-        return Err(Errno::EINVAL);
-    }
+    // MAP_SHARED and MAP_SHARED_VALIDATE (which differ only in refusing
+    // unknown flags, which Keel refuses for both: SR-10) map a file's own
+    // pages (ADR 0021). Shared anonymous memory (and shared /dev/zero,
+    // which Linux makes the same) is not supported yet: EINVAL.
+    let shared = match flags & MAP_TYPE {
+        MAP_PRIVATE => false,
+        MAP_SHARED | MAP_SHARED_VALIDATE if flags & MAP_ANONYMOUS == 0 => true,
+        _ => return Err(Errno::EINVAL),
+    };
     // A private file mapping (P3-T7). The handle must allow reading, and
     // mapping executable if PROT_EXEC is asked for; whether it allows
     // MAP_EXEC is recorded, so mprotect cannot add PROT_EXEC later
@@ -904,14 +1603,22 @@ fn mmap(
     // that was mounted no-exec").
     let mut backing = None;
     if flags & MAP_ANONYMOUS == 0 {
-        let open = file(p, fd, Rights::NONE)?;
-        let (may_read, may_exec) = {
+        // A pipe or eventfd has no mmap operation: do_mmap ENODEV.
+        let open = file_or(p, fd, Rights::NONE, Errno::ENODEV)?;
+        let (may_read, may_exec, may_write) = {
             let process = p.lock();
             (
                 process.handles.check(fd, Rights::READ).is_ok(),
                 process.handles.check(fd, Rights::MAP_EXEC).is_ok(),
+                process.handles.check(fd, Rights::WRITE).is_ok(),
             )
         };
+        // mmap(2): "EACCES ... MAP_SHARED was requested and PROT_WRITE is
+        // set, but fd is not open in read/write (O_RDWR) mode".
+        if shared && prot.write && !may_write {
+            RIGHTS_REFUSALS.fetch_add(1, Ordering::Relaxed);
+            return Err(Errno::EACCES);
+        }
         if !may_read || (prot.exec && !may_exec) {
             RIGHTS_REFUSALS.fetch_add(1, Ordering::Relaxed);
             return Err(if may_read {
@@ -927,12 +1634,14 @@ fn mmap(
         match kind {
             Kind::File => {
                 backing = Some(Backing {
-                    object: u64::from(node),
+                    object: node,
                     offset,
                     may_exec,
+                    shared,
+                    may_write,
                 });
             }
-            Kind::Device(Device::Zero) => {}
+            Kind::Device(Device::Zero) if !shared => {}
             _ => return Err(Errno::ENODEV),
         }
     }
@@ -959,14 +1668,45 @@ fn mmap(
 /// nothing; it takes only the filesystem lock.
 fn read_mapped_page(object: u64, offset: u64, page: &mut [u8; 4096]) -> Option<usize> {
     let ino = keel_core::vfs::Ino::try_from(object).ok()?;
-    fs::with(|fs| {
+    let n = fs::with(|fs| {
         if offset >= fs.stat(ino)?.size {
             return Ok(None);
         }
         fs.read(ino, offset, page).map(Some)
     })
     .ok()
-    .flatten()
+    .flatten()?;
+    // A private page first touched after a shared mapping wrote the file
+    // gets those stores, as read(2) would (ADR 0021).
+    keel_hal::vm::shared_read(object, offset, &mut page[..n]);
+    Some(n)
+}
+
+/// ftruncate(2): sets the length of the regular file open on `fd`,
+/// charged to the caller's compartment quota as a write is (ENOSPC), and
+/// shared mappings of it follow (`shared_truncate`). As Linux's
+/// do_sys_ftruncate and do_ftruncate (`fs/open.c`): a negative length
+/// EINVAL, no handle EBADF, not a regular file or not open for writing
+/// EINVAL.
+fn ftruncate(p: &Arc<IrqMutex<Process>>, fd: i32, length: i64) -> SysResult {
+    if length < 0 {
+        return Err(Errno::EINVAL);
+    }
+    let open = file(p, fd, Rights::NONE)?;
+    if p.lock().handles.check(fd, Rights::WRITE).is_err() {
+        return Err(Errno::EINVAL);
+    }
+    let (kind, node) = {
+        let f = open.lock();
+        (f.kind, f.node)
+    };
+    if kind != Kind::File {
+        return Err(Errno::EINVAL);
+    }
+    let quota = quota_of(p);
+    fs::with(|fs| fs.set_len_as(node, length as u64, quota.as_ref()))?;
+    keel_hal::vm::shared_truncate(node, length as u64);
+    Ok(0)
 }
 
 fn munmap(p: &Arc<IrqMutex<Process>>, address: u64, length: u64) -> SysResult {
@@ -1031,23 +1771,106 @@ fn brk(p: &Arc<IrqMutex<Process>>, requested: u64) -> u64 {
 }
 
 fn ioctl(p: &Arc<IrqMutex<Process>>, fd: i32, request: u32, argument: u64) -> SysResult {
-    let file = file(p, fd, Rights::STAT)?;
-    if file.lock().kind != Kind::Device(Device::Console) {
-        return Err(Errno::ENOTTY);
-    }
-    match request {
-        TCGETS => copy_to_user(argument, &std_termios_bytes()).map_err(fault)?,
-        TIOCGWINSZ => {
-            let (cols, rows) = console::framebuffer_size_chars().unwrap_or((80, 25));
-            let rows = u16::try_from(rows).unwrap_or(u16::MAX);
-            let cols = u16::try_from(cols).unwrap_or(u16::MAX);
-            copy_to_user(argument, &winsize_bytes(rows, cols)).map_err(fault)?
+    /// FIONREAD (`include/uapi/asm-generic/ioctls.h`): an int, the bytes
+    /// waiting in a pipe (`pipe_ioctl`).
+    const FIONREAD: u32 = 0x541B;
+    /// SIOCOUTQ (TIOCOUTQ): a socket's bytes sent and not yet read.
+    const SIOCOUTQ: u32 = 0x5411;
+    // ADR 0041: the request must be in the profile for this kind of
+    // object; otherwise ENOTTY, what an object answers a request it does
+    // not know.
+    {
+        use keel_core::profile::Class;
+        let class = match &object(p, fd, Rights::STAT)? {
+            Object::File(file) => {
+                let f = file.lock();
+                match f.kind {
+                    _ if f.tty.is_some() => Class::Terminal,
+                    Kind::File if f.proc.is_none() => Class::File,
+                    Kind::Directory if f.proc.is_none() => Class::Directory,
+                    _ => Class::Other,
+                }
+            }
+            Object::Pipe(_) => Class::Pipe,
+            Object::Socket(_) => Class::Socket,
+            _ => Class::Other,
+        };
+        let profile = p.lock().member.compartment().profile();
+        if !profile.allows_ioctl(class, request) {
+            note_denied(p, nr::IOCTL, Some(u64::from(request)), Errno::ENOTTY);
+            return Err(Errno::ENOTTY);
         }
-        // Terminal control (TCSETS, TIOCSPGRP, ...) arrives with the TTY
-        // layer; anything else is not a terminal request (SR-10).
-        _ => return Err(Errno::ENOTTY),
     }
-    Ok(0)
+    let file = match object(p, fd, Rights::STAT)? {
+        Object::File(file) => file,
+        // `unix_ioctl`: SIOCINQ (FIONREAD) and SIOCOUTQ; others ENOTTY.
+        Object::Socket(sock) => {
+            let n = match request {
+                FIONREAD => sock.inq()?,
+                SIOCOUTQ => sock.outq(),
+                _ => return Err(Errno::ENOTTY),
+            };
+            let n = i32::try_from(n).unwrap_or(i32::MAX);
+            copy_to_user(argument, &n.to_le_bytes()).map_err(fault)?;
+            return Ok(0);
+        }
+        other => {
+            let waiting = crate::ready::bytes_waiting(&other);
+            return match (request, waiting) {
+                (FIONREAD, Some(n)) => {
+                    let n = i32::try_from(n).unwrap_or(i32::MAX);
+                    copy_to_user(argument, &n.to_le_bytes()).map_err(fault)?;
+                    Ok(0)
+                }
+                // pipe_ioctl's default and eventfd's absent ioctl.
+                _ => Err(Errno::ENOTTY),
+            };
+        }
+    };
+    // Only terminals answer requests; anything else is not one (SR-10).
+    let Some(tty) = file.lock().tty.clone() else {
+        return Err(Errno::ENOTTY);
+    };
+    if crate::tty::is_peer_request(request) {
+        return open_pty_peer(p, &tty, argument);
+    }
+    crate::tty::ioctl(&tty, request, argument)
+}
+
+/// TIOCGPTPEER (`ptm_open_peer`): a new descriptor of the master's slave,
+/// opened with `flags` (the access mode, O_NONBLOCK, O_NOCTTY and
+/// O_CLOEXEC), as opening its node would; EIO for anything but a master,
+/// or a locked slave.
+fn open_pty_peer(
+    p: &Arc<IrqMutex<Process>>,
+    tty: &Arc<crate::tty::TtyOpen>,
+    flags: u64,
+) -> SysResult {
+    let (slave, node) = crate::tty::peer(tty, flags)?;
+    let access = flags & O_ACCMODE;
+    let (read, write) = (access != O_WRONLY, access != O_RDONLY);
+    let kind = fs::with(|fs| {
+        let kind = fs.kind(node)?;
+        fs.pin(node);
+        Ok(kind)
+    })?;
+    let open = OpenFile {
+        node,
+        kind,
+        offset: 0,
+        append: false,
+        status: (flags & (O_ACCMODE | O_NONBLOCK)) | O_LARGEFILE,
+        comm: None,
+        tty: Some(slave),
+        proc: None,
+    };
+    let handle = Handle {
+        object: Object::File(Arc::new(IrqMutex::new(open))),
+        rights: file_rights(read, write, kind),
+        close_on_exec: flags & O_CLOEXEC != 0,
+    };
+    let fd = p.lock().handles.insert(handle)?;
+    Ok(fd as u64)
 }
 
 fn arch_prctl(code: u64, address: u64) -> SysResult {
@@ -1081,8 +1904,10 @@ fn set_tid_address(p: &Arc<IrqMutex<Process>>, address: u64) -> u64 {
 /// (EINVAL). Without CLONE_VM it is fork (the exit signal in the low byte
 /// is ignored: nothing is delivered yet), with the child on `stack` if
 /// given. With CLONE_VM: a thread, if the flags are within the set
-/// `process::clone_thread` supports; anything else (vfork's CLONE_VFORK,
-/// CLONE_VM without CLONE_THREAD, namespaces, ...) is EINVAL for now.
+/// `process::clone_thread` supports. CLONE_VM | CLONE_VFORK (vfork's own
+/// flags) and CLONE_VFORK alone are a vfork (ADR 0034). Anything else
+/// (CLONE_VM without CLONE_THREAD otherwise, namespaces, ...) is EINVAL
+/// for now.
 fn clone(
     p: &Arc<IrqMutex<Process>>,
     frame: &keel_hal::arch::x86_64::idt::TrapFrame,
@@ -1095,6 +1920,15 @@ fn clone(
         || (flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0)
     {
         return Err(Errno::EINVAL);
+    }
+    // vfork's flags, as musl's posix_spawn passes them (with a stack), or
+    // CLONE_VFORK alone (ADR 0034).
+    match flags & !CLONE_DETACHED {
+        f if f == CLONE_VM | CLONE_VFORK => {
+            return process::vfork(p, frame, process::Vfork::Share, stack);
+        }
+        CLONE_VFORK => return process::vfork(p, frame, process::Vfork::Copy, stack),
+        _ => {}
     }
     if flags & CLONE_VM == 0 {
         if flags & !CLONE_DETACHED != 0 {
@@ -1117,6 +1951,16 @@ fn clone(
         return Err(Errno::EINVAL);
     }
     process::clone_thread(p, frame, flags, stack, parent_tid, child_tid, tls)
+}
+
+/// getresuid(2) and getresgid(2) (`kernel/sys.c`): the real, effective and
+/// saved IDs, all 0, written in that order; the first that cannot be
+/// written ends the call with EFAULT (`put_user`).
+fn getres_ids(at: [u64; 3]) -> SysResult {
+    for address in at {
+        copy_to_user(address, &0u32.to_le_bytes()).map_err(fault)?;
+    }
+    Ok(0)
 }
 
 fn clock_gettime(clock: u64, buf: u64) -> SysResult {
@@ -1161,102 +2005,6 @@ fn getrandom(buf: u64, count: u64, flags: u64) -> SysResult {
     Ok(done as u64)
 }
 
-/// Longest wait between readiness checks in a blocking poll. Phase 1 has
-/// no readiness notification (P3-T10 adds one), so a poll that must wait
-/// re-checks its files at this interval until one is ready or the timeout
-/// passes.
-const POLL_INTERVAL_MS: u64 = 10;
-
-/// What `file` is ready for, as `vfs_poll` would report it, limited to
-/// what the handle's rights allow (SR-1): readable only through a handle
-/// with READ, writable only through one with WRITE. Linux reports both
-/// whatever the access mode; Keel does not reveal readiness for an
-/// operation the handle cannot perform (docs/syscalls.md).
-fn poll_ready(file: &Arc<IrqMutex<OpenFile>>, rights: Rights) -> u16 {
-    use keel_core::poll::*;
-    // Copy the kind out: the file lock is not held while the terminal's
-    // is taken.
-    let kind = file.lock().kind;
-    let ready = match kind {
-        // n_tty_poll: writable while output has room (console output never
-        // waits); readable once a line or end of file is ready.
-        Kind::Device(Device::Console) => {
-            let input = if crate::tty::readable() {
-                POLLIN | POLLRDNORM
-            } else {
-                0
-            };
-            input | POLLOUT | POLLWRNORM
-        }
-        // Regular files, directories, /dev/null, /dev/zero and
-        // /dev/urandom have no poll method: DEFAULT_POLLMASK.
-        _ => DEFAULT_POLLMASK,
-    };
-    let mut allowed = POLLERR | POLLHUP;
-    if rights.contains(Rights::READ) {
-        allowed |= POLLIN | POLLRDNORM | POLLPRI;
-    }
-    if rights.contains(Rights::WRITE) {
-        allowed |= POLLOUT | POLLWRNORM;
-    }
-    ready & allowed
-}
-
-/// poll(2) (`fs/select.c`, `do_sys_poll`): EINVAL above the handle limit
-/// (Linux: RLIMIT_NOFILE); EFAULT if the array cannot be read, or its
-/// `revents` written back; otherwise the number of entries with events.
-/// A negative timeout waits without limit.
-fn poll(p: &Arc<IrqMutex<Process>>, fds: u64, nfds: u32, timeout_ms: i32) -> SysResult {
-    use keel_core::poll::{POLLFD_SIZE, PollFd, REVENTS_OFFSET, revents};
-    if nfds as usize > process::HANDLE_LIMIT {
-        return Err(Errno::EINVAL);
-    }
-    let mut raw = vec![0u8; nfds as usize * POLLFD_SIZE];
-    copy_from_user(&mut raw, fds).map_err(fault)?;
-    let entries: Vec<PollFd> = raw
-        .as_chunks::<POLLFD_SIZE>()
-        .0
-        .iter()
-        .map(PollFd::from_bytes)
-        .collect();
-    let deadline = u64::try_from(timeout_ms)
-        .ok()
-        .map(|ms| time::monotonic_nanos().saturating_add(ms.saturating_mul(1_000_000)));
-    let mut results = vec![0u16; entries.len()];
-    loop {
-        let mut count = 0u64;
-        for (entry, result) in entries.iter().zip(results.iter_mut()) {
-            // A negative fd is skipped without a lookup; any other number
-            // either names an open handle or gets POLLNVAL.
-            let handle = (entry.fd >= 0)
-                .then(|| {
-                    let process = p.lock();
-                    let object = process.handles.get(entry.fd, Rights::NONE).ok()?.clone();
-                    Some((object, process.handles.rights(entry.fd).ok()?))
-                })
-                .flatten();
-            let ready = handle.map(|(Object::File(file), rights)| poll_ready(&file, rights));
-            *result = revents(entry.fd, entry.events, ready);
-            if *result != 0 {
-                count += 1;
-            }
-        }
-        let now = time::monotonic_nanos();
-        let expired = deadline.is_some_and(|d| now >= d);
-        if count > 0 || expired {
-            for (i, result) in results.iter().enumerate() {
-                let at = fds + (i * POLLFD_SIZE + REVENTS_OFFSET) as u64;
-                copy_to_user(at, &result.to_le_bytes()).map_err(fault)?;
-            }
-            return Ok(count);
-        }
-        let wait_ms = deadline.map_or(POLL_INTERVAL_MS, |d| {
-            (d - now).div_ceil(1_000_000).clamp(1, POLL_INTERVAL_MS)
-        });
-        sched::sleep_ms(wait_ms);
-    }
-}
-
 /// rt_sigaction(2): records the action (no delivery until P3-T6). The
 /// order is Linux's: size check, copy in (EFAULT), validate and set, copy
 /// the old action out (EFAULT, after the change took effect).
@@ -1278,14 +2026,36 @@ fn rt_sigaction(
     } else {
         None
     };
-    let old = p.lock().signals.sigaction(sig, new)?;
+    let old = {
+        let mut process = p.lock();
+        let old = process.signals.sigaction(sig, new)?;
+        // do_sigaction: a signal set to be ignored is dropped wherever it
+        // is pending ("POSIX 3.3.1.3: Setting a signal action to SIG_IGN
+        // for a signal that is pending shall cause the pending signal to
+        // be discarded, whether or not it is blocked"), SIGCHLD,
+        // SIGWINCH and SIGURG with SIG_DFL too.
+        if let Some(action) = new
+            && (action.handler == keel_core::signal::SIG_IGN
+                || (action.handler == keel_core::signal::SIG_DFL
+                    && keel_core::signal::default_action(sig)
+                        == keel_core::signal::DefaultAction::Ignore))
+        {
+            let bit = keel_core::signal::sigmask(sig);
+            process.pending.discard(bit);
+            for t in process.threads.values_mut() {
+                t.signals.pending.discard(bit);
+            }
+        }
+        old
+    };
     if oldact != 0 {
         copy_to_user(oldact, &old.to_bytes()).map_err(fault)?;
     }
     Ok(0)
 }
 
-/// rt_sigprocmask(2): records the blocked mask.
+/// rt_sigprocmask(2): the calling thread's blocked mask. A signal it
+/// unblocks that is pending is delivered as the call returns.
 fn rt_sigprocmask(
     p: &Arc<IrqMutex<Process>>,
     how: i32,
@@ -1304,14 +2074,15 @@ fn rt_sigprocmask(
     } else {
         None
     };
-    let old = p.lock().signals.sigprocmask(how, new)?;
+    let old = process::with_current_thread(p, |t| t.signals.sigprocmask(how, new))
+        .ok_or(Errno::ESRCH)??;
     if oldset != 0 {
         copy_to_user(oldset, &old.to_le_bytes()).map_err(fault)?;
     }
     Ok(0)
 }
 
-/// sigaltstack(2): records the alternate signal stack. `user_rsp` decides
+/// sigaltstack(2): the calling thread's alternate signal stack. `user_rsp` decides
 /// whether the caller runs on it (then a change is EPERM).
 fn sigaltstack(p: &Arc<IrqMutex<Process>>, ss: u64, old_ss: u64, user_rsp: u64) -> SysResult {
     use keel_core::signal::{AltStack, STACK_T_SIZE};
@@ -1322,9 +2093,88 @@ fn sigaltstack(p: &Arc<IrqMutex<Process>>, ss: u64, old_ss: u64, user_rsp: u64) 
     } else {
         None
     };
-    let old = p.lock().signals.sigaltstack(new, user_rsp)?;
+    let old = process::with_current_thread(p, |t| t.signals.sigaltstack(new, user_rsp))
+        .ok_or(Errno::ESRCH)??;
     if old_ss != 0 {
         copy_to_user(old_ss, &old.to_bytes()).map_err(fault)?;
+    }
+    Ok(0)
+}
+
+/// kill(2) (P3-T6): sends `signal` to the process `pid` of the caller's
+/// compartment (ESRCH if there is none: a PID names a process only in its
+/// own compartment, ADR 0014), with `si_code` SI_USER and the caller's PID
+/// as `si_pid`. Signal 0 only checks that the process exists. EINVAL
+/// outside 0 to 64. As `kill_something_info`: PID 0 is the caller's
+/// process group, -1 every process of the compartment but its PID 1 and
+/// the caller, a lower one the group -PID (ESRCH if empty; INT_MIN ESRCH).
+fn kill(p: &Arc<IrqMutex<Process>>, pid: i32, signal: i32) -> SysResult {
+    use keel_core::signal::{NSIG, SI_USER, SigInfo};
+    if !(0..=NSIG as i32).contains(&signal) {
+        return Err(Errno::EINVAL);
+    }
+    let (compartment, me, pgid) = {
+        let process = p.lock();
+        (
+            process.member.compartment().clone(),
+            process.pid(),
+            process.pgid,
+        )
+    };
+    let info = SigInfo::from_process(signal, SI_USER, me, 0);
+    match pid {
+        i32::MIN => return Err(Errno::ESRCH),
+        0 => return crate::jobs::kill_group(&compartment, pgid, info).map(|()| 0),
+        -1 => return crate::jobs::kill_all(p, info).map(|()| 0),
+        pid if pid < 0 => {
+            return crate::jobs::kill_group(&compartment, pid.unsigned_abs(), info).map(|()| 0);
+        }
+        _ => {}
+    }
+    let Some(target) = process::find_in(&compartment, pid as u32) else {
+        // A zombie keeps its PID until it is reaped (`kill_pid_info_type`
+        // finds it; its `sighand` goes only in `release_task`): the
+        // signal is accepted and goes nowhere.
+        if process::zombies(&compartment, |z| z.pid() == pid as u32).is_empty() {
+            return Err(Errno::ESRCH);
+        }
+        return Ok(0);
+    };
+    if signal != 0 {
+        crate::signal::send_to_process(&target, info);
+    }
+    Ok(0)
+}
+
+/// tgkill(2) and, with `tgid` None, tkill(2): sends `signal` to the thread
+/// `tid` (of the process `tgid`) in the caller's compartment, with
+/// `si_code` SI_TKILL. EINVAL for a TID or TGID not above 0 or a signal
+/// outside 0 to 64; ESRCH if no such thread.
+fn tgkill(p: &Arc<IrqMutex<Process>>, tgid: Option<i32>, tid: i32, signal: i32) -> SysResult {
+    use keel_core::signal::{NSIG, SI_TKILL, SigInfo};
+    if !(0..=NSIG as i32).contains(&signal) || tid <= 0 || tgid.is_some_and(|g| g <= 0) {
+        return Err(Errno::EINVAL);
+    }
+    let (compartment, me) = {
+        let process = p.lock();
+        (process.member.compartment().clone(), process.pid())
+    };
+    let Some((target, thread)) = process::find_thread(&compartment, tid as u32) else {
+        // A zombie's first thread keeps its TID until the zombie is
+        // reaped, as for kill(2).
+        let zombie = tgid.is_none_or(|g| g == tid)
+            && !process::zombies(&compartment, |z| z.pid() == tid as u32).is_empty();
+        return if zombie { Ok(0) } else { Err(Errno::ESRCH) };
+    };
+    if tgid.is_some_and(|g| target.lock().pid() != g as u32) {
+        return Err(Errno::ESRCH);
+    }
+    if signal != 0 {
+        crate::signal::send_to_thread(
+            &target,
+            thread,
+            SigInfo::from_process(signal, SI_TKILL, me, 0),
+        );
     }
     Ok(0)
 }

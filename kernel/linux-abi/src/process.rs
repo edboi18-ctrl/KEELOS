@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use keel_core::compartment::{Compartment, Member};
 use keel_core::errno::Errno;
 use keel_core::handle::{Handle, HandleTable, Rights};
-use keel_core::signal::SignalState;
+use keel_core::signal::{Pending, SignalState, ThreadSignals};
 use keel_core::vfs::{Device, Ino, Kind};
 use keel_hal::arch::x86_64::idt::TrapFrame;
 use keel_hal::sched::{self, ThreadId};
@@ -24,19 +24,71 @@ use crate::exec::Loaded;
 pub const HANDLE_LIMIT: usize = 1024;
 
 /// An open file: the node and the file position, shared by duplicates of
-/// the handle (as Linux shares one `struct file`).
+/// the handle (as Linux shares one `struct file`). It holds its node alive
+/// (a pin, ADR 0022): whoever makes one pins the node first, under the
+/// filesystem lock, and dropping it releases the pin, so a file unlinked
+/// while open stays readable until its last description closes.
 #[derive(Debug)]
 pub struct OpenFile {
     pub node: Ino,
     pub kind: Kind,
     pub offset: u64,
     pub append: bool,
+    /// The status flags F_GETFL reports (`f_flags`): the access mode and
+    /// the open flags that stay with the description (O_APPEND,
+    /// O_NONBLOCK, O_DIRECT, O_NOATIME, O_LARGEFILE, which open always
+    /// sets on 64-bit: `force_o_largefile`). `append` mirrors O_APPEND.
+    pub status: u64,
+    /// For `/proc/<pid>/[task/<tid>/]comm` (ADR 0024): the thread a write
+    /// names, if the opener may name it (a thread of its own process, as
+    /// Linux's `comm_write` requires; else writes are EINVAL).
+    pub comm: Option<CommTarget>,
+    /// The terminal end, for a terminal (`/dev/console`, `/dev/ptmx`,
+    /// `/dev/pts/N`; ADR 0029).
+    pub tty: Option<Arc<crate::tty::TtyOpen>>,
+    /// For a procfs directory opened to be listed (ADR 0037): which one.
+    /// Its `node` is then a detached placeholder.
+    pub proc: Option<keel_core::procfs::Node>,
+}
+
+/// The thread a `comm` file renames.
+#[derive(Debug)]
+pub struct CommTarget {
+    pub process: Weak<IrqMutex<Process>>,
+    /// The scheduler thread ID (the key of `Process::threads`).
+    pub thread: u64,
+    /// Whether writes are allowed (the opener's own process).
+    pub own: bool,
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        let node = self.node;
+        let _ = crate::fs::with(|fs| {
+            fs.unpin(node);
+            Ok(())
+        });
+    }
 }
 
 /// What a handle refers to.
 #[derive(Clone)]
 pub enum Object {
     File(Arc<IrqMutex<OpenFile>>),
+    /// One end of a pipe (P3-T10, ADR 0025).
+    Pipe(Arc<crate::ready::PipeEnd>),
+    /// An eventfd (P3-T10, ADR 0025).
+    EventFd(Arc<crate::ready::EventFile>),
+    /// An epoll instance (P3-T10, ADR 0026).
+    Epoll(Arc<crate::epoll::EpollFile>),
+    /// A Unix domain socket (P3-T11, ADR 0027).
+    Socket(Arc<crate::socket::Socket>),
+    /// A compartment factory (P3-S2, ADR 0040).
+    Factory(Arc<crate::native::Factory>),
+    /// A compartment its creator holds (P3-S2, ADR 0040).
+    Compartment(Arc<crate::native::CompartmentHandle>),
+    /// An open audit log (P3-S6, ADR 0045).
+    Audit(Arc<crate::audit::AuditReader>),
 }
 
 /// Rights given to an open regular file or device, by access mode. Reading
@@ -67,6 +119,9 @@ pub struct Process {
     /// Its compartment and its PID there. Dropping the process gives the
     /// compartment's process slot back.
     pub member: Member,
+    /// Its own memory on that compartment: this structure and the largest
+    /// descriptor table its limit allows (ADR 0048).
+    _held: keel_core::compartment::Held,
     /// The address space; `None` once the process has exited (a zombie
     /// keeps only what its parent's wait4 needs).
     pub space: Option<Arc<AddressSpace>>,
@@ -78,6 +133,16 @@ pub struct Process {
     /// Lookups never leave `root`: the compartment's root (SR-4).
     pub root: Ino,
     pub cwd: Ino,
+    /// The program's path from the process root, as `/proc/<pid>/exe`
+    /// reads (ADR 0024).
+    pub exe: Vec<u8>,
+    /// The file mode creation mask (umask(2)); 022 for a process the
+    /// kernel starts, as Linux's init_fs. fork and execve keep it.
+    pub umask: u32,
+    /// Who owns its POSIX record locks (Linux's `current->files`): unique
+    /// to the process, so a forked child has its own (fcntl(2): "record
+    /// locks are not inherited by a child created via fork").
+    pub lock_owner: u64,
     /// Its threads, by scheduler thread id (P3-T4). The first is the one
     /// it started with, whose TID is the PID.
     pub threads: BTreeMap<u64, ThreadInfo>,
@@ -87,14 +152,71 @@ pub struct Process {
     /// The signal that is ending it (SIGKILL, or a fault in one of its
     /// threads), for the wait status.
     pub killed_by: Option<i32>,
-    /// Signal dispositions, blocked mask and alternate stack, recorded
-    /// only until delivery arrives (P3-T6).
+    /// Signal dispositions, shared by its threads (P3-T6, ADR 0020).
     pub signals: SignalState,
+    /// Signals sent to the process as a whole (`shared_pending`): any
+    /// thread that does not block one may take it.
+    pub pending: Pending,
     /// The process that forked this one, if any (getppid, and where the
     /// exit status goes). Processes the kernel starts have none.
     pub parent: Option<Weak<IrqMutex<Process>>>,
     /// Children not yet reaped by wait4, alive or exited (zombies).
     pub children: Vec<Child>,
+    /// Its process group and session (P3-T12, ADR 0030), PIDs of its
+    /// compartment. A process the kernel starts is in session 0 and group
+    /// 0, as Linux's init begins, so it can call setsid.
+    pub pgid: u32,
+    pub sid: u32,
+    /// `signal->leader`: it made its session with setsid.
+    pub leader: bool,
+    /// It has called execve (Linux's PF_FORKNOEXEC cleared): its parent
+    /// can no longer change its group (setpgid EACCES).
+    pub execed: bool,
+    /// Its controlling terminal (`signal->tty`), shared by its threads.
+    pub ctty: Option<crate::tty::Ctty>,
+    /// `signal->tty_old_pgrp`: a leader whose terminal was hung up keeps
+    /// its foreground group, which gets SIGHUP and SIGCONT when the leader
+    /// exits.
+    pub old_pgrp: Option<u32>,
+    /// Stopped by a stop signal (`SIGNAL_STOP_STOPPED`; ADR 0031): its
+    /// threads wait until SIGCONT or SIGKILL.
+    pub stopped: bool,
+    /// The stop signal, until wait4's WUNTRACED reports it
+    /// (`group_exit_code`).
+    pub stop_report: Option<i32>,
+    /// Continued, until wait4's WCONTINUED reports it
+    /// (`SIGNAL_STOP_CONTINUED`).
+    pub continue_report: bool,
+    /// A vfork child's `vfork_done` (ADR 0034): set, and the parent woken,
+    /// when it execs or exits.
+    pub vfork_done: Option<Arc<core::sync::atomic::AtomicBool>>,
+    /// Its argv as its program was started with, each string with its
+    /// NUL, as `/proc/<pid>/cmdline` reads (ADR 0037). Linux reads the
+    /// process's own memory there, so a program that rewrites its argv
+    /// changes it; Keel keeps what exec gave. fork copies it.
+    pub cmdline: Vec<u8>,
+    /// When it was made (fork or spawn), in nanoseconds since boot
+    /// (`start_boottime`).
+    pub started: u64,
+    /// The initial stack pointer exec gave it (`mm->start_stack`).
+    pub start_stack: u64,
+    /// The first thread's name once that thread has exited, for a zombie's
+    /// stat.
+    pub exit_comm: Vec<u8>,
+    /// A zombie's wait status (`exit_code`).
+    pub exit_status: Option<i32>,
+}
+
+/// Woken when a vfork child execs or exits (`complete_vfork_done`).
+static VFORK_DONE: sched::WaitQueue = sched::WaitQueue::new();
+
+/// `mm_release`'s `complete_vfork_done`: a vfork child no longer uses its
+/// parent's memory, because it has exec'd or is exiting; its parent goes on.
+pub fn release_vfork(p: &Arc<IrqMutex<Process>>) {
+    if let Some(done) = p.lock().vfork_done.take() {
+        done.store(true, core::sync::atomic::Ordering::SeqCst);
+        VFORK_DONE.wake_all();
+    }
 }
 
 /// One thread of a process.
@@ -107,17 +229,85 @@ pub struct ThreadInfo {
     /// against the process limit, as Linux counts them against
     /// RLIMIT_NPROC). The first thread uses the process's own.
     _slot: Option<Member>,
+    /// Its kernel stack, FPU state and scheduler entry, charged to its
+    /// compartment (ADR 0048) until it exits.
+    _kernel: keel_core::compartment::Held,
     /// set_tid_address(2) and CLONE_CHILD_CLEARTID: at exit, 0 is written
     /// there and one waiter woken (Linux's mm_release, `kernel/fork.c`).
     pub clear_child_tid: u64,
+    /// Its blocked mask, alternate stack and the signals sent to it alone.
+    pub signals: ThreadSignals,
+    /// Its last CPU fault, as Linux keeps `trap_nr`, `error_code` and
+    /// `cr2` in the thread for the next signal frame's `trapno`, `err` and
+    /// `cr2`.
+    pub trap: Trap,
+    /// Its name (`comm`, at most 15 bytes: TASK_COMM_LEN 16 with the
+    /// NUL), as `/proc/<pid>/task/<tid>/comm` and prctl PR_GET_NAME give
+    /// it: the program's base name at spawn and execve, the creator's for
+    /// a new thread or a forked child.
+    pub comm: Vec<u8>,
+    /// `restart_block`: what restart_syscall resumes (ADR 0033).
+    pub restart: Option<crate::sleep::Restart>,
+}
+
+/// A thread name from a path: its last component, cut to 15 bytes
+/// (`__set_task_comm(me, kbasename(bprm->filename))`, `fs/exec.c`).
+pub fn comm_of(path: &[u8]) -> Vec<u8> {
+    let base = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+    base[..base.len().min(15)].to_vec()
+}
+
+/// `thread.trap_nr`, `thread.error_code` and `thread.cr2`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Trap {
+    pub trapno: u64,
+    pub err: u64,
+    pub cr2: u64,
+}
+
+use keel_core::compartment::Held;
+
+/// What a thread takes in the kernel besides its process: its 64 KiB
+/// kernel stack and a page for its FPU state (XSAVE area) and scheduler
+/// entry, charged to its compartment (ADR 0048). Threads are bounded by
+/// the process limit too, but that alone let a compartment with a small
+/// memory limit hold its process limit times 68 KiB.
+pub const THREAD_BYTES: usize = keel_hal::sched::STACK_PAGES as usize * 4096 + 4096;
+
+/// What a process takes in the kernel besides its threads and address
+/// space: its structure and the largest descriptor table `handles`
+/// allows, charged to its compartment (ADR 0048). The table is charged at
+/// its limit, not as it grows, so a descriptor never fails for memory.
+pub fn process_bytes(handles: usize) -> usize {
+    core::mem::size_of::<Process>()
+        + handles.min(HANDLE_LIMIT) * core::mem::size_of::<Option<Handle<Object>>>()
+        + 1024
+}
+
+/// The charges a new process takes from `compartment`: its own and its
+/// first thread's. ENOMEM if they do not fit (fork(2): "ENOMEM fork()
+/// failed to allocate the necessary kernel structures because memory is
+/// tight").
+fn process_charges(compartment: &Arc<Compartment>) -> Result<(Held, Held), Errno> {
+    let memory = compartment.kernel_memory();
+    let process = memory
+        .hold(process_bytes(compartment.limits().handles))
+        .ok_or(Errno::ENOMEM)?;
+    let thread = memory.hold(THREAD_BYTES).ok_or(Errno::ENOMEM)?;
+    Ok((process, thread))
 }
 
 impl ThreadInfo {
-    fn first(tid: u32) -> ThreadInfo {
+    fn first(tid: u32, signals: ThreadSignals, comm: Vec<u8>, kernel: Held) -> ThreadInfo {
         ThreadInfo {
             tid,
             _slot: None,
+            _kernel: kernel,
             clear_child_tid: 0,
+            signals,
+            trap: Trap::default(),
+            comm,
+            restart: None,
         }
     }
 }
@@ -134,8 +324,19 @@ pub struct Child {
     pub status: Option<i32>,
 }
 
-/// Woken whenever a process exits, for wait4.
+/// Woken whenever a process exits, stops or continues, for wait4.
 static CHILD_EXITS: sched::WaitQueue = sched::WaitQueue::new();
+
+/// Wakes wait4's waiters (`__wake_up_parent`).
+pub fn wake_waiters() {
+    CHILD_EXITS.wake_all();
+}
+
+/// Lock owners, one per process, never reused.
+fn new_lock_owner() -> u64 {
+    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
 
 /// Processes by thread ID.
 static PROCESSES: IrqMutex<BTreeMap<u64, Arc<IrqMutex<Process>>>> = IrqMutex::new(BTreeMap::new());
@@ -172,14 +373,34 @@ pub struct Spawned {
 
 /// The console as stdin (read) and stdout/stderr (write).
 fn console_handles(handles: &mut HandleTable<Object>) -> Result<(), Errno> {
+    console_handles_as(handles, &[(true, false), (false, true), (false, true)])
+}
+
+/// The console, once for each (read, write) in `modes`, in order.
+fn console_handles_as(
+    handles: &mut HandleTable<Object>,
+    modes: &[(bool, bool)],
+) -> Result<(), Errno> {
     let console = crate::fs::lookup(b"/dev/console")?;
     let kind = Kind::Device(Device::Console);
-    for (read, write) in [(true, false), (false, true), (false, true)] {
+    for &(read, write) in modes {
+        crate::fs::with(|fs| {
+            fs.pin(console);
+            Ok(())
+        })?;
         let file = OpenFile {
             node: console,
             kind,
             offset: 0,
             append: false,
+            // As the kernel opens the console for init: O_LARGEFILE, read
+            // or write as the descriptor is.
+            status: crate::abi::O_LARGEFILE | if write { crate::abi::O_WRONLY } else { 0 },
+            comm: None,
+            proc: None,
+            tty: Some(Arc::new(crate::tty::TtyOpen {
+                line: crate::tty::Line::Console,
+            })),
         };
         handles.insert(Handle {
             object: Object::File(Arc::new(IrqMutex::new(file))),
@@ -188,6 +409,34 @@ fn console_handles(handles: &mut HandleTable<Object>) -> Result<(), Errno> {
         })?;
     }
     Ok(())
+}
+
+/// Standard input and output from tmpfs files (the conformance tests,
+/// ADR 0039): fd 0 reads `stdin` from its start, fd 1 writes `stdout`, fd
+/// 2 is the console. Each open pins its node, as open(2) does.
+fn file_handles(handles: &mut HandleTable<Object>, stdin: Ino, stdout: Ino) -> Result<(), Errno> {
+    for (node, write) in [(stdin, false), (stdout, true)] {
+        crate::fs::with(|fs| {
+            fs.pin(node);
+            Ok(())
+        })?;
+        let file = OpenFile {
+            node,
+            kind: Kind::File,
+            offset: 0,
+            append: false,
+            status: crate::abi::O_LARGEFILE | if write { crate::abi::O_WRONLY } else { 0 },
+            comm: None,
+            proc: None,
+            tty: None,
+        };
+        handles.insert(Handle {
+            object: Object::File(Arc::new(IrqMutex::new(file))),
+            rights: file_rights(!write, write, Kind::File),
+            close_on_exec: false,
+        })?;
+    }
+    console_handles_as(handles, &[(false, true)])
 }
 
 /// Starts a loaded program as a new process in the system compartment,
@@ -207,37 +456,109 @@ pub fn spawn_in(
     name: &'static str,
     loaded: &Loaded,
 ) -> Result<Spawned, Errno> {
+    spawn_in_with(compartment, name, loaded, None)
+}
+
+/// As [`spawn_in`], with standard input and output from the tmpfs files
+/// `stdio` (input, output) instead of the console; standard error stays
+/// the console.
+pub fn spawn_in_with(
+    compartment: &Arc<Compartment>,
+    name: &'static str,
+    loaded: &Loaded,
+    stdio: Option<(Ino, Ino)>,
+) -> Result<Spawned, Errno> {
+    let mut handles = HandleTable::new(HANDLE_LIMIT);
+    match stdio {
+        Some((stdin, stdout)) => file_handles(&mut handles, stdin, stdout)?,
+        None => console_handles(&mut handles)?,
+    }
+    spawn_in_handles(compartment, name, loaded, handles)
+}
+
+/// The console on fds 0 to 2 and `extra` at fd 3: keel-init's start, with
+/// the factory (ADR 0040).
+pub fn spawn_with_fd3(
+    name: &'static str,
+    loaded: &Loaded,
+    extra: Handle<Object>,
+) -> Result<Spawned, Errno> {
+    let mut handles = HandleTable::new(HANDLE_LIMIT);
+    console_handles(&mut handles)?;
+    handles.place(3, extra)?;
+    spawn_in_handles(&crate::compartment::system(), name, loaded, handles)
+}
+
+/// As [`spawn_in`], with `handles` as the new process's descriptors.
+pub fn spawn_in_handles(
+    compartment: &Arc<Compartment>,
+    name: &'static str,
+    loaded: &Loaded,
+    mut handles: HandleTable<Object>,
+) -> Result<Spawned, Errno> {
+    // Its compartment's descriptor limit (ADR 0042); fork copies the
+    // table, limit and all.
+    handles.lower_limit(compartment.limits().handles)?;
     let member = compartment.admit()?;
+    let (held, kernel) = process_charges(compartment)?;
     loaded
         .space
         .attach_budget(compartment.memory().clone())
         .map_err(|_| Errno::ENOMEM)?;
-    let mut handles = HandleTable::new(HANDLE_LIMIT);
-    console_handles(&mut handles)?;
     let mut processes = PROCESSES.lock();
     let pid = member.pid();
     let root = compartment.root();
     let process = Process {
         member,
+        _held: held,
         space: Some(loaded.space.clone()),
         handles,
         brk_start: loaded.brk_start,
         brk: loaded.brk_start,
         root,
         cwd: root,
+        umask: 0o022,
+        lock_owner: new_lock_owner(),
+        exe: loaded.path.clone(),
         signals: SignalState::new(),
+        pending: Pending::new(),
         parent: None,
         children: Vec::new(),
         threads: BTreeMap::new(),
         group_exit: None,
         killed_by: None,
+        pgid: 0,
+        sid: 0,
+        leader: false,
+        execed: true,
+        ctty: None,
+        old_pgrp: None,
+        stopped: false,
+        stop_report: None,
+        continue_report: false,
+        vfork_done: None,
+        cmdline: loaded.cmdline.clone(),
+        started: keel_hal::time::monotonic_nanos(),
+        start_stack: loaded.rsp,
+        exit_comm: Vec::new(),
+        exit_status: None,
     };
     // PROCESSES stays locked (interrupts off) until the entry is in, so the
     // new thread cannot make a system call before its process exists.
-    let thread = sched::spawn_user(name, loaded.space.clone(), loaded.entry, loaded.rsp, 0)
-        .map_err(|_| Errno::ENOMEM)?;
+    let thread = sched::spawn_user(
+        name,
+        loaded.space.clone(),
+        loaded.entry,
+        loaded.rsp,
+        0,
+        compartment.id(),
+    )
+    .map_err(|_| Errno::ENOMEM)?;
     let mut process = process;
-    process.threads.insert(thread.0, ThreadInfo::first(pid));
+    process.threads.insert(
+        thread.0,
+        ThreadInfo::first(pid, ThreadSignals::new(), comm_of(&loaded.path), kernel),
+    );
     processes.insert(thread.0, Arc::new(IrqMutex::new(process)));
     Ok(Spawned { pid, thread })
 }
@@ -259,39 +580,132 @@ pub fn current() -> Option<Arc<IrqMutex<Process>>> {
 /// copy), its clear_child_tid is not inherited and it has no children of
 /// its own.
 pub fn fork(p: &Arc<IrqMutex<Process>>, frame: &TrapFrame) -> Result<u64, Errno> {
-    let (compartment, space, handles, signals, brk_start, brk, root, cwd) = {
+    fork_with(p, frame, Vfork::No)
+}
+
+/// How a fork treats the parent's memory and the calling thread
+/// (`kernel_clone`'s CLONE_VM and CLONE_VFORK).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Vfork {
+    /// fork: a copy-on-write copy; the parent goes on.
+    No,
+    /// CLONE_VFORK alone: a copy, and the calling thread waits until the
+    /// child execs or exits.
+    Copy,
+    /// vfork(2), CLONE_VM | CLONE_VFORK: the child uses the parent's
+    /// address space itself, and the calling thread waits as for `Copy`.
+    Share,
+}
+
+/// vfork(2) and clone with CLONE_VFORK (ADR 0034), as `kernel_clone`:
+/// a child as fork makes, but with `Vfork::Share` it runs in the parent's
+/// own address space (on `stack`, or the parent's stack if 0), and the
+/// calling thread waits, killable only (`wait_for_vfork_done`:
+/// TASK_KILLABLE), until the child execs or exits. Signals sent to the
+/// parent meanwhile are taken after.
+pub fn vfork(
+    p: &Arc<IrqMutex<Process>>,
+    frame: &TrapFrame,
+    mode: Vfork,
+    stack: u64,
+) -> Result<u64, Errno> {
+    let mut registers = *frame;
+    if stack != 0 {
+        registers.rsp = stack;
+    }
+    fork_with(p, &registers, mode)
+}
+
+fn fork_with(p: &Arc<IrqMutex<Process>>, frame: &TrapFrame, mode: Vfork) -> Result<u64, Errno> {
+    let (
+        compartment,
+        space,
+        handles,
+        signals,
+        thread_signals,
+        brk_start,
+        brk,
+        root,
+        cwd,
+        umask,
+        exe,
+        comm,
+        (pgid, sid, ctty),
+        (cmdline, start_stack),
+    ) = {
         let process = p.lock();
         (
             process.member.compartment().clone(),
             process.space()?,
             process.handles.clone(),
             process.signals.clone(),
+            process
+                .threads
+                .get(&sched::current().0)
+                .map_or_else(ThreadSignals::new, |t| t.signals.for_child(false)),
             process.brk_start,
             process.brk,
             process.root,
             process.cwd,
+            process.umask,
+            process.exe.clone(),
+            process
+                .threads
+                .get(&sched::current().0)
+                .map_or_else(Vec::new, |t| t.comm.clone()),
+            // copy_process: the group, session and controlling terminal
+            // are inherited; a child is never a session leader.
+            (process.pgid, process.sid, process.ctty.clone()),
+            (process.cmdline.clone(), process.start_stack),
         )
     };
     let member = compartment.admit()?;
-    let child_space = space.duplicate().map_err(|_| Errno::ENOMEM)?;
-    child_space
-        .attach_budget(compartment.memory().clone())
-        .map_err(|_| Errno::ENOMEM)?;
+    let (held, kernel) = process_charges(&compartment)?;
+    let child_space = if mode == Vfork::Share {
+        // The same address space, already charged to the compartment.
+        space
+    } else {
+        let copy = space.duplicate().map_err(|_| Errno::ENOMEM)?;
+        copy.attach_budget(compartment.memory().clone())
+            .map_err(|_| Errno::ENOMEM)?;
+        copy
+    };
+    let done = (mode != Vfork::No).then(|| Arc::new(core::sync::atomic::AtomicBool::new(false)));
     let pid = member.pid();
     let child = Arc::new(IrqMutex::new(Process {
         member,
+        _held: held,
         space: Some(child_space.clone()),
         handles,
         brk_start,
         brk,
         root,
         cwd,
+        umask,
+        lock_owner: new_lock_owner(),
+        exe,
         signals,
+        pending: Pending::new(),
         parent: Some(Arc::downgrade(p)),
         children: Vec::new(),
         threads: BTreeMap::new(),
         group_exit: None,
         killed_by: None,
+        pgid,
+        sid,
+        leader: false,
+        execed: false,
+        ctty,
+        old_pgrp: None,
+        stopped: false,
+        stop_report: None,
+        continue_report: false,
+        vfork_done: done.clone(),
+        cmdline,
+        started: keel_hal::time::monotonic_nanos(),
+        start_stack,
+        exit_comm: Vec::new(),
+        exit_status: None,
     }));
     let mut registers = *frame;
     registers.rax = 0;
@@ -301,16 +715,40 @@ pub fn fork(p: &Arc<IrqMutex<Process>>, frame: &TrapFrame) -> Result<u64, Errno>
     let mut processes = PROCESSES.lock();
     let thread =
         sched::spawn_user_copy("fork", child_space, registers, None).map_err(|_| Errno::ENOMEM)?;
-    child
-        .lock()
-        .threads
-        .insert(thread.0, ThreadInfo::first(pid));
+    child.lock().threads.insert(
+        thread.0,
+        ThreadInfo::first(pid, thread_signals, comm, kernel),
+    );
     processes.insert(thread.0, child.clone());
-    p.lock().children.push(Child {
-        process: child,
-        pid,
-        status: None,
-    });
+    // A SIGKILL to the parent while the child was made (its sender's list
+    // of processes may predate the child) takes the child too, as Linux's
+    // copy_process checks fatal_signal_pending under the lock kill also
+    // holds (`kernel/fork.c`: "Let kill terminate clone/fork in the
+    // middle"). Checked here, under the process table's lock and after
+    // the child is in it, so either the sender's list has the child or
+    // the parent's mark is seen (`kill_every` lists again after sending).
+    let killed = {
+        let mut parent = p.lock();
+        parent.children.push(Child {
+            process: child.clone(),
+            pid,
+            status: None,
+        });
+        parent.killed_by
+    };
+    // Before the table is unlocked: unlocking enables interrupts, and
+    // the child, run first, could fork a grandchild while not yet marked,
+    // which would outlive it (`compartment.kill_during_fork`). The order
+    // table, process, scheduler is the one fork already takes.
+    if let Some(signal) = killed {
+        kill_all_threads(&child, signal);
+    }
+    drop(processes);
+    if let Some(done) = done {
+        VFORK_DONE.wait_until(|| {
+            done.load(core::sync::atomic::Ordering::SeqCst) || sched::exit_requested().is_some()
+        });
+    }
     Ok(u64::from(pid))
 }
 
@@ -321,6 +759,7 @@ pub mod clone_flags {
     pub const CLONE_FS: u64 = 0x200;
     pub const CLONE_FILES: u64 = 0x400;
     pub const CLONE_SIGHAND: u64 = 0x800;
+    pub const CLONE_VFORK: u64 = 0x4000;
     pub const CLONE_THREAD: u64 = 0x1_0000;
     pub const CLONE_SYSVSEM: u64 = 0x4_0000;
     pub const CLONE_SETTLS: u64 = 0x8_0000;
@@ -361,11 +800,21 @@ pub fn clone_thread(
     } else {
         None
     };
-    let (compartment, space) = {
+    let (compartment, space, signals, comm) = {
         let process = p.lock();
-        (process.member.compartment().clone(), process.space()?)
+        let me = process.threads.get(&sched::current().0);
+        (
+            process.member.compartment().clone(),
+            process.space()?,
+            me.map_or_else(ThreadSignals::new, |t| t.signals.for_child(true)),
+            me.map_or_else(Vec::new, |t| t.comm.clone()),
+        )
     };
     let member = compartment.admit()?;
+    let kernel = compartment
+        .kernel_memory()
+        .hold(THREAD_BYTES)
+        .ok_or(Errno::ENOMEM)?;
     let tid = member.pid();
     for (flag, address) in [
         (CLONE_PARENT_SETTID, parent_tid),
@@ -383,19 +832,36 @@ pub fn clone_thread(
     let mut processes = PROCESSES.lock();
     let thread =
         sched::spawn_user_copy("thread", space, registers, fs_base).map_err(|_| Errno::ENOMEM)?;
-    p.lock().threads.insert(
+    let mut process = p.lock();
+    // SIGKILL may have come while the thread was made: it listed the
+    // threads, under this lock, before this one was there. The new thread
+    // goes with the rest (Linux: copy_process's "Let kill terminate
+    // clone/fork in the middle", `kernel/fork.c`).
+    let killed = process.killed_by;
+    process.threads.insert(
         thread.0,
         ThreadInfo {
             tid,
             _slot: Some(member),
+            _kernel: kernel,
             clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
                 child_tid
             } else {
                 0
             },
+            signals,
+            trap: Trap::default(),
+            comm,
+            restart: None,
         },
     );
+    drop(process);
     processes.insert(thread.0, p.clone());
+    // Before the table is unlocked, as for fork.
+    if let Some(signal) = killed {
+        sched::request_exit(thread, 128 + i64::from(signal));
+    }
+    drop(processes);
     Ok(u64::from(tid))
 }
 
@@ -436,35 +902,136 @@ fn find(compartment: &Arc<Compartment>, pid: u32) -> Option<Arc<IrqMutex<Process
         .cloned()
 }
 
-/// kill(2), until signals are delivered (P3-T6): signal 0 checks that the
-/// process exists, SIGKILL ends all its threads (wait status: signal 9).
-/// A PID names a process only in the caller's compartment (ESRCH
-/// otherwise). Other signals are EINVAL for now, and process groups (PID
-/// 0 or negative) ESRCH: Linux would deliver them.
-pub fn kill(p: &Arc<IrqMutex<Process>>, pid: i32, signal: i32) -> Result<u64, Errno> {
-    const SIGKILL: i32 = 9;
-    if !(0..=64).contains(&signal) {
-        return Err(Errno::EINVAL);
-    }
-    if pid <= 0 {
-        return Err(Errno::ESRCH);
-    }
-    let compartment = p.lock().member.compartment().clone();
-    let target = find(&compartment, pid as u32).ok_or(Errno::ESRCH)?;
-    match signal {
-        0 => Ok(0),
-        SIGKILL => {
-            let threads: Vec<u64> = {
-                let mut t = target.lock();
-                t.killed_by.get_or_insert(SIGKILL);
-                t.threads.keys().copied().collect()
-            };
-            for thread in threads {
-                sched::request_exit(ThreadId(thread), 128 + i64::from(SIGKILL));
-            }
-            Ok(0)
+/// The running processes of `compartment` for which `pick` holds, each
+/// once (the table has an entry per thread). `pick` runs with the process
+/// locked, so it must not lock it again.
+pub fn members(
+    compartment: &Arc<Compartment>,
+    mut pick: impl FnMut(&Process) -> bool,
+) -> Vec<Arc<IrqMutex<Process>>> {
+    let mut found: Vec<Arc<IrqMutex<Process>>> = Vec::new();
+    for p in PROCESSES.lock().values() {
+        if found.iter().any(|f| Arc::ptr_eq(f, p)) {
+            continue;
         }
-        _ => Err(Errno::EINVAL),
+        let chosen = {
+            let q = p.lock();
+            Arc::ptr_eq(q.member.compartment(), compartment) && pick(&q)
+        };
+        if chosen {
+            found.push(p.clone());
+        }
+    }
+    found
+}
+
+/// The zombies of `compartment` that `pick` chooses: children that have
+/// exited and that their parent has not reaped. That includes a child
+/// between its last thread's exit and its parent's record of its status:
+/// `on_thread_exit` takes it out of the process table first, and until
+/// the record is made it would otherwise be nowhere. Linux has no such
+/// window (the task stays hashed until `release_task`, so kill(2) finds
+/// it throughout), which the stress test found. Linux keeps a zombie in
+/// its group and session until it is reaped (`release_task` ->
+/// `__exit_signal` -> `__unhash_process` detaches its PIDTYPE_PGID and
+/// PIDTYPE_SID links), so a group whose members have all exited still
+/// exists for setpgid, TIOCSPGRP and kill until then.
+pub fn zombies(
+    compartment: &Arc<Compartment>,
+    mut pick: impl FnMut(&Process) -> bool,
+) -> Vec<Arc<IrqMutex<Process>>> {
+    let mut found = Vec::new();
+    for parent in members(compartment, |_| true) {
+        let exited: Vec<Arc<IrqMutex<Process>>> = parent
+            .lock()
+            .children
+            .iter()
+            .filter(|c| c.status.is_some() || c.process.lock().threads.is_empty())
+            .map(|c| c.process.clone())
+            .collect();
+        for z in exited {
+            if pick(&z.lock()) {
+                found.push(z);
+            }
+        }
+    }
+    found
+}
+
+/// The running process in the caller's compartment with PID `pid`, if any
+/// (kill(2) and tgkill(2) name processes this way).
+pub fn find_in(compartment: &Arc<Compartment>, pid: u32) -> Option<Arc<IrqMutex<Process>>> {
+    find(compartment, pid)
+}
+
+/// The thread with TID `tid` in `compartment`, and its process.
+pub fn find_thread(
+    compartment: &Arc<Compartment>,
+    tid: u32,
+) -> Option<(Arc<IrqMutex<Process>>, ThreadId)> {
+    PROCESSES.lock().iter().find_map(|(&thread, p)| {
+        let process = p.lock();
+        (Arc::ptr_eq(process.member.compartment(), compartment)
+            && process.threads.get(&thread).is_some_and(|t| t.tid == tid))
+        .then(|| (p.clone(), ThreadId(thread)))
+    })
+}
+
+/// A hold of `bytes` of kernel memory on the caller's compartment (ADR
+/// 0048), for an object it makes: ENOMEM if its memory budget has no room
+/// (as Linux, whose accounted allocations fail when the memory cgroup is
+/// at its limit and cannot reclaim).
+pub fn kernel_hold(
+    p: &Arc<IrqMutex<Process>>,
+    bytes: usize,
+) -> Result<keel_core::compartment::Held, Errno> {
+    let memory = p.lock().member.compartment().kernel_memory().clone();
+    memory.hold(bytes).ok_or(Errno::ENOMEM)
+}
+
+/// SIGKILL to every process of `compartment` for which `pick` holds,
+/// until none is left that has not been sent it. One pass is not
+/// enough: a fork that completes after the pass listed the processes,
+/// but before its parent was sent SIGKILL, leaves a child the list
+/// missed (found by the in-compartment fuzzer, ADR 0047). Listing again
+/// after sending finds it; a fork that completes later still sees its
+/// parent killed and kills the child itself (`fork_with`). Linux holds
+/// tasklist_lock across the walk instead (`kill_something_info`,
+/// `kernel/signal.c`), which copy_process also takes. Returns how many
+/// were sent it.
+pub fn kill_every(compartment: &Arc<Compartment>, pick: impl Fn(&Process) -> bool) -> usize {
+    let mut sent: Vec<Arc<IrqMutex<Process>>> = Vec::new();
+    loop {
+        let new: Vec<_> = members(compartment, &pick)
+            .into_iter()
+            .filter(|q| !sent.iter().any(|s| Arc::ptr_eq(s, q)))
+            .collect();
+        if new.is_empty() {
+            return sent.len();
+        }
+        for target in &new {
+            crate::signal::send_to_process(
+                target,
+                keel_core::signal::SigInfo::kernel(SIGKILL_NUMBER),
+            );
+        }
+        sent.extend(new);
+    }
+}
+
+const SIGKILL_NUMBER: i32 = keel_core::signal::SIGKILL;
+
+/// Ends every thread of `target` because of `signal` (SIGKILL, or a
+/// signal whose default action terminates): the wait status is the
+/// signal.
+pub fn kill_all_threads(target: &Arc<IrqMutex<Process>>, signal: i32) {
+    let threads: Vec<u64> = {
+        let mut t = target.lock();
+        t.killed_by.get_or_insert(signal);
+        t.threads.keys().copied().collect()
+    };
+    for thread in threads {
+        sched::request_exit(ThreadId(thread), 128 + i64::from(signal));
     }
 }
 
@@ -478,7 +1045,12 @@ pub fn kill(p: &Arc<IrqMutex<Process>>, pid: i32, signal: i32) -> Result<u64, Er
 /// code, or the last thread's; or the signal) goes to the parent's
 /// record, if the parent is still there.
 pub fn on_thread_exit(thread: ThreadId, status: i64, fault: Option<sched::UserFault>) {
-    let Some(process) = PROCESSES.lock().remove(&thread.0) else {
+    // The thread leaves its process before it leaves the process table:
+    // the other way round, a process whose last thread was going was for
+    // a moment in neither, and kill(2) of it was ESRCH (found by the
+    // stress test, ADR 0038). This way it is always in the table, in its
+    // parent's list of zombies (no threads left), or reaped.
+    let Some(process) = PROCESSES.lock().get(&thread.0).cloned() else {
         return;
     };
     crate::futex::forget(thread);
@@ -488,9 +1060,15 @@ pub fn on_thread_exit(thread: ThreadId, status: i64, fault: Option<sched::UserFa
             p.killed_by.get_or_insert(((status - 128) & 0x7f) as i32);
         }
         let info = p.threads.remove(&thread.0);
+        if let Some(info) = &info
+            && info.tid == p.pid()
+        {
+            p.exit_comm = info.comm.clone();
+        }
         let others: Vec<u64> = p.threads.keys().copied().collect();
         (info, others, p.space.clone())
     };
+    PROCESSES.lock().remove(&thread.0);
     if let (Some(info), Some(space)) = (&info, &space)
         && info.clear_child_tid != 0
         && !others.is_empty()
@@ -508,7 +1086,9 @@ pub fn on_thread_exit(thread: ThreadId, status: i64, fault: Option<sched::UserFa
         }
         return;
     }
-    let (handles, space, children, parent, code, signal) = {
+    // A vfork child no longer uses its parent's memory (`mm_release`).
+    release_vfork(&process);
+    let (handles, space, children, parent, code, signal, owner) = {
         let mut p = process.lock();
         (
             core::mem::replace(&mut p.handles, HandleTable::new(0)),
@@ -517,21 +1097,72 @@ pub fn on_thread_exit(thread: ThreadId, status: i64, fault: Option<sched::UserFa
             p.parent.clone(),
             p.group_exit.unwrap_or(status),
             p.killed_by,
+            p.lock_owner,
         )
     };
+    let live_children: Vec<Arc<IrqMutex<Process>>> = children
+        .iter()
+        .filter(|c| c.status.is_none())
+        .map(|c| c.process.clone())
+        .collect();
     drop((handles, space, children));
+    // disassociate_ctty(1): a session leader's terminal is hung up.
+    crate::tty::on_exit(&process);
+    // Its record locks go with it.
+    crate::fscalls::release_locks(owner, None);
+    let parent = parent.as_ref().and_then(Weak::upgrade);
+    // kill_orphaned_pgrp: groups this exit orphans get SIGHUP and SIGCONT
+    // if they have stopped members.
+    crate::jobs::orphan_at_exit(&process, parent.as_ref(), &live_children);
+    drop(live_children);
     let wait_status = match signal {
         Some(signal) => signal & 0x7f,
         None => ((code & 0xff) << 8) as i32,
     };
-    if let Some(parent) = parent.as_ref().and_then(Weak::upgrade) {
-        let mut parent = parent.lock();
-        if let Some(child) = parent
-            .children
-            .iter_mut()
-            .find(|c| Arc::ptr_eq(&c.process, &process))
-        {
-            child.status = Some(wait_status);
+    {
+        let mut q = process.lock();
+        q.exit_status = Some(wait_status);
+        // A compartment's PID 1 started by the native interface has no
+        // parent: its status is kept for `compartment_wait` (ADR 0040).
+        if q.parent.is_none() && q.pid() == 1 {
+            q.member.compartment().set_lead_status(wait_status);
+        }
+    }
+    if let Some(parent) = parent {
+        // do_notify_parent: SIGCHLD (CLD_KILLED with the signal, or
+        // CLD_EXITED with the code) unless the parent ignores it; a parent
+        // that ignores SIGCHLD or set SA_NOCLDWAIT does not keep the
+        // zombie (autoreap).
+        let (code, status) = match signal {
+            Some(s) => (keel_core::signal::CLD_KILLED, s),
+            None => (keel_core::signal::CLD_EXITED, (code & 0xff) as i32),
+        };
+        let pid = process.lock().pid();
+        let (send, reaped) = {
+            let mut q = parent.lock();
+            let action = q.signals.action(keel_core::signal::SIGCHLD);
+            let ignore = action.is_some_and(|a| a.handler == keel_core::signal::SIG_IGN);
+            let nowait = action.is_some_and(|a| a.flags & keel_core::signal::SA_NOCLDWAIT != 0);
+            let index = q
+                .children
+                .iter()
+                .position(|c| Arc::ptr_eq(&c.process, &process));
+            let reaped = match index {
+                Some(i) if ignore || nowait => Some(q.children.remove(i)),
+                Some(i) => {
+                    q.children[i].status = Some(wait_status);
+                    None
+                }
+                None => None,
+            };
+            (!ignore, reaped)
+        };
+        drop(reaped);
+        if send {
+            crate::signal::send_to_process(
+                &parent,
+                keel_core::signal::SigInfo::child(code, pid, status),
+            );
         }
     }
     CHILD_EXITS.wake_all();
@@ -561,26 +1192,42 @@ pub fn end_other_threads(p: &Arc<IrqMutex<Process>>) {
     }
 }
 
-/// What wait4 is waiting for: a child with this PID, or any child.
+/// What wait4 is waiting for: a child with this PID, any child, or a
+/// child in this process group (its group when wait4 looks).
 #[derive(Clone, Copy, Debug)]
 pub enum WaitFor {
     Any,
     Pid(u32),
+    Group(u32),
 }
 
-/// wait4's core: reaps an exited child matching `which` and returns its
-/// PID and wait status. ECHILD if no child matches; `Ok(None)` if one
-/// matches but none has exited and `block` is false (WNOHANG); otherwise
-/// blocks until one exits. Reaping drops the zombie, giving its
+/// What wait4 reports besides exits: WUNTRACED (a child's stop, once)
+/// and WCONTINUED (its continuing, once).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WaitAlso {
+    pub stopped: bool,
+    pub continued: bool,
+}
+
+/// wait4's core (`wait_consider_task`): the first child matching `which`
+/// with something to report, in the order they were made: an exit reaps
+/// it; with `also`, a stop it has not reported (status `sig << 8 | 0x7f`)
+/// or its continuing (0xffff). Returns its PID and wait status. ECHILD if
+/// no child matches; `Ok(None)` if one matches but has nothing to report
+/// and `block` is false (WNOHANG); otherwise blocks (a signal:
+/// ERESTARTSYS, as `do_wait`). Reaping drops the zombie, giving its
 /// compartment slot back.
 pub fn wait(
     p: &Arc<IrqMutex<Process>>,
     which: WaitFor,
+    also: WaitAlso,
     block: bool,
 ) -> Result<Option<(u32, i32)>, Errno> {
+    // The parent is locked while this runs; a child is another process.
     let matches = move |c: &Child| match which {
         WaitFor::Any => true,
         WaitFor::Pid(pid) => c.pid == pid,
+        WaitFor::Group(pgid) => c.process.lock().pgid == pgid,
     };
     let mut result = Ok(None);
     let mut try_reap = || {
@@ -589,25 +1236,64 @@ pub fn wait(
             result = Err(Errno::ECHILD);
             return true;
         }
-        let Some(index) = process
-            .children
-            .iter()
-            .position(|c| matches(c) && c.status.is_some())
-        else {
-            return false;
-        };
-        let child = process.children.remove(index);
-        result = Ok(child.status.map(|status| (child.pid, status)));
-        drop(process);
-        drop(child);
-        true
+        for index in 0..process.children.len() {
+            let c = &process.children[index];
+            if !matches(c) {
+                continue;
+            }
+            if c.status.is_some() {
+                let child = process.children.remove(index);
+                result = Ok(child.status.map(|status| (child.pid, status)));
+                drop(process);
+                drop(child);
+                return true;
+            }
+            let mut q = c.process.lock();
+            if also.stopped
+                && q.stopped
+                && let Some(signal) = q.stop_report.take()
+            {
+                result = Ok(Some((c.pid, (signal << 8) | 0x7f)));
+                return true;
+            }
+            if also.continued && q.continue_report {
+                q.continue_report = false;
+                result = Ok(Some((c.pid, 0xffff)));
+                return true;
+            }
+        }
+        false
     };
     if block {
-        CHILD_EXITS.wait_until(&mut try_reap);
+        if !CHILD_EXITS.wait_until(&mut try_reap) {
+            // wait(2): "EINTR: WNOHANG was not set and an unblocked
+            // signal or a SIGCHLD was caught"; restarted if no handler
+            // runs or it has SA_RESTART.
+            return Err(Errno::ERESTARTSYS);
+        }
     } else {
         try_reap();
     }
     result
+}
+
+/// Waits until `compartment` has no process left (ADR 0040). A
+/// process's slot is given back when its last reference goes, which can
+/// be after the exit that wakes this queue, or when a parent reaps a
+/// zombie, which wakes nothing: so the condition is looked at again every
+/// 50 ms as well. False if a signal or an exit request ended the wait.
+pub fn wait_until_empty(compartment: &Arc<Compartment>) -> bool {
+    loop {
+        let deadline = keel_hal::time::monotonic_nanos() + 50_000_000;
+        let waited =
+            CHILD_EXITS.wait_until_deadline(|| compartment.processes() == 0, Some(deadline));
+        if compartment.processes() == 0 {
+            return true;
+        }
+        if waited == sched::Waited::Interrupted {
+            return false;
+        }
+    }
 }
 
 /// Number of live processes (tests).

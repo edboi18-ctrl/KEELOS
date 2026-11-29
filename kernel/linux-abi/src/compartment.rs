@@ -28,12 +28,27 @@ pub fn system() -> Arc<Compartment> {
 /// from the filesystem root) as `/`. ENOTDIR if it is not a directory;
 /// EAGAIN once compartment IDs are used up.
 pub fn create(root: &[u8], limits: Limits) -> Result<Arc<Compartment>, Errno> {
-    let root = crate::fs::lookup(root)?;
+    create_at(crate::fs::lookup(root)?, limits)
+}
+
+/// As [`create`], with the root a directory node (the native interface
+/// passes a directory handle's, ADR 0040).
+pub fn create_at(root: keel_core::vfs::Ino, limits: Limits) -> Result<Arc<Compartment>, Errno> {
     if crate::fs::with(|fs| fs.kind(root))? != Kind::Directory {
         return Err(Errno::ENOTDIR);
     }
+    // What ended compartments' sockets still hold goes first (ADR 0048).
+    crate::socket::purge_ended();
     let id = NEXT_ID
         .try_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
         .map_err(|_| Errno::EAGAIN)?;
+    // SR-11 (ADR 0045): every creation is in the audit log, with who made
+    // it: the calling process, or the kernel for its own tests.
+    crate::audit::record(keel_core::audit::Event::Created {
+        compartment: id,
+        by: crate::audit::actor(crate::process::current().as_ref()),
+        profile: limits.profile.name,
+        processes: limits.processes,
+    });
     Ok(Arc::new(Compartment::new(id, root, limits)))
 }
