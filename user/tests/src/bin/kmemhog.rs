@@ -9,7 +9,12 @@
 //!   time (each a queued part) or 4096 at a time;
 //! - `pipe`: pipes, written full;
 //! - `dgram`: datagram socket pairs, each queued full;
-//! - `epoll`: epoll registrations, of pipes it makes for them.
+//! - `epoll`: epoll registrations, of pipes it makes for them;
+//! - `maps`: single-page mappings, alternately readable and not, so no two
+//!   merge, each a VMA of its own;
+//! - `procs`: forked processes, each sleeping;
+//! - `threads`: threads that spin;
+//! - `pty`: pty pairs, opened from `/dev/ptmx`.
 //!
 //! Then it leaves a ring behind: a socket sent over itself and closed,
 //! which nothing but the kernel's purge of ended compartments can free.
@@ -89,6 +94,31 @@ fn child(mode: &[u8], index: u8) -> ! {
         b"stream4k" => exhaust(|| socketpair(SOCK_STREAM), |sv| fill(sv[0], &PAGE)),
         b"pipe" => exhaust(pipe, |p| fill(p[1], &PAGE)),
         b"dgram" => exhaust(|| socketpair(SOCK_DGRAM), |sv| fill(sv[0], &PAGE[..100])),
+        b"maps" => {
+            let mut i = 0u64;
+            loop {
+                let prot = if i.is_multiple_of(2) {
+                    sys::PROT_READ
+                } else {
+                    0
+                };
+                if sys::mmap_keep(0, 4096, prot) < 0 {
+                    break;
+                }
+                i += 1;
+            }
+        }
+        b"procs" => loop {
+            let pid = sys::fork();
+            if pid == 0 {
+                sleep_forever();
+            }
+            if pid < 0 {
+                break;
+            }
+        },
+        b"threads" => while sys::spawn_spinning_thread() > 0 {},
+        b"pty" => while sys::openat(AT_FDCWD, c"/dev/ptmx", sys::O_RDWR, 0) >= 0 {},
         _ => {
             // Epoll: 500 pipes (1000 descriptors) registered in as many
             // instances as it can make.

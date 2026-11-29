@@ -66,9 +66,16 @@ ring. Each mode must:
 - leave another program able to run;
 - after the kill and the purge, give back every charge and frame.
 
-Still uncharged, and bounded by other limits (ADR 0048, "Not yet
-covered"): mappings, threads' kernel stacks, process structures,
-terminal buffers.
+Part 2 charged what other limits bounded but the memory limit did not:
+- VMAs, three times their tree entry, before each change;
+- each thread's kernel stack and FPU page;
+- each process's structure and descriptor table;
+- pty pairs.
+
+Four more modes (`maps`, `procs`, `threads`, `pty`) test them, and four
+more mutations are caught. Left (ADR 0048, "Not yet covered"): PTY_MAX,
+64 pairs, is system-wide, so a compartment granted /dev/ptmx can take
+them all.
 
 ### F-0014: SIGKILL did not end a process waiting with no timeout
 

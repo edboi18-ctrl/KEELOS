@@ -280,6 +280,39 @@ struct Inner {
     /// protection maps the frame back.
     parked: BTreeMap<u64, Frame>,
     account: Account,
+    /// Frames charged for the layout's VMAs (ADR 0048), part of
+    /// `account`.
+    vma_frames: usize,
+}
+
+/// What one VMA takes on the kernel heap: the mapping and its share of the
+/// tree's nodes (a B-tree node holds up to 11 and is at least half full),
+/// with the allocator's slack. Twice the entry was measured too low (a
+/// space of single-page mappings cost the system 1.3 times its charge);
+/// three times covers it.
+/// Charged to the space's compartment with its pages (ADR 0048): F-0011
+/// capped the count at 65,530 a space, but that alone let a compartment
+/// hold that many in each of its processes, whatever its memory limit.
+const VMA_BYTES: usize = 3 * core::mem::size_of::<(u64, vm::Vma)>();
+
+impl Inner {
+    /// Charges the frames for the layout's VMAs and `extra` more (an
+    /// operation about to split one), or gives back those no longer
+    /// needed. False, changing nothing, if more do not fit.
+    fn settle_vmas(&mut self, extra: usize) -> bool {
+        let want = (self.layout.count() + extra)
+            .saturating_mul(VMA_BYTES)
+            .div_ceil(PAGE as usize);
+        if want > self.vma_frames {
+            if !self.account.charge(want - self.vma_frames) {
+                return false;
+            }
+        } else {
+            self.account.uncharge(self.vma_frames - want);
+        }
+        self.vma_frames = want;
+        true
+    }
 }
 
 /// One user address space, as two top-level tables:
@@ -340,6 +373,7 @@ impl AddressSpace {
                     frames: 0,
                     budget: None,
                 },
+                vma_frames: 0,
             }),
         }))
     }
@@ -435,7 +469,13 @@ impl AddressSpace {
         backing: Option<Backing>,
     ) -> Result<u64, AsError> {
         let mut inner = self.inner.lock();
-        let (start, replaced) = inner.layout.map_backed(placement, length, prot, backing)?;
+        // A new mapping can split the one it lands in: room for two more.
+        if !inner.settle_vmas(2) {
+            return Err(AsError::OutOfMemory);
+        }
+        let mapped = inner.layout.map_backed(placement, length, prot, backing);
+        inner.settle_vmas(0);
+        let (start, replaced) = mapped?;
         for (from, to) in replaced {
             self.unmap_pages(&mut inner, from, to);
         }
@@ -448,7 +488,14 @@ impl AddressSpace {
     /// Removes a range (munmap) and frees its pages.
     pub fn unmap(&self, start: u64, length: u64) -> Result<(), AsError> {
         let mut inner = self.inner.lock();
-        for (from, to) in inner.layout.unmap(start, length)? {
+        // Unmapping the middle of a mapping splits it in two (munmap(2):
+        // ENOMEM when that would pass the limit on mappings).
+        if !inner.settle_vmas(1) {
+            return Err(AsError::OutOfMemory);
+        }
+        let unmapped = inner.layout.unmap(start, length);
+        inner.settle_vmas(0);
+        for (from, to) in unmapped? {
             self.unmap_pages(&mut inner, from, to);
         }
         let changes = inner.layout.take_object_changes();
@@ -462,9 +509,15 @@ impl AddressSpace {
     pub fn protect(&self, start: u64, length: u64, prot: Prot) -> Result<(), AsError> {
         let mut inner = self.inner.lock();
         let none = prot == Prot::NONE;
+        // Protecting the middle of a mapping splits it in three.
+        if !inner.settle_vmas(2) {
+            return Err(AsError::OutOfMemory);
+        }
+        let changed = inner.layout.protect(start, length, prot);
+        inner.settle_vmas(0);
         // Only present pages and parked frames are visited, never every
         // page of the range: a range can be terabytes (a reservation).
-        for (from, to) in inner.layout.protect(start, length, prot)? {
+        for (from, to) in changed? {
             // A shared file page is writable whoever else maps it; a
             // private one only if no one else does (copy-on-write).
             let file_shared = inner
@@ -777,6 +830,11 @@ impl AddressSpace {
             child_inner.parked.insert(page, frame);
         }
         child_inner.layout = inner.layout.clone();
+        // The copy's VMAs are the child's to hold (ADR 0048).
+        if !child_inner.settle_vmas(0) {
+            child_inner.layout = Layout::new();
+            return Err(AsError::OutOfMemory);
+        }
         // The copy maps the same files.
         let objects: alloc::vec::Vec<(u64, bool)> = child_inner
             .layout

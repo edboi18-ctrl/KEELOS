@@ -1,6 +1,6 @@
 # ADR 0048: kernel memory charged to compartments
 
-Status: accepted (Phase 3 audit E1, part 1). Extends ADR 0014 (the memory
+Status: accepted (Phase 3 audit E1, parts 1 and 2). Extends ADR 0014 (the memory
 budget), ADR 0028 (descriptors in flight) and ADR 0042 (limits).
 
 ## Context
@@ -152,17 +152,73 @@ allocation fails:
   turn: the sockets used up the budget, so no pipe was ever filled. Each
   kind now has a run of its own.
 
-## Not yet covered (part 2)
+## Part 2: what is bounded by other limits
 
-Kernel memory a compartment's programs can grow that is still charged to
-no one:
-- **mappings:** up to 65,530 per address space (F-0011's cap), about
-  100 bytes each;
-- **threads:** each a kernel stack and its scheduler entry; their number
-  is bounded by the process limit;
-- **processes:** each its structures and its descriptor table;
-- **terminals:** a pty pair's buffers, 4 KiB each, a pair per two
-  descriptors.
+Part 1 left kernel memory that other limits bound (the map cap, the
+process limit, the descriptor limit, PTY_MAX) but the memory limit did
+not. A compartment with a small memory limit and a large process limit
+could still hold much more than its memory limit. Now charged too:
 
-Each is bounded by another limit (the map cap, the process limit, the
-descriptor limit), but not by the memory limit.
+| Object | Held | Where |
+| --- | --- | --- |
+| A VMA | three times its tree entry, in frames, with the space's pages | `hal::vm`, before each map, unmap and mprotect (room for the two a split adds; ENOMEM if none), settled to the real count after, and the copy's at fork |
+| A thread | `THREAD_BYTES`: its 64 KiB kernel stack and a page for its FPU state and scheduler entry | spawn, fork and clone; held in its thread record until it exits |
+| A process | its structure and the largest descriptor table its limit allows | spawn and fork; held in the process record until it is reaped |
+| A pty pair | `PTY_BYTES`: both sides' flip, read and echo buffers at their caps, and the pair | the compartment that opens /dev/ptmx |
+
+- **VMAs:** twice the entry was measured too low. A space of single-page
+  mappings cost the system 1.3 times its charge. Three times covers it
+  (1,994 frames lost against 2,048 charged).
+- **Descriptor tables** are charged at their limit up front, so opening a
+  descriptor never fails for memory.
+- **Refusals:** fork, clone and spawn are ENOMEM (fork(2): "failed to
+  allocate the necessary kernel structures because memory is tight").
+  mmap, munmap and mprotect are ENOMEM, as at the map count limit.
+
+### keel-rt: a thread that spins
+
+`sys::spawn_spinning_thread` makes a thread with clone that runs only
+`pause; jmp` for ever, never Rust code, so the test can make threads
+without a thread library. Its assembly and reasoning are in
+`user/keel-rt/src/sys.rs`:
+- the system-call convention, and clone's x86-64 argument order (Linux
+  v6.12 `kernel/fork.c`, no CLONE_BACKWARDS);
+- a new stack pointer of 0 keeps the caller's, which the child never
+  touches;
+- the flags, from `include/uapi/linux/sched.h`.
+
+### Evidence, part 2
+
+`compartment.kernel_memory` gained four modes, each in its own 8 MiB
+compartment (with a process limit of 1024, so that memory, not the count,
+stops `procs` and `threads`):
+
+| Mode | Fills | Budget used | Frames the system lost |
+| --- | --- | --- | --- |
+| `maps` | single-page mappings, alternately readable and not | 2048 | 1994 |
+| `procs` | forked processes | 2015 | 1789 |
+| `threads` | spinning threads | 2041 | 2006 |
+| `pty` | pty pairs | 1063 (PTY_MAX, 64, stops it first) | 170 |
+
+Mutations, each caught by its mode:
+
+| Mutation | Caught by |
+| --- | --- |
+| a clone's thread not charged | `threads`: 17,506 frames lost |
+| a new process's structure and first thread not charged | `procs`: 5,197 frames lost |
+| VMAs not charged | `maps`: 11,056 frames lost |
+| pty pairs not charged | `pty`: the budget not filled (188 frames used) |
+
+## Not yet covered
+
+- **PTY_MAX is system-wide.** There are 64 pty pairs in all. A
+  compartment granted /dev/ptmx can open them all within a 4 MiB charge,
+  leaving none for other compartments. Linux has a system-wide limit as
+  well (`/proc/sys/kernel/pty/max`), with a reserve for the first devpts
+  instance. A per-compartment share is the fix to make when ptys are
+  granted widely; keel-launch grants /dev/ptmx only to a manifest that
+  asks for it.
+- **The estimates** (768 a queued part, 512 a registration, three times
+  a VMA's entry, a page beside each kernel stack) are checked by the
+  test's measurement, not derived from the allocator. A change of
+  allocator or of these structures should be measured again.

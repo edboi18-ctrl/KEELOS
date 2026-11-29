@@ -2410,7 +2410,9 @@ fn phase3_kernel_memory(t: &mut Runner) {
     const PROGRAM: &[u8] = b"/test/kmemhog";
     const LIMIT: usize = 2048;
     const MARGIN: i64 = 2048;
-    const MODES: [&str; 5] = ["stream1", "stream4k", "pipe", "dgram", "epoll"];
+    const MODES: [&str; 9] = [
+        "stream1", "stream4k", "pipe", "dgram", "epoll", "maps", "procs", "threads", "pty",
+    ];
     let Ok(file) = fs::read_file(PROGRAM) else {
         t.check("compartment.kernel_memory", false, "reading kmemhog");
         return;
@@ -2421,10 +2423,16 @@ fn phase3_kernel_memory(t: &mut Runner) {
         root.extend_from_slice(mode.as_bytes());
         let made = fs::with(|f| {
             let comp = f.lookup(keel_core::vfs::ROOT, keel_core::vfs::ROOT, b"/comp")?;
-            f.create_dir(comp, &root[6..], 0o755)
+            let dir = f.create_dir(comp, &root[6..], 0o755)?;
+            // `pty` opens /dev/ptmx, granted as keel-launch grants it.
+            let dev = f.create_dir(dir, b"dev", 0o755)?;
+            f.create_device(dev, b"ptmx", keel_core::vfs::Device::Ptmx)?;
+            f.create_dir(dev, b"pts", 0o755)
         });
+        // Enough processes that the memory limit, not this, stops `procs`
+        // and `threads`.
         let limits = keel_core::compartment::Limits {
-            processes: 16,
+            processes: 1024,
             memory_frames: LIMIT,
             ..keel_core::compartment::Limits::UNLIMITED
         };
@@ -2469,9 +2477,10 @@ fn phase3_kernel_memory(t: &mut Runner) {
             "  kernel memory, {mode}: full {full}; budget {used} of {LIMIT} frames, {kernel} bytes of kernel memory; {lost} frames lost to the system; other program {other:?}; {} processes left; after {after:?}; frames outside the heap {back:+}",
             c.processes()
         );
+        // The budget was filled at least a quarter (the pty pairs stop at
+        // the system's PTY_MAX first), and within its limit.
         let ok = full
-            && used <= LIMIT
-            && kernel > 1 << 20
+            && (LIMIT / 4..=LIMIT).contains(&used)
             && lost <= LIMIT as i64 + MARGIN
             && other == Some((0, None))
             && c.processes() == 0

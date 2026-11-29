@@ -428,6 +428,60 @@ pub fn clone_refused(flags: u64) -> i64 {
     call6(nr::CLONE, [flags, 0, 0, 0, 0, 0])
 }
 
+/// Starts a thread in this process that does nothing but spin, for tests
+/// of what threads cost (ADR 0048). It shares this process's memory but
+/// never runs Rust code and never touches memory, so it cannot disturb
+/// anything; it ends with the process (SIGKILL ends every thread). The new
+/// thread's TID, or -errno.
+pub fn spawn_spinning_thread() -> i64 {
+    // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
+    // CLONE_SYSVSEM (Linux v6.12 `include/uapi/linux/sched.h`): a thread,
+    // as musl's pthread_create makes, less the TLS and TID options.
+    const FLAGS: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000 | 0x4_0000;
+    let ret: i64;
+    // Reasoning:
+    // - The x86-64 system-call convention: RAX holds the number (clone is
+    //   56, `arch/x86/entry/syscalls/syscall_64.tbl`) and the arguments go
+    //   in RDI, RSI, RDX, R10, R8, R9; `syscall` overwrites RCX and R11
+    //   (`arch/x86/entry/entry_64.S`).
+    // - clone's arguments on x86-64, which sets no CLONE_BACKWARDS option
+    //   (`kernel/fork.c`): flags, newsp, parent_tid, child_tid, tls. Here:
+    //   the flags, a new stack pointer of 0 (the child never uses its
+    //   stack: Linux and Keel then keep the caller's RSP, which the child
+    //   does not touch), and no TID pointers or TLS.
+    // - Both threads return from the same `syscall`: the child with RAX 0,
+    //   the parent with the child's TID (or -errno). `test rax, rax` and
+    //   `jnz 3f` send the parent past the loop; the child falls into
+    //   `pause` (a spin-loop hint, allowed in user mode: Intel SDM Vol. 2B,
+    //   "PAUSE") and `jmp 2b` for ever, reading and writing no memory.
+    // SAFETY: the child thread executes only the three instructions of the
+    // loop: it never returns into Rust, uses no stack and touches no
+    // memory, so sharing this process's memory cannot break any Rust
+    // invariant. The parent continues as after any system call, with RCX
+    // and R11 declared clobbered; no argument is a pointer.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            "test rax, rax",
+            "jnz 3f",
+            "2:",
+            "pause",
+            "jmp 2b",
+            "3:",
+            inlateout("rax") 56i64 => ret,
+            in("rdi") FLAGS,
+            in("rsi") 0u64,
+            in("rdx") 0u64,
+            in("r10") 0u64,
+            in("r8") 0u64,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack)
+        );
+    }
+    ret
+}
+
 /// The never-implemented calls (spec section 7; keel_core::profile::NEVER),
 /// x86-64 numbers from Linux v6.12 `syscall_64.tbl`.
 pub const NEVER_IMPLEMENTED: &[u64] = &[

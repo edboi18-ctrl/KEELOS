@@ -119,6 +119,9 @@ pub struct Process {
     /// Its compartment and its PID there. Dropping the process gives the
     /// compartment's process slot back.
     pub member: Member,
+    /// Its own memory on that compartment: this structure and the largest
+    /// descriptor table its limit allows (ADR 0048).
+    _held: keel_core::compartment::Held,
     /// The address space; `None` once the process has exited (a zombie
     /// keeps only what its parent's wait4 needs).
     pub space: Option<Arc<AddressSpace>>,
@@ -226,6 +229,9 @@ pub struct ThreadInfo {
     /// against the process limit, as Linux counts them against
     /// RLIMIT_NPROC). The first thread uses the process's own.
     _slot: Option<Member>,
+    /// Its kernel stack, FPU state and scheduler entry, charged to its
+    /// compartment (ADR 0048) until it exits.
+    _kernel: keel_core::compartment::Held,
     /// set_tid_address(2) and CLONE_CHILD_CLEARTID: at exit, 0 is written
     /// there and one waiter woken (Linux's mm_release, `kernel/fork.c`).
     pub clear_child_tid: u64,
@@ -259,11 +265,44 @@ pub struct Trap {
     pub cr2: u64,
 }
 
+use keel_core::compartment::Held;
+
+/// What a thread takes in the kernel besides its process: its 64 KiB
+/// kernel stack and a page for its FPU state (XSAVE area) and scheduler
+/// entry, charged to its compartment (ADR 0048). Threads are bounded by
+/// the process limit too, but that alone let a compartment with a small
+/// memory limit hold its process limit times 68 KiB.
+pub const THREAD_BYTES: usize = keel_hal::sched::STACK_PAGES as usize * 4096 + 4096;
+
+/// What a process takes in the kernel besides its threads and address
+/// space: its structure and the largest descriptor table `handles`
+/// allows, charged to its compartment (ADR 0048). The table is charged at
+/// its limit, not as it grows, so a descriptor never fails for memory.
+pub fn process_bytes(handles: usize) -> usize {
+    core::mem::size_of::<Process>()
+        + handles.min(HANDLE_LIMIT) * core::mem::size_of::<Option<Handle<Object>>>()
+        + 1024
+}
+
+/// The charges a new process takes from `compartment`: its own and its
+/// first thread's. ENOMEM if they do not fit (fork(2): "ENOMEM fork()
+/// failed to allocate the necessary kernel structures because memory is
+/// tight").
+fn process_charges(compartment: &Arc<Compartment>) -> Result<(Held, Held), Errno> {
+    let memory = compartment.kernel_memory();
+    let process = memory
+        .hold(process_bytes(compartment.limits().handles))
+        .ok_or(Errno::ENOMEM)?;
+    let thread = memory.hold(THREAD_BYTES).ok_or(Errno::ENOMEM)?;
+    Ok((process, thread))
+}
+
 impl ThreadInfo {
-    fn first(tid: u32, signals: ThreadSignals, comm: Vec<u8>) -> ThreadInfo {
+    fn first(tid: u32, signals: ThreadSignals, comm: Vec<u8>, kernel: Held) -> ThreadInfo {
         ThreadInfo {
             tid,
             _slot: None,
+            _kernel: kernel,
             clear_child_tid: 0,
             signals,
             trap: Trap::default(),
@@ -461,6 +500,7 @@ pub fn spawn_in_handles(
     // table, limit and all.
     handles.lower_limit(compartment.limits().handles)?;
     let member = compartment.admit()?;
+    let (held, kernel) = process_charges(compartment)?;
     loaded
         .space
         .attach_budget(compartment.memory().clone())
@@ -470,6 +510,7 @@ pub fn spawn_in_handles(
     let root = compartment.root();
     let process = Process {
         member,
+        _held: held,
         space: Some(loaded.space.clone()),
         handles,
         brk_start: loaded.brk_start,
@@ -516,7 +557,7 @@ pub fn spawn_in_handles(
     let mut process = process;
     process.threads.insert(
         thread.0,
-        ThreadInfo::first(pid, ThreadSignals::new(), comm_of(&loaded.path)),
+        ThreadInfo::first(pid, ThreadSignals::new(), comm_of(&loaded.path), kernel),
     );
     processes.insert(thread.0, Arc::new(IrqMutex::new(process)));
     Ok(Spawned { pid, thread })
@@ -619,6 +660,7 @@ fn fork_with(p: &Arc<IrqMutex<Process>>, frame: &TrapFrame, mode: Vfork) -> Resu
         )
     };
     let member = compartment.admit()?;
+    let (held, kernel) = process_charges(&compartment)?;
     let child_space = if mode == Vfork::Share {
         // The same address space, already charged to the compartment.
         space
@@ -632,6 +674,7 @@ fn fork_with(p: &Arc<IrqMutex<Process>>, frame: &TrapFrame, mode: Vfork) -> Resu
     let pid = member.pid();
     let child = Arc::new(IrqMutex::new(Process {
         member,
+        _held: held,
         space: Some(child_space.clone()),
         handles,
         brk_start,
@@ -672,10 +715,10 @@ fn fork_with(p: &Arc<IrqMutex<Process>>, frame: &TrapFrame, mode: Vfork) -> Resu
     let mut processes = PROCESSES.lock();
     let thread =
         sched::spawn_user_copy("fork", child_space, registers, None).map_err(|_| Errno::ENOMEM)?;
-    child
-        .lock()
-        .threads
-        .insert(thread.0, ThreadInfo::first(pid, thread_signals, comm));
+    child.lock().threads.insert(
+        thread.0,
+        ThreadInfo::first(pid, thread_signals, comm, kernel),
+    );
     processes.insert(thread.0, child.clone());
     // A SIGKILL to the parent while the child was made (its sender's list
     // of processes may predate the child) takes the child too, as Linux's
@@ -768,6 +811,10 @@ pub fn clone_thread(
         )
     };
     let member = compartment.admit()?;
+    let kernel = compartment
+        .kernel_memory()
+        .hold(THREAD_BYTES)
+        .ok_or(Errno::ENOMEM)?;
     let tid = member.pid();
     for (flag, address) in [
         (CLONE_PARENT_SETTID, parent_tid),
@@ -796,6 +843,7 @@ pub fn clone_thread(
         ThreadInfo {
             tid,
             _slot: Some(member),
+            _kernel: kernel,
             clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
                 child_tid
             } else {

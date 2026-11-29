@@ -212,7 +212,18 @@ pub struct PtyLine {
     dir: IrqMutex<Option<Ino>>,
     /// The slave's session and foreground group (ADR 0030).
     job: IrqMutex<Option<Job>>,
+    /// Its memory on the compartment that opened /dev/ptmx (ADR 0048).
+    _held: keel_core::compartment::Held,
 }
+
+/// What a pty pair takes on the kernel heap, at most: each side's flip
+/// buffer, line-discipline read buffer (16 bits a byte) and echo buffer,
+/// and the pair itself. Charged to the compartment that opens /dev/ptmx
+/// (ADR 0048), so that the system's [`PTY_MAX`] pairs cannot all go to
+/// one compartment with a small memory limit.
+const PTY_BYTES: usize = 2
+    * (keel_core::tty::PTY_FLIP_LIMIT + 3 * 2 * keel_core::tty::N_TTY_BUF_SIZE)
+    + core::mem::size_of::<PtyLine>();
 
 /// Index -> pair; an index is free again once its pair is gone
 /// (`devpts_kill_index` when the last end closes).
@@ -300,6 +311,10 @@ pub fn open(device: Device, flags: u64) -> Result<Option<Arc<TtyOpen>>, Errno> {
 }
 
 fn new_pty() -> Result<Arc<PtyLine>, Errno> {
+    let held = match caller() {
+        Some(p) => crate::process::kernel_hold(&p, PTY_BYTES)?,
+        None => keel_core::compartment::Held::none(),
+    };
     let line = {
         let mut ptys = PTYS.lock();
         // devpts_new_index: the lowest free index.
@@ -317,6 +332,7 @@ fn new_pty() -> Result<Arc<PtyLine>, Errno> {
             node: IrqMutex::new(None),
             dir: IrqMutex::new(None),
             job: IrqMutex::new(None),
+            _held: held,
         });
         ptys[index] = Arc::downgrade(&line);
         line
