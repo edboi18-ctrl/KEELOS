@@ -1489,8 +1489,16 @@ fn fuzz_session(
         // and nothing outside its compartment may have changed.
         kill_compartment(&compartment);
         let killed = time::monotonic_nanos();
+        // Empty means no process and nothing charged. The two do not reach
+        // 0 together: a process leaves the count in its exit hook, while
+        // its last thread still runs on its address space, which goes, and
+        // its pages' charge with it, only once that thread has switched away
+        // and been reaped. A run that filled its memory and ended just
+        // before this check was once seen mid-way (CI security run
+        // 46432650622, shard 4: 0 processes and 65461 frames, all of them
+        // back moments later). A real leak still fails at the limit.
         let emptied = loop {
-            if compartment.processes() == 0 {
+            if compartment.processes() == 0 && compartment.memory().used() == 0 {
                 break true;
             }
             if time::monotonic_nanos() - killed > FUZZ_RUN_LIMIT_MS * 1_000_000 {

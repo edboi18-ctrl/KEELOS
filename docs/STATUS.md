@@ -340,6 +340,10 @@ yet clear:
   `compartment.private_tree_quota` covers it.
 - H3 (F-0025, fixed): at most 4,096 record locks a file, ENOLCK beyond,
   so a lock change's interrupts-off time is bounded.
+- The nightly security run on `main` (46432650622) failed one fuzzing
+  shard on a race in the fuzzer's own check, not a leak: it read a run's
+  memory charge after its last process had left the count but before its
+  address space was reaped. The fuzzer now waits for both (ADR 0047).
 
 Found on the way, both fixed:
 - **Timed sleeps woke up to 10 ms late.** `schedule()` recomputed the
