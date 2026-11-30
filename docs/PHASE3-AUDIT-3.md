@@ -40,9 +40,20 @@ This file is a work list in the same form as the earlier audits.
 - `cargo xtask audit --offline`: passed.
 - `cargo xtask test --timeout 2400`: phases 0, 1 (every scenario) and 2
   passed. Phase 3 main: 63/63.
-- Phase 3's scenarios (busybox_testsuite, conformance), its release
-  checks and the escape boot were still running when this file was first
-  committed. Their results are added in the next commit.
+- Phase 3's scenarios, in the same run:
+  - busybox_testsuite passed. BusyBox 1.37.0's suite: 896 pass, 27 fail,
+    12 skipped, 1 untested, in 1476 s. Every test that
+    `fixtures/busybox/keel-expected.txt` lists passed; the counts are the
+    same as in the earlier passes.
+  - conformance passed: all 42 programs match Linux.
+  - The release checks passed (`sr21.release_kernel`,
+    `sr21.release_ignores_options`).
+- `--phase 3 --scenario escape`: 9/9, `compartment.kernel_memory`
+  included.
+- xtask still prints "phase in progress; acceptance not yet complete"
+  for phase 3, as in the earlier passes: its phase table has
+  `complete: false` (`xtask/src/qemu.rs:74`). Setting it is the owner's
+  step once the phase is accepted.
 - Probes for H1 and H2 in a scratch worktree. Nothing in the repository
   was changed. Their code is at the end of this file.
 
