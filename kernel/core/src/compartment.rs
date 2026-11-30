@@ -297,6 +297,66 @@ pub struct Compartment {
     denied: AtomicU64,
     /// The rate limit on its denial records in the audit log (ADR 0045).
     audit_limit: crate::audit::Limiter,
+    /// Its tmpfs quota's share of the tmpfs every compartment shares,
+    /// reserved while it lives ([`TmpfsShares`], Phase 3 audit 2, G6).
+    _share: Option<Share>,
+}
+
+/// The tmpfs every compartment shares, as quotas reserve it (Phase 3
+/// audit 2, G6): the sum of the reserved quotas never passes these
+/// budgets, so each compartment can always use its own quota whatever
+/// the others hold, and what lies outside them (a share kept back for
+/// the system tree) stays for the system compartment. An unlimited part
+/// of a quota reserves nothing: only a factory with no tmpfs ceiling,
+/// which only the system compartment's own programs hold, can make one.
+#[derive(Debug)]
+pub struct TmpfsShares {
+    pub bytes: Budget,
+    pub nodes: Budget,
+}
+
+impl TmpfsShares {
+    pub fn new(bytes: usize, nodes: usize) -> TmpfsShares {
+        TmpfsShares {
+            bytes: Budget::new(bytes),
+            nodes: Budget::new(nodes),
+        }
+    }
+
+    /// Reserves `limits`' finite tmpfs bytes and nodes, or nothing if
+    /// either does not fit.
+    pub fn reserve(self: &Arc<Self>, limits: &Limits) -> Option<Share> {
+        let finite = |n: usize| if n == usize::MAX { 0 } else { n };
+        let (bytes, nodes) = (finite(limits.tmpfs_bytes), finite(limits.tmpfs_nodes));
+        if !self.bytes.try_charge(bytes) {
+            return None;
+        }
+        if !self.nodes.try_charge(nodes) {
+            self.bytes.uncharge(bytes);
+            return None;
+        }
+        Some(Share {
+            shares: self.clone(),
+            bytes,
+            nodes,
+        })
+    }
+}
+
+/// One compartment's reservation of the shared tmpfs, given back when it
+/// is dropped (with its compartment).
+#[derive(Debug)]
+pub struct Share {
+    shares: Arc<TmpfsShares>,
+    bytes: usize,
+    nodes: usize,
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.shares.bytes.uncharge(self.bytes);
+        self.shares.nodes.uncharge(self.nodes);
+    }
 }
 
 impl Compartment {
@@ -322,7 +382,15 @@ impl Compartment {
             lead_status: AtomicI64::new(-1),
             denied: AtomicU64::new(0),
             audit_limit: crate::audit::Limiter::new(),
+            _share: None,
         }
+    }
+
+    /// The same compartment, holding `share` of the shared tmpfs for as
+    /// long as it lives.
+    pub fn holding(mut self, share: Share) -> Compartment {
+        self._share = Some(share);
+        self
     }
 
     /// The rate limit on its denial records in the audit log (ADR 0045).
@@ -447,6 +515,33 @@ impl Drop for Member {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tmpfs_shares_are_reserved_while_a_compartment_lives() {
+        let shares = Arc::new(TmpfsShares::new(100, 10));
+        let limits = |bytes, nodes| Limits {
+            tmpfs_bytes: bytes,
+            tmpfs_nodes: nodes,
+            ..Limits::UNLIMITED
+        };
+        let a = shares.reserve(&limits(60, 4)).unwrap();
+        assert!(shares.reserve(&limits(50, 1)).is_none(), "bytes do not fit");
+        assert!(shares.reserve(&limits(10, 7)).is_none(), "nodes do not fit");
+        assert_eq!(
+            (shares.bytes.used(), shares.nodes.used()),
+            (60, 4),
+            "a refusal takes nothing"
+        );
+        // Unlimited parts reserve nothing (the system's own compartments).
+        let b = shares.reserve(&limits(usize::MAX, 6)).unwrap();
+        assert_eq!((shares.bytes.used(), shares.nodes.used()), (60, 10));
+        let c = Compartment::new(1, crate::vfs::ROOT, limits(60, 4)).holding(a);
+        drop(c);
+        assert_eq!(shares.bytes.used(), 0, "given back with its compartment");
+        drop(b);
+        assert_eq!(shares.nodes.used(), 0);
+        assert!(shares.reserve(&limits(100, 10)).is_some());
+    }
+
     use super::*;
     use crate::vfs::ROOT;
 

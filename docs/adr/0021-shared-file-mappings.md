@@ -41,6 +41,14 @@ memory.
      still bounds what it maps. The cached frames themselves are the
      file's data, bounded by its size and so by the tmpfs limits and its
      owner's quota. They are not charged a second time.
+   - **Written back when nothing maps the file** (since the second Phase
+     3 audit, G7). Once no address space maps a file, its cached pages'
+     bytes go back into the file and the frames are freed
+     (`vm::shared_write_back`, called from `fs::object_mapped` when its
+     count of mapping address spaces reaches 0). Before, the frames stayed
+     until the file shrank or went, charged to no compartment: up to the
+     file's size beside the file's own bytes. A page a new mapping holds
+     meanwhile (a reference beyond the cache's) stays, charged to it.
 2. **Coherence with read(2) and write(2).** The cached frames hold the
    file's newest bytes:
    - `read` and `pread` copy cached pages over what tmpfs returns;

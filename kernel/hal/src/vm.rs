@@ -148,11 +148,12 @@ fn report_objects(changes: alloc::vec::Vec<(u64, bool)>) {
 /// page-aligned offset). Every shared mapping of a page maps this frame,
 /// so their stores are seen by each other; the cache holds one reference
 /// to each frame, each mapping one more. Pages enter at a mapping's first
-/// fault and stay while the file has them: `shared_truncate` drops those
-/// past a new end, `shared_forget` all of a file's. They are file data,
-/// bounded by the file's size (and so by the tmpfs limits and the owner's
-/// quota); each mapping charges its address space one frame per page, as
-/// for any present page.
+/// fault and stay while the file has them and some address space maps
+/// it: `shared_truncate` drops those past a new end, `shared_forget` all
+/// of a file's, and `shared_write_back` puts them back in the file once
+/// nothing maps it (Phase 3 audit 2, G7). So each is charged: a mapping
+/// charges its address space one frame per page, as for any present
+/// page.
 ///
 /// Lock order: an address-space lock, then this one. The `FileReader` is
 /// called with neither this lock nor the filesystem's held by the caller
@@ -226,6 +227,35 @@ pub fn shared_truncate(object: u64, len: u64) {
         let at = (len % PAGE) as usize;
         let zeros = [0u8; PAGE as usize];
         let _ = memory::write_frame_at(frame, at, &zeros[at..]);
+    }
+}
+
+/// No address space maps `object` any more (Phase 3 audit 2, G7): its
+/// cached pages would otherwise stay, charged to no compartment, until
+/// the file shrinks or goes. Each page's bytes go to `write(offset,
+/// bytes)`, which puts them in the file, and then the page leaves the
+/// cache and its frame is freed, unless a mapping made meanwhile holds
+/// it (more than the cache's one reference): that mapping charges it, and
+/// it goes when that mapping does. Called with no lock held; `write` may
+/// take the filesystem's.
+pub fn shared_write_back(object: u64, mut write: impl FnMut(u64, &[u8])) {
+    let pages: alloc::vec::Vec<(u64, Frame)> = SHARED_PAGES
+        .lock()
+        .range((object, 0)..=(object, u64::MAX))
+        .map(|(&(_, offset), &frame)| (offset, frame))
+        .collect();
+    for (offset, frame) in pages {
+        let mut bytes = [0u8; PAGE as usize];
+        if memory::read_frame_at(frame, 0, &mut bytes).is_err() {
+            continue;
+        }
+        write(offset, &bytes);
+        let mut cache = SHARED_PAGES.lock();
+        if cache.get(&(object, offset)) == Some(&frame) && memory::references(frame) == 1 {
+            cache.remove(&(object, offset));
+            drop(cache);
+            let _ = memory::release(frame);
+        }
     }
 }
 

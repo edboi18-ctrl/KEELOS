@@ -324,6 +324,23 @@ limit (G1 to G3) and five smaller items. Fixed so far:
   fill the budget before the last was forked), so it no longer times
   out.
 - G8: `host.procprobe` takes program paths up to PATH_MAX.
+- G6 (F-0021, ADR 0050): compartments' tmpfs quotas are reserved from the
+  shared tmpfs, less a share for the system tree; creation is ENOSPC if
+  one does not fit.
+- G7 (F-0022): shared file pages are written back and freed once nothing
+  maps their file.
+
+Found on the way, both fixed:
+- **Timed sleeps woke up to 10 ms late.** `schedule()` recomputed the
+  next wake-up from the threads already asleep, before marking the caller
+  asleep, so the caller's own deadline was dropped and it woke at the next
+  quantum's reschedule. `sched.sleep_short`: 20 sleeps of 1 ms take at
+  most 60 ms (191 ms, the longest 10.1 ms, without the fix).
+- **`compartment.side_by_side` could fail a good run.** Each probe gave up
+  after 6000 polls for `/stop`, a budget that also spanned the other
+  probe's checks, so a slow one failed the other (2 of 6 local runs). The
+  kernel always writes `/stop`, so the probes now wait for it without a
+  deadline of their own; the boot's timeout is the backstop.
 
 ## Test results (local, QEMU 8.2.2 TCG, OVMF, Ubuntu 24.04)
 

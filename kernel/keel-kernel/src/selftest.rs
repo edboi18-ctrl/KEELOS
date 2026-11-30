@@ -807,6 +807,28 @@ pub fn phase1_sched(t: &mut Runner) {
         "sleep_ms(50) slept between 50 and 200 ms",
     );
 
+    // Short sleeps end on time: the timer ticks every millisecond, and a
+    // sleeper's deadline is the next wake-up the scheduler looks for. Its
+    // own deadline used to be dropped as it went to sleep, so it woke at
+    // the next quantum's reschedule instead, up to 10 ms late.
+    let mut worst_us = 0;
+    let start = time::monotonic_nanos();
+    for _ in 0..20 {
+        let one = time::monotonic_nanos();
+        sched::sleep_ms(1);
+        worst_us = worst_us.max((time::monotonic_nanos() - one) / 1000);
+    }
+    let total_ms = (time::monotonic_nanos() - start) / 1_000_000;
+    let ok = total_ms <= 60 && worst_us <= 5_000;
+    t.check(
+        "sched.sleep_short",
+        ok,
+        "20 sleeps of 1 ms take at most 60 ms together and 5 ms each: a sleeper's own deadline wakes it",
+    );
+    if !ok {
+        kprintln!("  short sleeps: {total_ms} ms in all, the longest {worst_us} us");
+    }
+
     let producer = sched::spawn("producer", || {
         sched::sleep_ms(10);
         READY.store(true, Ordering::Relaxed);
@@ -2140,6 +2162,7 @@ fn phase3(t: &mut Runner) {
     }
     phase3_memory_limit(t);
     phase3_tmpfs_quota(t);
+    phase3_tmpfs_shares(t);
     phase3_dynamic(t);
     phase3_file_mappings(t);
     phase3_execve(t);
@@ -2152,6 +2175,7 @@ fn phase3(t: &mut Runner) {
     phase3_acceptance2(t);
     phase3_stress_short(t);
     phase3_shared_mappings(t);
+    phase3_shared_pages_released(t);
     phase3_filesystem(t);
     phase3_descriptors(t);
     phase3_procfs(t);
@@ -3708,6 +3732,56 @@ fn phase3_shared_mappings(t: &mut Runner) {
     if !ok {
         kprintln!(
             "  sharemap: {status:?}; cached pages {cached}; left in /tmp {left}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// Phase 3 audit 2, G7: once nothing maps a file, its cached shared
+/// pages go back into it and are freed, so none is left charged to no
+/// compartment. `sharemap release` maps a kept file shared, stores into
+/// it, unmaps it and sleeps; then the cache holds none of its pages, and
+/// the file holds the stores.
+fn phase3_shared_pages_released(t: &mut Runner) {
+    use keel_linux_abi::{compartment, fs, process};
+    const PROGRAM: &[u8] = b"/test/sharemap";
+    let cached_before = keel_hal::vm::shared_pages();
+    let started = fs::read_file(PROGRAM).ok().and_then(|file| {
+        let system = compartment::system();
+        keel_linux_abi::exec::load_in(system.root(), &file, PROGRAM, &[PROGRAM, b"release"], &[])
+            .ok()
+            .and_then(|loaded| process::spawn_in(&system, "sharemap", &loaded).ok())
+    });
+    let done = started.is_some()
+        && (0..3000).any(|_| {
+            let found = fs::lookup(b"/tmp/keel-sharemap-release.done").is_ok();
+            if !found {
+                sched::sleep_ms(10);
+            }
+            found
+        });
+    let cached = keel_hal::vm::shared_pages();
+    let stored = fs::read_file(b"/tmp/keel-sharemap-release")
+        .map(|data| data.get(4100..4104) == Some(&b"back"[..]))
+        .unwrap_or(false);
+    if let Some(s) = &started {
+        let pid = s.pid;
+        process::kill_every(&compartment::system(), |p| p.pid() == pid);
+        join(s.thread);
+    }
+    let _ = fs::with(|f| {
+        let tmp = f.lookup(keel_core::vfs::ROOT, keel_core::vfs::ROOT, b"/tmp")?;
+        let _ = f.unlink(tmp, b"keel-sharemap-release.done");
+        f.unlink(tmp, b"keel-sharemap-release")
+    });
+    let ok = done && cached == cached_before && stored;
+    t.check(
+        "exec.shared_pages_released",
+        ok,
+        "once nothing maps a file, its cached MAP_SHARED pages are written back into it and freed: none is left charged to no one, and the file holds the stores",
+    );
+    if !ok {
+        kprintln!(
+            "  shared pages released: done {done}; cached {cached_before} -> {cached}; stores in the file {stored}"
         );
     }
 }
@@ -5314,6 +5388,61 @@ fn phase3_dynamic(t: &mut Runner) {
 /// quota each reach exactly their own limits, so neither's use is counted
 /// against the other, and a file the kernel placed is charged to the
 /// compartment that grows it.
+/// Phase 3 audit 2, G6: compartments' tmpfs quotas are reserved from
+/// the tmpfs they share, so together they can never fill it. Compartments
+/// with a 64 MiB quota are made until one is refused: as many fit as
+/// the 224 MiB compartments may reserve allows (less what others hold
+/// now), the next is ENOSPC, and once one ends another fits; when all
+/// have ended every reservation is back.
+fn phase3_tmpfs_shares(t: &mut Runner) {
+    use keel_linux_abi::compartment;
+    const QUOTA: usize = 64 << 20;
+    let _ = keel_linux_abi::fs::with(|f| {
+        let comp = match f.lookup(keel_core::vfs::ROOT, keel_core::vfs::ROOT, b"/comp") {
+            Ok(dir) => dir,
+            Err(_) => f.create_dir(keel_core::vfs::ROOT, b"comp", 0o755)?,
+        };
+        f.create_dir(comp, b"shares", 0o755)
+    });
+    let limits = keel_core::compartment::Limits {
+        processes: 4,
+        tmpfs_bytes: QUOTA,
+        tmpfs_nodes: 1024,
+        ..keel_core::compartment::Limits::UNLIMITED
+    };
+    let before = compartment::tmpfs_reserved();
+    let room = keel_linux_abi::fs::TMPFS_LIMIT - compartment::SYSTEM_TMPFS_BYTES - before.0;
+    let mut made = alloc::vec::Vec::new();
+    let refused = loop {
+        match compartment::create(b"/comp/shares", limits) {
+            Ok(c) => made.push(c),
+            Err(e) => break e,
+        }
+        if made.len() > 8 {
+            break keel_core::errno::Errno::EINVAL;
+        }
+    };
+    let fitted = made.len();
+    made.pop();
+    let again = compartment::create(b"/comp/shares", limits).is_ok();
+    made.clear();
+    let after = compartment::tmpfs_reserved();
+    let ok = fitted == room / QUOTA
+        && refused == keel_core::errno::Errno::ENOSPC
+        && again
+        && after == before;
+    t.check(
+        "compartment.tmpfs_shares",
+        ok,
+        "compartments' tmpfs quotas are reserved from the tmpfs they share, less a share for the system tree: 64 MiB quotas fit as many times as the room allows, the next compartment is ENOSPC, one ending makes room for another, and every reservation comes back",
+    );
+    if !ok {
+        kprintln!(
+            "  tmpfs shares: room {room}, fitted {fitted}, refused {refused:?}, again {again}, reserved {before:?} -> {after:?}"
+        );
+    }
+}
+
 fn phase3_tmpfs_quota(t: &mut Runner) {
     use keel_core::compartment::Limits;
     use keel_linux_abi::{compartment, fs};
