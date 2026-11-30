@@ -324,6 +324,11 @@ limit (G1 to G3) and five smaller items. Fixed so far:
   fill the budget before the last was forked), so it no longer times
   out.
 - G8: `host.procprobe` takes program paths up to PATH_MAX.
+- G6 (F-0021, ADR 0050): compartments' tmpfs quotas are reserved from the
+  shared tmpfs, less a share for the system tree; creation is ENOSPC if
+  one does not fit.
+- G7 (F-0022): shared file pages are written back and freed once nothing
+  maps their file.
 
 ## Test results (local, QEMU 8.2.2 TCG, OVMF, Ubuntu 24.04)
 

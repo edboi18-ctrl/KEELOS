@@ -131,7 +131,45 @@ fn now() -> keel_core::vfs::Timespec {
 /// a file pins it, and one that stops releases it, so a mapped file
 /// outlives its last name and descriptor, as Linux's `vm_file` reference
 /// keeps it.
+///
+/// When the last address space stops mapping a file, its cached shared
+/// pages are written back into it and freed (`shared_write_back`, Phase 3
+/// audit 2, G7), before the file is unpinned (which may free it).
 pub fn object_mapped(object: u64, mapped: bool) {
+    let last = {
+        let mut counts = MAPPED.lock();
+        let n = counts.entry(object).or_insert(0);
+        if mapped {
+            *n += 1;
+            false
+        } else {
+            *n = n.saturating_sub(1);
+            let last = *n == 0;
+            if last {
+                counts.remove(&object);
+            }
+            last
+        }
+    };
+    if last && let Ok(ino) = keel_core::vfs::Ino::try_from(object) {
+        keel_hal::vm::shared_write_back(object, |offset, page| {
+            let _ = with(|fs| {
+                // The bytes within the file, written only where they
+                // changed (a frozen image's file never does).
+                let size = fs.stat(ino)?.size;
+                if offset >= size {
+                    return Ok(());
+                }
+                let n = (size - offset).min(page.len() as u64) as usize;
+                let mut now = [0u8; 4096];
+                let read = fs.read(ino, offset, &mut now[..n])?;
+                if read != n || now[..n] != page[..n] {
+                    fs.write_as(ino, offset, &page[..n], None)?;
+                }
+                Ok(())
+            });
+        });
+    }
     let _ = with(|fs| {
         if mapped {
             fs.pin(object);
@@ -141,6 +179,10 @@ pub fn object_mapped(object: u64, mapped: bool) {
         Ok(())
     });
 }
+
+/// How many address spaces map each file (by `Backing::object`).
+static MAPPED: IrqMutex<alloc::collections::BTreeMap<u64, usize>> =
+    IrqMutex::new(alloc::collections::BTreeMap::new());
 
 /// Runs `f` on the filesystem. Fails with ENOENT before `init`.
 pub fn with<R>(f: impl FnOnce(&mut Fs) -> Result<R, Errno>) -> Result<R, Errno> {

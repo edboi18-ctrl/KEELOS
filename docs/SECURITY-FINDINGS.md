@@ -19,8 +19,47 @@ found on 2026-11-28 while writing the escape suite (P3-S8, ADR 0047),
 and F-0013 and F-0014 the same day by the in-compartment fuzzer's CI
 runs. F-0015 is the Phase 3 audit's finding E1 (`docs/PHASE3-AUDIT.md`).
 F-0016 was found on 2026-11-29 while designing F-0015's fix. F-0017 to
-F-0020 are the second Phase 3 audit's findings G1, G4, G2 and G3
+F-0022 are the second Phase 3 audit's findings G1, G4, G2, G3, G6 and G7
 (`docs/PHASE3-AUDIT-2.md`).
+
+### F-0022: shared file pages were charged to no one after the last unmap
+
+Found 2026-11-29 by the second Phase 3 audit (G7), by reading (low).
+
+Cause. The cache of MAP_SHARED pages (ADR 0021) kept a frame for every
+page a mapping had faulted in until the file was truncated or freed.
+While mapped, each page was charged to the mapping's address space; once
+the last mapping was gone, it was charged to no compartment, beside the
+file's own bytes, so a compartment could hold up to its tmpfs quota again
+outside its memory limit.
+
+Fix (ADR 0021, amended): when no address space maps a file any more, its
+cached pages are written back into the file and freed
+(`vm::shared_write_back`).
+
+Regression test: `exec.shared_pages_released`. `sharemap release` maps a
+kept file shared, stores into it, unmaps it and sleeps; the cache then
+holds none of its pages and the file holds the stores. Without the
+write-back, one page stays cached and the test fails.
+
+### F-0021: compartments' tmpfs quotas could overcommit the shared tmpfs
+
+Found 2026-11-29 by the second Phase 3 audit (G6), by reading (low).
+
+Cause. Every compartment's files are in one 256 MiB tmpfs. Each
+compartment's quota capped its own use, but nothing capped their sum:
+keel-init's launch ceiling allowed one compartment all 256 MiB, and four
+default (64 MiB) ones could fill it. Then every other compartment's
+writes, and the system tree's, were ENOSPC.
+
+Fix (ADR 0050): a compartment's tmpfs quota is reserved from the shared
+tmpfs when it is made, less a 32 MiB and 4,096-node share kept for the
+system tree; creation is ENOSPC if it does not fit. The launch ceiling is
+lowered to match (224 MiB, 61,440 nodes).
+
+Regression test: `compartment.tmpfs_shares`: 64 MiB quotas fit as many
+times as the room allows, then ENOSPC, then fit again once one ends.
+Host test: `tmpfs_shares_are_reserved_while_a_compartment_lives`.
 
 ### F-0020: /proc snapshots were charged to no compartment
 

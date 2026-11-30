@@ -69,7 +69,46 @@ fn write_at(path: &core::ffi::CStr, offset: u64, data: &[u8]) -> bool {
     ok
 }
 
-fn main(_startup: &Startup) -> i32 {
+/// `sharemap release` (Keel only, `exec.shared_pages_released`): maps
+/// /tmp/keel-sharemap-release shared, stores "back" at 4100, unmaps it
+/// and closes it, keeping the file; then writes
+/// /tmp/keel-sharemap-release.done and sleeps until killed. The kernel
+/// then checks that no shared page is left cached and that the file
+/// holds the stores (Phase 3 audit 2, G7).
+fn release() -> i32 {
+    let path = c"/tmp/keel-sharemap-release";
+    let fd = sys::openat(AT_FDCWD, path, O_RDWR | O_CREAT | O_EXCL, 0o600);
+    if fd < 0 || sys::ftruncate(fd as i32, (2 * PAGE) as i64) != 0 {
+        return 80;
+    }
+    let Ok(map) = Region::map_file_shared(2 * PAGE, PROT_READ | PROT_WRITE, fd as i32, 0) else {
+        return 81;
+    };
+    if map.write(PAGE + 4, b"back").is_none() || map.unmap().0 != 0 {
+        return 82;
+    }
+    sys::close(fd as i32);
+    let done = sys::openat(
+        AT_FDCWD,
+        c"/tmp/keel-sharemap-release.done",
+        O_RDWR | O_CREAT,
+        0o600,
+    );
+    if done < 0 {
+        return 83;
+    }
+    sys::close(done as i32);
+    let mut req = [0u8; 16];
+    req[..8].copy_from_slice(&86_400u64.to_le_bytes());
+    loop {
+        sys::nanosleep(&req, None);
+    }
+}
+
+fn main(startup: &Startup) -> i32 {
+    if startup.args().nth(1) == Some(b"release") {
+        return release();
+    }
     // A name of our own in /tmp: the PID's digits.
     let mut name = *b"/tmp/keel-sharemap-0000000000\0";
     let mut pid = sys::getpid() as u64;

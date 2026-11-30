@@ -111,8 +111,11 @@ const LAUNCH_CEILING: sys::Limits = sys::Limits {
     processes: 256,
     profile: sys::PROFILE_FULL,
     memory_bytes: 1 << 30,
-    tmpfs_bytes: 256 << 20,
-    tmpfs_nodes: 65536,
+    // What compartments' quotas may reserve of the shared tmpfs: its 256
+    // MiB and 65536 nodes less the system tree's share (Phase 3 audit 2,
+    // G6; `keel_linux_abi::compartment::SYSTEM_TMPFS_BYTES`).
+    tmpfs_bytes: 224 << 20,
+    tmpfs_nodes: 61440,
     handles: 1024,
 };
 /// Rights (keel_core::handle::Rights): STAT and CREATE.
