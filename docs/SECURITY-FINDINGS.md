@@ -20,8 +20,23 @@ and F-0013 and F-0014 the same day by the in-compartment fuzzer's CI
 runs. F-0015 is the Phase 3 audit's finding E1 (`docs/PHASE3-AUDIT.md`).
 F-0016 was found on 2026-11-29 while designing F-0015's fix. F-0017 to
 F-0022 are the second Phase 3 audit's findings G1, G4, G2, G3, G6 and G7
-(`docs/PHASE3-AUDIT-2.md`). F-0023 and F-0024 are the third Phase 3
-audit's H1 and H2 (`docs/PHASE3-AUDIT-3.md`).
+(`docs/PHASE3-AUDIT-2.md`). F-0023 to F-0025 are the third Phase 3
+audit's H1, H2 and H3 (`docs/PHASE3-AUDIT-3.md`).
+
+### F-0025: a record-lock change could hold interrupts off for milliseconds
+
+Found 2026-11-30 by the third Phase 3 audit (H3, low), by reading and the
+second audit's timing.
+
+Cause. Every F_SETLK rebuilds its file's list under the one lock table,
+with interrupts disabled system-wide, and a compartment's memory limit
+allows millions of records at the launch ceiling.
+
+Fix (ADR 0023, amended): at most 4,096 records a file, ENOLCK beyond,
+which bounds each call's interrupts-off time.
+
+Regression test: host test `a_file_holds_at_most_its_record_limit`;
+without the cap it fails.
 
 ### F-0024: a private root added a tmpfs quota with every launch
 

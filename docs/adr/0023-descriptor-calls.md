@@ -177,3 +177,25 @@ These are the descriptor-level calls in the Wine traces
 - wineserver's single-instance lock works. Its descriptor juggling (dup,
   dup2, F_SETFL O_NONBLOCK) behaves as on Linux.
 - Every close of a file takes the lock table's lock once.
+
+## Amended: at most 4,096 records a file (third Phase 3 audit, H3)
+
+- **The concern.** A lock change rebuilds its file's list (a copy and a
+  sort) inside the kernel's one lock table, an `IrqMutex`, so interrupts
+  are off system-wide for its whole length. G2's charge bounds a
+  compartment's records by its memory limit, which still allows millions
+  at the launch ceiling: milliseconds with interrupts off per call (837 µs
+  at 4,000 records under TCG, measured by the second audit).
+- **Decision.** A file holds at most `FILE_RECORD_LIMIT` (4,096) records
+  over all owners. A change that would add one past it is ENOLCK
+  (fcntl_locking(2): "Too many segment locks open, lock table is full");
+  a change that adds none (a merge, an unlock) is never refused. That
+  bounds every call's interrupts-off time whatever a compartment's limit.
+- **Linux** has no such cap: `posix_lock_inode` walks a per-inode list
+  under a per-inode spinlock, with interrupts enabled (`fs/locks.c`,
+  `spin_lock(&ctx->flc_lock)`). Keel has no lock of that kind yet; a
+  per-file lock and an ordered structure would remove the cap.
+- **Evidence:** host test `a_file_holds_at_most_its_record_limit`
+  (4,096 records, the next ENOLCK and nothing changed, a change adding no
+  record allowed, room again after an unlock, another file unaffected).
+  Without the cap it fails.

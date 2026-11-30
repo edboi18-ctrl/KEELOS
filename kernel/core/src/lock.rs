@@ -16,6 +16,16 @@ use alloc::vec::Vec;
 
 use crate::errno::Errno;
 
+/// The most lock records one file holds, over all owners (Phase 3 audit 3,
+/// H3). A change rebuilds the file's list under the kernel's one lock
+/// table, with interrupts disabled, so its cost is bounded by this, not by
+/// a compartment's memory limit (which allows millions of records at the
+/// launch ceiling). A change that would add a record past it is ENOLCK
+/// (fcntl_locking(2): "Too many segment locks open, lock table is full").
+/// Linux has no such cap: it walks a per-inode list under a per-inode
+/// spinlock with interrupts enabled (`posix_lock_inode`, `fs/locks.c`).
+pub const FILE_RECORD_LIMIT: usize = 4096;
+
 /// The largest offset (`OFFSET_MAX`, `include/linux/fs.h`: `LLONG_MAX`).
 pub const OFFSET_MAX: i64 = i64::MAX;
 
@@ -186,7 +196,9 @@ impl Locks {
         }
         kept.sort_by_key(|l| (l.start, l.owner));
         let after = kept.iter().filter(|l| l.owner == owner).count();
-        if after > before && !room(self.held_by(owner) - before + after) {
+        if after > before
+            && (kept.len() > FILE_RECORD_LIMIT || !room(self.held_by(owner) - before + after))
+        {
             return Err(Errno::ENOLCK);
         }
         if kept.is_empty() {
@@ -399,6 +411,41 @@ mod tests {
         set(&mut l, 2, 50, 50, Request::Shared).unwrap();
         assert!(l.release_owner(1));
         assert_eq!((l.held_by(1), l.held_by(2)), (0, 1));
+    }
+
+    #[test]
+    fn a_file_holds_at_most_its_record_limit() {
+        let mut l = Locks::new();
+        // One-byte locks at even offsets, from two owners, so none merge.
+        for i in 0..FILE_RECORD_LIMIT as i64 {
+            let owner = 1 + (i % 2) as u64;
+            set(&mut l, owner, 2 * i, 2 * i, Request::Exclusive).unwrap();
+        }
+        assert_eq!(l.of(1).len(), FILE_RECORD_LIMIT);
+        let n = FILE_RECORD_LIMIT as i64;
+        assert_eq!(
+            set(&mut l, 1, 2 * n, 2 * n, Request::Exclusive),
+            Err(Errno::ENOLCK)
+        );
+        assert_eq!(
+            l.of(1).len(),
+            FILE_RECORD_LIMIT,
+            "a refusal changes nothing"
+        );
+        // A change that adds no record is allowed: merging two of owner
+        // 1's neighbours into one through the gap (owner 2's lock lies
+        // between them, so lock only up to it: a no-op extension).
+        assert_eq!(set(&mut l, 1, 0, 0, Request::Exclusive), Ok(()));
+        // Unlocking gives room again.
+        set(&mut l, 2, 2, 2, Request::Unlock).unwrap();
+        assert_eq!(set(&mut l, 1, 2 * n, 2 * n, Request::Exclusive), Ok(()));
+        // Another file is not affected.
+        let who = Owner {
+            id: 1,
+            pid: 1,
+            compartment: 0,
+        };
+        assert_eq!(l.set(2, who, 0, 0, Request::Exclusive, |_| true), Ok(()));
     }
 
     #[test]

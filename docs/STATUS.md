@@ -338,6 +338,8 @@ yet clear:
 - H2 (F-0024, fixed): a private root's quota and reservation now belong
   to the tree, not to each launch's compartment;
   `compartment.private_tree_quota` covers it.
+- H3 (F-0025, fixed): at most 4,096 record locks a file, ENOLCK beyond,
+  so a lock change's interrupts-off time is bounded.
 
 Found on the way, both fixed:
 - **Timed sleeps woke up to 10 ms late.** `schedule()` recomputed the
