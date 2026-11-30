@@ -95,10 +95,16 @@ fn sleep_ms(ms: u64) {
     sys::nanosleep(&req, None);
 }
 
-/// Waits up to 60 s for `path` to exist. Gives up at once when `/stop`
-/// is there instead: the kernel has ended the run early.
+/// Waits for `path` to exist, or gives up when `/stop` is there instead
+/// (the kernel ended the run early). No deadline of its own: the kernel
+/// always writes `/stop`, once both probes have checked, once it has
+/// waited 60 s for them, or as soon as either has exited. A deadline here
+/// could only end a good run early: it counted 6000 polls, which also
+/// spanned the other probe's checks, and a slow one made this one fail
+/// (`compartment.side_by_side`, 2 of 6 local runs). The boot's own timeout
+/// ends a run in which the kernel never writes it.
 fn wait_for(path: &CStr) -> bool {
-    for _ in 0..6000 {
+    loop {
         if exists(path) {
             return true;
         }
@@ -107,7 +113,6 @@ fn wait_for(path: &CStr) -> bool {
         }
         sleep_ms(10);
     }
-    false
 }
 
 fn touch(path: &CStr) -> bool {
