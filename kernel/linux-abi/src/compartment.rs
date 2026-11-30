@@ -5,7 +5,7 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use keel_core::compartment::{Compartment, Limits, TmpfsShares};
+use keel_core::compartment::{Budget, Compartment, Limits, Quota, Share, TmpfsShares};
 use keel_core::errno::Errno;
 use keel_core::vfs::{Kind, ROOT};
 use keel_hal::sync::IrqMutex;
@@ -34,6 +34,61 @@ fn tmpfs_shares() -> Arc<TmpfsShares> {
         .clone()
 }
 
+/// A tree's tmpfs quota and its reservation, kept for as long as the tree
+/// exists, not as long as a compartment runs in it (Phase 3 audit 3, H2):
+/// a private root (ADR 0046) keeps its files from one launch to the next,
+/// and a fresh quota and reservation each launch let every launch add
+/// another whole quota to the shared tmpfs. Every compartment over the
+/// tree charges its files to this quota; a launch asking for other limits
+/// resizes it (ENOSPC if the growth does not fit). Dropped when the tree's
+/// root node is freed ([`tree_freed`]).
+struct Tree {
+    quota: Arc<Quota>,
+    share: Share,
+}
+
+static TREES: IrqMutex<alloc::collections::BTreeMap<keel_core::vfs::Ino, Tree>> =
+    IrqMutex::new(alloc::collections::BTreeMap::new());
+
+/// The tree rooted at `root` is gone: its quota's reservation goes back.
+/// Called from the filesystem's free hook (with its lock held; this takes
+/// only the tree table's).
+pub fn tree_freed(root: keel_core::vfs::Ino) {
+    let gone = TREES.lock().remove(&root);
+    drop(gone);
+}
+
+/// The quota for a compartment over `root` with `limits`: the tree's own,
+/// resized to `limits`, or a new one with its reservation. None for
+/// unlimited tmpfs limits (no quota, nothing reserved, as before).
+fn tree_quota(root: keel_core::vfs::Ino, limits: &Limits) -> Result<Option<Arc<Quota>>, Errno> {
+    if limits.tmpfs_bytes == usize::MAX && limits.tmpfs_nodes == usize::MAX {
+        return Ok(None);
+    }
+    let mut trees = TREES.lock();
+    if let Some(tree) = trees.get_mut(&root) {
+        if !tree.share.resize(limits) {
+            return Err(Errno::ENOSPC);
+        }
+        tree.quota.bytes.set_limit(limits.tmpfs_bytes);
+        tree.quota.nodes.set_limit(limits.tmpfs_nodes);
+        return Ok(Some(tree.quota.clone()));
+    }
+    let share = tmpfs_shares().reserve(limits).ok_or(Errno::ENOSPC)?;
+    let quota = Arc::new(Quota {
+        bytes: Budget::new(limits.tmpfs_bytes),
+        nodes: Budget::new(limits.tmpfs_nodes),
+    });
+    trees.insert(
+        root,
+        Tree {
+            quota: quota.clone(),
+            share,
+        },
+    );
+    Ok(Some(quota))
+}
+
 /// Bytes and nodes of the shared tmpfs compartments' quotas have
 /// reserved (tests).
 pub fn tmpfs_reserved() -> (usize, usize) {
@@ -53,9 +108,10 @@ pub fn system() -> Arc<Compartment> {
 
 /// A new compartment whose processes see the directory at `root` (a path
 /// from the filesystem root) as `/`. ENOTDIR if it is not a directory;
-/// ENOSPC if its tmpfs quota does not fit in what other compartments'
-/// quotas leave of the shared tmpfs (Phase 3 audit 2, G6); EAGAIN once
-/// compartment IDs are used up.
+/// ENOSPC if its tmpfs quota does not fit in what other trees' quotas
+/// leave of the shared tmpfs (Phase 3 audit 2, G6; the quota and its
+/// reservation belong to the tree, audit 3, H2); EAGAIN once compartment
+/// IDs are used up.
 pub fn create(root: &[u8], limits: Limits) -> Result<Arc<Compartment>, Errno> {
     create_at(crate::fs::lookup(root)?, limits)
 }
@@ -68,7 +124,7 @@ pub fn create_at(root: keel_core::vfs::Ino, limits: Limits) -> Result<Arc<Compar
     }
     // What ended compartments' sockets still hold goes first (ADR 0048).
     crate::socket::purge_ended();
-    let share = tmpfs_shares().reserve(&limits).ok_or(Errno::ENOSPC)?;
+    let quota = tree_quota(root, &limits)?;
     let id = NEXT_ID
         .try_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
         .map_err(|_| Errno::EAGAIN)?;
@@ -80,5 +136,9 @@ pub fn create_at(root: keel_core::vfs::Ino, limits: Limits) -> Result<Arc<Compar
         profile: limits.profile.name,
         processes: limits.processes,
     });
-    Ok(Arc::new(Compartment::new(id, root, limits).holding(share)))
+    let compartment = Compartment::new(id, root, limits);
+    Ok(Arc::new(match quota {
+        Some(quota) => compartment.with_quota(quota),
+        None => compartment,
+    }))
 }

@@ -335,6 +335,9 @@ yet clear:
 - H1 (F-0023, blocking, fixed): G7's write-back read frames it held no
   reference to, so another process's memory could be copied into a file.
   `vm.write_back_race` covers it.
+- H2 (F-0024, fixed): a private root's quota and reservation now belong
+  to the tree, not to each launch's compartment;
+  `compartment.private_tree_quota` covers it.
 
 Found on the way, both fixed:
 - **Timed sleeps woke up to 10 ms late.** `schedule()` recomputed the

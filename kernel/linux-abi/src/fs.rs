@@ -83,7 +83,7 @@ pub fn init() -> Result<Report, InitError> {
     fs.set_allocation_check(may_allocate);
     fs.set_clock(now);
     // A freed file's shared pages go with it (ADR 0021, 0022).
-    fs.set_free_hook(keel_hal::vm::shared_forget);
+    fs.set_free_hook(node_freed);
     let skipped = fs.unpack(ROOT, &entries).map_err(InitError::Unpack)?;
     let dev = match fs.lookup(ROOT, ROOT, b"/dev") {
         Ok(dev) => dev,
@@ -125,6 +125,13 @@ fn now() -> keel_core::vfs::Timespec {
         sec: (nanos / 1_000_000_000) as i64,
         nsec: (nanos % 1_000_000_000) as u32,
     }
+}
+
+/// A node is gone: its shared pages go, and if it was a tree's root, the
+/// tree's tmpfs reservation (Phase 3 audit 3, H2).
+fn node_freed(ino: Ino) {
+    keel_hal::vm::shared_forget(ino);
+    crate::compartment::tree_freed(ino);
 }
 
 /// The VM's object hook (ADR 0022): an address space that starts mapping

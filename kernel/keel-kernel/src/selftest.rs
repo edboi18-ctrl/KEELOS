@@ -2163,6 +2163,7 @@ fn phase3(t: &mut Runner) {
     phase3_memory_limit(t);
     phase3_tmpfs_quota(t);
     phase3_tmpfs_shares(t);
+    phase3_private_tree_quota(t);
     phase3_dynamic(t);
     phase3_file_mappings(t);
     phase3_execve(t);
@@ -5431,13 +5432,24 @@ fn phase3_dynamic(t: &mut Runner) {
 fn phase3_tmpfs_shares(t: &mut Runner) {
     use keel_linux_abi::compartment;
     const QUOTA: usize = 64 << 20;
+    // A tree each: a tree's quota is reserved once, however many
+    // compartments run over it (audit 3, H2).
     let _ = keel_linux_abi::fs::with(|f| {
         let comp = match f.lookup(keel_core::vfs::ROOT, keel_core::vfs::ROOT, b"/comp") {
             Ok(dir) => dir,
             Err(_) => f.create_dir(keel_core::vfs::ROOT, b"comp", 0o755)?,
         };
-        f.create_dir(comp, b"shares", 0o755)
+        let shares = f.create_dir(comp, b"shares", 0o755)?;
+        for i in 0..10u8 {
+            f.create_dir(shares, &[b's', b'0' + i], 0o755)?;
+        }
+        Ok(())
     });
+    let root = |i: usize| {
+        let mut r = alloc::vec::Vec::from(&b"/comp/shares/s"[..]);
+        r.push(b'0' + i as u8);
+        r
+    };
     let limits = keel_core::compartment::Limits {
         processes: 4,
         tmpfs_bytes: QUOTA,
@@ -5448,7 +5460,7 @@ fn phase3_tmpfs_shares(t: &mut Runner) {
     let room = keel_linux_abi::fs::TMPFS_LIMIT - compartment::SYSTEM_TMPFS_BYTES - before.0;
     let mut made = alloc::vec::Vec::new();
     let refused = loop {
-        match compartment::create(b"/comp/shares", limits) {
+        match compartment::create(&root(made.len()), limits) {
             Ok(c) => made.push(c),
             Err(e) => break e,
         }
@@ -5457,22 +5469,119 @@ fn phase3_tmpfs_shares(t: &mut Runner) {
         }
     };
     let fitted = made.len();
+    // The last one's tree goes, and its reservation with it; then another
+    // tree fits.
+    let last = made.len() - 1;
     made.pop();
-    let again = compartment::create(b"/comp/shares", limits).is_ok();
+    let removed = keel_linux_abi::fs::with(|f| {
+        let shares = f.lookup(keel_core::vfs::ROOT, keel_core::vfs::ROOT, b"/comp/shares")?;
+        f.rmdir(shares, &[b's', b'0' + last as u8])
+    })
+    .is_ok();
+    let again = compartment::create(&root(9), limits).is_ok();
     made.clear();
+    // Every tree goes, and with them every reservation.
+    let _ = keel_linux_abi::fs::with(|f| {
+        let shares = f.lookup(keel_core::vfs::ROOT, keel_core::vfs::ROOT, b"/comp/shares")?;
+        for i in 0..10u8 {
+            let _ = f.rmdir(shares, &[b's', b'0' + i]);
+        }
+        Ok(())
+    });
     let after = compartment::tmpfs_reserved();
     let ok = fitted == room / QUOTA
         && refused == keel_core::errno::Errno::ENOSPC
+        && removed
         && again
         && after == before;
     t.check(
         "compartment.tmpfs_shares",
         ok,
-        "compartments' tmpfs quotas are reserved from the tmpfs they share, less a share for the system tree: 64 MiB quotas fit as many times as the room allows, the next compartment is ENOSPC, one ending makes room for another, and every reservation comes back",
+        "compartments' tmpfs quotas are reserved from the tmpfs they share, less a share for the system tree: 64 MiB quotas fit as many times as the room allows, the next compartment is ENOSPC, removing one's tree makes room for another, and every reservation comes back with its tree",
     );
     if !ok {
         kprintln!(
-            "  tmpfs shares: room {room}, fitted {fitted}, refused {refused:?}, again {again}, reserved {before:?} -> {after:?}"
+            "  tmpfs shares: room {room}, fitted {fitted}, refused {refused:?}, tree removed {removed}, again {again}, reserved {before:?} -> {after:?}"
+        );
+    }
+}
+
+/// Phase 3 audit 3, H2: a private tree keeps its files from one launch to
+/// the next, so it keeps one quota and one reservation for as long as it
+/// exists. Three compartments, one after another, over the same tree with
+/// an 8 MiB quota each try to write 8 MiB of new files: together they
+/// hold at most the quota (the second and third are ENOSPC once it is
+/// full), the reservation stays while the tree does, and goes with it.
+fn phase3_private_tree_quota(t: &mut Runner) {
+    use keel_core::vfs::ROOT;
+    use keel_linux_abi::{compartment, fs};
+    const QUOTA: usize = 8 << 20;
+    let limits = keel_core::compartment::Limits {
+        processes: 4,
+        tmpfs_bytes: QUOTA,
+        tmpfs_nodes: 64,
+        ..keel_core::compartment::Limits::UNLIMITED
+    };
+    let made = fs::with(|f| {
+        let comp = f.lookup(ROOT, ROOT, b"/comp")?;
+        f.create_dir(comp, b"tree", 0o755)
+    });
+    let before = compartment::tmpfs_reserved();
+    let data = alloc::vec![7u8; QUOTA - 4096];
+    let mut written = alloc::vec::Vec::new();
+    let mut reserved_between = alloc::vec::Vec::new();
+    for launch in 0..3u8 {
+        let Ok(c) = compartment::create(b"/comp/tree", limits) else {
+            written.push(None);
+            continue;
+        };
+        let quota = c.tmpfs().cloned();
+        let wrote = fs::with(|f| {
+            let dir = f.lookup(ROOT, ROOT, b"/comp/tree")?;
+            let ino = f.create_file_as(dir, &[b'f', b'0' + launch], 0o644, quota.as_ref())?;
+            f.write_as(ino, 0, &data, quota.as_ref())
+        });
+        written.push(Some(wrote));
+        drop(c);
+        reserved_between.push(compartment::tmpfs_reserved().0 - before.0);
+    }
+    let held = fs::with(|f| {
+        let dir = f.lookup(ROOT, ROOT, b"/comp/tree")?;
+        let mut total = 0;
+        for launch in 0..3u8 {
+            if let Ok(ino) = f.lookup(dir, dir, &[b'f', b'0' + launch]) {
+                total += f.stat(ino)?.size as usize;
+            }
+        }
+        Ok(total)
+    })
+    .unwrap_or(usize::MAX);
+    // The tree goes: its files, then its root, and the reservation with it.
+    let _ = fs::with(|f| {
+        let dir = f.lookup(ROOT, ROOT, b"/comp/tree")?;
+        for launch in 0..3u8 {
+            let _ = f.unlink(dir, &[b'f', b'0' + launch]);
+        }
+        let comp = f.lookup(ROOT, ROOT, b"/comp")?;
+        f.rmdir(comp, b"tree")
+    });
+    let after = compartment::tmpfs_reserved();
+    let ok = made.is_ok()
+        && held <= QUOTA
+        && written.first() == Some(&Some(Ok(data.len())))
+        && written[1..]
+            .iter()
+            .all(|w| matches!(w, Some(Err(keel_core::errno::Errno::ENOSPC))))
+        && reserved_between.iter().all(|&r| r == QUOTA)
+        && after == before;
+    t.check(
+        "compartment.private_tree_quota",
+        ok,
+        "a private tree keeps one tmpfs quota and reservation across launches: three compartments over it, one after another, hold no more than the quota together (the later ones ENOSPC), the reservation stays while the tree does and goes with it",
+    );
+    if !ok {
+        kprintln!(
+            "  private tree quota: written {written:?}; tree holds {held}; reserved between launches {reserved_between:?}; reserved {before:?} -> {after:?}"
         );
     }
 }
