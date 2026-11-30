@@ -330,6 +330,12 @@ limit (G1 to G3) and five smaller items. Fixed so far:
 - G7 (F-0022): shared file pages are written back and freed once nothing
   maps their file.
 
+The third Phase 3 audit (`docs/PHASE3-AUDIT-3.md`) found the phase not
+yet clear:
+- H1 (F-0023, blocking, fixed): G7's write-back read frames it held no
+  reference to, so another process's memory could be copied into a file.
+  `vm.write_back_race` covers it.
+
 Found on the way, both fixed:
 - **Timed sleeps woke up to 10 ms late.** `schedule()` recomputed the
   next wake-up from the threads already asleep, before marking the caller

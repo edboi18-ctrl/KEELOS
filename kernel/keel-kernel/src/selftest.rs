@@ -2176,6 +2176,7 @@ fn phase3(t: &mut Runner) {
     phase3_stress_short(t);
     phase3_shared_mappings(t);
     phase3_shared_pages_released(t);
+    phase3_write_back_race(t);
     phase3_filesystem(t);
     phase3_descriptors(t);
     phase3_procfs(t);
@@ -3732,6 +3733,39 @@ fn phase3_shared_mappings(t: &mut Runner) {
     if !ok {
         kprintln!(
             "  sharemap: {status:?}; cached pages {cached}; left in /tmp {left}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// Phase 3 audit 3, H1: a write-back of a file's shared pages reads only
+/// frames the file still owns. `user/tests/wbrace`, with the write-back of
+/// its 61-page file paused 1 s where a timer interrupt could switch it
+/// out (`test_hooks`, self-test builds only): a second write-back runs
+/// meanwhile, and the frames it frees go to new private pages. The file
+/// must hold only its own bytes, and every frame come back.
+fn phase3_write_back_race(t: &mut Runner) {
+    const PROGRAM: &[u8] = b"/test/wbrace";
+    let before = frames_outside_heap();
+    let refused_before = keel_hal::memory::refused_reads();
+    keel_hal::vm::test_hooks::pause_write_back_of(61);
+    let status = run_test_program(PROGRAM, &[PROGRAM]);
+    // Unused if the program failed before its write-back.
+    keel_hal::vm::test_hooks::pause_write_back_of(0);
+    sched::sleep_ms(50);
+    let after = frames_outside_heap();
+    // A read of a frame the reader holds no reference to: refused if the
+    // frame was not yet given out again, and caught by the program's own
+    // check if it was.
+    let refused = keel_hal::memory::refused_reads() - refused_before;
+    let ok = status == Some((0, None)) && refused == 0 && after == before;
+    t.check(
+        "vm.write_back_race",
+        ok,
+        "a write-back of a file's shared pages, switched out between finding its pages and copying them while a second write-back frees them and others take the frames, puts only the file's own bytes into it and reads no frame it holds no reference to; every frame back",
+    );
+    if !ok {
+        kprintln!(
+            "  write-back race: {status:?}; {refused} reads of unreferenced frames; frames outside the heap {before} -> {after}"
         );
     }
 }

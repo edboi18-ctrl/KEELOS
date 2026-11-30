@@ -406,6 +406,8 @@ pub(crate) fn read_frame_at(from: Frame, at: usize, buf: &mut [u8]) -> Result<()
     let guard = FRAMES.lock();
     let allocator = guard.as_ref().ok_or(FrameError::NotAllocated)?;
     if allocator.references(from) == 0 {
+        #[cfg(feature = "test-hooks")]
+        REFUSED_READS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return Err(FrameError::NotAllocated);
     }
     // SAFETY: as `write_frame_at`, the other way: the frame is allocated,
@@ -415,6 +417,19 @@ pub(crate) fn read_frame_at(from: Frame, at: usize, buf: &mut [u8]) -> Result<()
         core::ptr::copy_nonoverlapping(frame_pointer(from).add(at), buf.as_mut_ptr(), buf.len());
     }
     Ok(())
+}
+
+/// Reads of a frame no one holds, refused (self-test builds only, ADR
+/// 0043): a reader that kept no reference to a frame it read (Phase 3
+/// audit 3, H1). Frames freed and not yet given out again are caught here;
+/// ones given out again are caught by what the reader then holds.
+#[cfg(feature = "test-hooks")]
+static REFUSED_READS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// How many reads of an unreferenced frame have been refused.
+#[cfg(feature = "test-hooks")]
+pub fn refused_reads() -> u64 {
+    REFUSED_READS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Copies the contents of allocated frame `from` into allocated frame `to`.

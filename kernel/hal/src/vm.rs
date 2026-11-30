@@ -232,29 +232,82 @@ pub fn shared_truncate(object: u64, len: u64) {
 
 /// No address space maps `object` any more (Phase 3 audit 2, G7): its
 /// cached pages would otherwise stay, charged to no compartment, until
-/// the file shrinks or goes. Each page's bytes go to `write(offset,
-/// bytes)`, which puts them in the file, and then the page leaves the
-/// cache and its frame is freed, unless a mapping made meanwhile holds
-/// it (more than the cache's one reference): that mapping charges it, and
-/// it goes when that mapping does. Called with no lock held; `write` may
-/// take the filesystem's.
-pub fn shared_write_back(object: u64, mut write: impl FnMut(u64, &[u8])) {
-    let pages: alloc::vec::Vec<(u64, Frame)> = SHARED_PAGES
+/// the file shrinks or goes. For each page, `put(offset, take)` is called
+/// with the filesystem's lock held by `put`; `take()` returns the page's
+/// bytes and takes the page out of the cache, or None if the page is
+/// gone or a mapping holds it (that mapping charges it, and it goes when
+/// that mapping does). `put` then writes the bytes into the file before
+/// it lets go of the filesystem's lock.
+///
+/// Each page is checked, read and removed in one hold of the cache's lock
+/// (Phase 3 audit 3, H1). Reading a frame outside it, as the first version
+/// did, read whatever the frame held after a second write-back of the
+/// same file had freed it and someone else had been given it: another
+/// process's memory, written into the file. Under the lock no mapping can
+/// take the page (a fault takes its reference under the same lock) and no
+/// one can free it. Doing it all inside the filesystem's lock keeps a
+/// write(2) and a fault from seeing the file between the removal and the
+/// write: the file and the page change together.
+///
+/// Lock order: the filesystem's (taken by `put`), then the cache's, as
+/// everywhere else.
+pub fn shared_write_back(
+    object: u64,
+    mut put: impl FnMut(u64, &mut dyn FnMut() -> Option<[u8; PAGE as usize]>),
+) {
+    let offsets: alloc::vec::Vec<u64> = SHARED_PAGES
         .lock()
         .range((object, 0)..=(object, u64::MAX))
-        .map(|(&(_, offset), &frame)| (offset, frame))
+        .map(|(&(_, offset), _)| offset)
         .collect();
-    for (offset, frame) in pages {
-        let mut bytes = [0u8; PAGE as usize];
-        if memory::read_frame_at(frame, 0, &mut bytes).is_err() {
-            continue;
+    #[cfg(feature = "test-hooks")]
+    test_hooks::write_back_pause(offsets.len());
+    for offset in offsets {
+        let mut taken = None;
+        {
+            let mut take = || {
+                let mut cache = SHARED_PAGES.lock();
+                let &frame = cache.get(&(object, offset))?;
+                // The cache's own reference only: no mapping holds it.
+                if memory::references(frame) != 1 {
+                    return None;
+                }
+                let mut bytes = [0u8; PAGE as usize];
+                memory::read_frame_at(frame, 0, &mut bytes).ok()?;
+                cache.remove(&(object, offset));
+                taken = Some(frame);
+                Some(bytes)
+            };
+            put(offset, &mut take);
         }
-        write(offset, &bytes);
-        let mut cache = SHARED_PAGES.lock();
-        if cache.get(&(object, offset)) == Some(&frame) && memory::references(frame) == 1 {
-            cache.remove(&(object, offset));
-            drop(cache);
+        // Freed once the bytes are in the file, outside both locks.
+        if let Some(frame) = taken {
             let _ = memory::release(frame);
+        }
+    }
+}
+
+/// Self-test hooks, only in builds with the self-tests (ADR 0043).
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A write-back of a file with exactly this many cached pages sleeps
+    /// once, 1 s, between finding its pages and handling them: where a
+    /// timer interrupt could switch it out (Phase 3 audit 3, H1).
+    static PAUSE_AT: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn pause_write_back_of(pages: usize) {
+        PAUSE_AT.store(pages, Ordering::Relaxed);
+    }
+
+    pub(super) fn write_back_pause(pages: usize) {
+        if pages != 0
+            && PAUSE_AT
+                .compare_exchange(pages, 0, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            crate::sched::sleep_ms(1000);
         }
     }
 }
@@ -270,11 +323,16 @@ pub fn shared_pages() -> usize {
 }
 
 /// The cached frame of `object`'s page at `offset`, made on first use
-/// from the file's bytes (zero past its end). None if the page starts at
-/// or past the end of the file, or memory runs out.
+/// from the file's bytes (zero past its end), with a reference taken for
+/// the caller under the cache's lock, so nothing can free it before the
+/// caller maps it (Phase 3 audit 3, H1). None if the page starts at or
+/// past the end of the file, or memory runs out.
 fn shared_frame(object: u64, offset: u64) -> Option<Frame> {
-    if let Some(&frame) = SHARED_PAGES.lock().get(&(object, offset)) {
-        return Some(frame);
+    {
+        let cache = SHARED_PAGES.lock();
+        if let Some(&frame) = cache.get(&(object, offset)) {
+            return memory::retain(frame).ok().map(|()| frame);
+        }
     }
     // Read the file before taking a frame (a page past the end costs
     // nothing), without holding the cache lock.
@@ -286,7 +344,25 @@ fn shared_frame(object: u64, offset: u64) -> Option<Frame> {
         let _ = memory::release(frame);
         return None;
     }
-    SHARED_PAGES.lock().insert((object, offset), frame);
+    let mut cache = SHARED_PAGES.lock();
+    // Another fault may have made it meanwhile: the one in the cache is
+    // the page, and this frame goes.
+    if let Some(&cached) = cache.get(&(object, offset)) {
+        drop(cache);
+        let _ = memory::release(frame);
+        let cache = SHARED_PAGES.lock();
+        return match cache.get(&(object, offset)) {
+            Some(&again) if again == cached => memory::retain(cached).ok().map(|()| cached),
+            _ => None,
+        };
+    }
+    // The cache's reference, and the caller's.
+    if memory::retain(frame).is_err() {
+        drop(cache);
+        let _ = memory::release(frame);
+        return None;
+    }
+    cache.insert((object, offset), frame);
     Some(frame)
 }
 
@@ -768,14 +844,12 @@ impl AddressSpace {
             cpu::invalidate_page(page);
             return replaced.is_ok();
         }
+        // Referenced for this mapping already (`shared_frame`).
         let Some(frame) = shared_frame(object, offset) else {
             return false;
         };
         if !inner.account.charge(1) {
-            return false;
-        }
-        if memory::retain(frame).is_err() {
-            inner.account.uncharge(1);
+            let _ = memory::release(frame);
             return false;
         }
         let mapped = paging::map(

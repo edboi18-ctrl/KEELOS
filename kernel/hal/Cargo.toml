@@ -8,6 +8,9 @@ publish.workspace = true
 [features]
 # Scheduler tracing for `trace=sched` (SR-21, ADR 0043).
 debug-tracing = []
+# Hooks the self-tests use to widen race windows (Phase 3 audit 3, H1).
+# Self-test builds only (SR-21, ADR 0043).
+test-hooks = []
 
 [dependencies]
 keel-core = { path = "../core" }

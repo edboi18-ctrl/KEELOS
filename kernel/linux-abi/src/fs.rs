@@ -152,8 +152,13 @@ pub fn object_mapped(object: u64, mapped: bool) {
         }
     };
     if last && let Ok(ino) = keel_core::vfs::Ino::try_from(object) {
-        keel_hal::vm::shared_write_back(object, |offset, page| {
+        keel_hal::vm::shared_write_back(object, |offset, take| {
+            // Under the filesystem's lock: the page leaves the cache and
+            // its bytes reach the file in one step (Phase 3 audit 3, H1).
             let _ = with(|fs| {
+                let Some(page) = take() else {
+                    return Ok(());
+                };
                 // The bytes within the file, written only where they
                 // changed (a frozen image's file never does).
                 let size = fs.stat(ino)?.size;

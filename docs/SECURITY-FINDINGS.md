@@ -20,7 +20,40 @@ and F-0013 and F-0014 the same day by the in-compartment fuzzer's CI
 runs. F-0015 is the Phase 3 audit's finding E1 (`docs/PHASE3-AUDIT.md`).
 F-0016 was found on 2026-11-29 while designing F-0015's fix. F-0017 to
 F-0022 are the second Phase 3 audit's findings G1, G4, G2, G3, G6 and G7
-(`docs/PHASE3-AUDIT-2.md`).
+(`docs/PHASE3-AUDIT-2.md`). F-0023 is the third Phase 3 audit's H1
+(`docs/PHASE3-AUDIT-3.md`).
+
+### F-0023: a shared-page write-back copied freed frames into the file
+
+Found 2026-11-30 by the third Phase 3 audit (H1, blocking), with a proof
+of concept: 28 of a file's 61 pages came back holding another process's
+private memory. A disclosure of memory across compartments and from the
+kernel, introduced by F-0022's fix.
+
+Cause. `vm::shared_write_back` collected a file's cached frames under the
+cache's lock, dropped it, and then read each frame with no reference of
+its own. If it was switched out meanwhile, a second write-back of the
+same file (another process mapping and unmapping it) freed those frames,
+the allocator gave them to someone else, and the first write-back copied
+their new contents into the file. A related hole: a page fault looked a
+cached frame up and took its reference only after dropping the lock.
+
+Fix (ADR 0021, amended):
+- Each page is checked, read and removed under the cache's lock, inside
+  the filesystem's lock, and written into the file before that is let go.
+- A fault takes its reference under the cache's lock; a lost race to
+  insert a page uses the cached one.
+- `read(2)`, `write(2)` and the fault path's file read touch the cached
+  pages inside the filesystem's lock, so a write-back cannot put older
+  bytes over a newer write.
+
+Regression test: `vm.write_back_race`. `user/tests/wbrace` runs the
+audit's probe, with the write-back of its 61-page file paused 1 s where a
+timer interrupt could switch it out (a self-test-only hook, ADR 0043).
+The file must hold only its own bytes, and no read of an unreferenced
+frame may be refused (counted in self-test builds), so the test fails
+whether or not the freed frames were given out again. With the old
+logic: 61 such reads, and the test fails.
 
 ### F-0022: shared file pages were charged to no one after the last unmap
 

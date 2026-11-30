@@ -1103,10 +1103,13 @@ fn read_at(
                     let n = fs.read(f.node, from, &mut chunk[..want])?;
                     // file_accessed (relatime).
                     fs.touch_atime(f.node);
+                    // Stores through shared mappings are the newest data.
+                    // Under the filesystem's lock, so a write-back cannot
+                    // move a page from the cache to the file in between
+                    // (Phase 3 audit 3, H1).
+                    keel_hal::vm::shared_read(f.node, from, &mut chunk[..n]);
                     Ok(n)
                 })?;
-                // Stores through shared mappings are the newest data.
-                keel_hal::vm::shared_read(f.node, from, &mut chunk[..n]);
                 if at.is_none() {
                     f.offset += n as u64;
                 }
@@ -1221,12 +1224,15 @@ pub(crate) fn write_at(
                     let result = fs::with(|fs| {
                         let at = if append { fs.stat(node)?.size } else { offset };
                         let n = fs.write_as(node, at, &chunk[..want], quota)?;
+                        // Shared mappings of the file see the write. Under
+                        // the filesystem's lock, so a write-back cannot
+                        // put a page's older bytes over it (Phase 3 audit
+                        // 3, H1).
+                        keel_hal::vm::shared_write(node, at, &chunk[..n]);
                         Ok((n, at + n as u64))
                     });
                     match result {
                         Ok((n, end)) => {
-                            // Shared mappings of the file see the write.
-                            keel_hal::vm::shared_write(node, end - n as u64, &chunk[..n]);
                             if at.is_none() {
                                 f.offset = end;
                             }
@@ -1685,18 +1691,19 @@ fn mmap(
 /// nothing; it takes only the filesystem lock.
 fn read_mapped_page(object: u64, offset: u64, page: &mut [u8; 4096]) -> Option<usize> {
     let ino = keel_core::vfs::Ino::try_from(object).ok()?;
-    let n = fs::with(|fs| {
+    fs::with(|fs| {
         if offset >= fs.stat(ino)?.size {
             return Ok(None);
         }
-        fs.read(ino, offset, page).map(Some)
+        let n = fs.read(ino, offset, page)?;
+        // A private page first touched after a shared mapping wrote the
+        // file gets those stores, as read(2) would (ADR 0021); under the
+        // filesystem's lock, as read(2) does (Phase 3 audit 3, H1).
+        keel_hal::vm::shared_read(object, offset, &mut page[..n]);
+        Ok(Some(n))
     })
     .ok()
-    .flatten()?;
-    // A private page first touched after a shared mapping wrote the file
-    // gets those stores, as read(2) would (ADR 0021).
-    keel_hal::vm::shared_read(object, offset, &mut page[..n]);
-    Some(n)
+    .flatten()
 }
 
 /// ftruncate(2): sets the length of the regular file open on `fd`,
