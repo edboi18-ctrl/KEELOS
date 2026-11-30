@@ -807,6 +807,28 @@ pub fn phase1_sched(t: &mut Runner) {
         "sleep_ms(50) slept between 50 and 200 ms",
     );
 
+    // Short sleeps end on time: the timer ticks every millisecond, and a
+    // sleeper's deadline is the next wake-up the scheduler looks for. Its
+    // own deadline used to be dropped as it went to sleep, so it woke at
+    // the next quantum's reschedule instead, up to 10 ms late.
+    let mut worst_us = 0;
+    let start = time::monotonic_nanos();
+    for _ in 0..20 {
+        let one = time::monotonic_nanos();
+        sched::sleep_ms(1);
+        worst_us = worst_us.max((time::monotonic_nanos() - one) / 1000);
+    }
+    let total_ms = (time::monotonic_nanos() - start) / 1_000_000;
+    let ok = total_ms <= 60 && worst_us <= 5_000;
+    t.check(
+        "sched.sleep_short",
+        ok,
+        "20 sleeps of 1 ms take at most 60 ms together and 5 ms each: a sleeper's own deadline wakes it",
+    );
+    if !ok {
+        kprintln!("  short sleeps: {total_ms} ms in all, the longest {worst_us} us");
+    }
+
     let producer = sched::spawn("producer", || {
         sched::sleep_ms(10);
         READY.store(true, Ordering::Relaxed);

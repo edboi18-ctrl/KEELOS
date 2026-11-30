@@ -937,6 +937,14 @@ fn schedule(next_state: State) {
     for id in due {
         sched.make_ready(id);
     }
+    // The running thread is not marked Sleeping until below, so its own
+    // deadline, if it is going to sleep, is not among those above: count
+    // it here. Without this the store dropped the deadline the caller had
+    // just put in with `fetch_min`, and its wake-up waited for the next
+    // quantum's reschedule, up to QUANTUM_TICKS (10 ms) late.
+    if let State::Sleeping { until_ns } = next_state {
+        next_wake = next_wake.min(until_ns);
+    }
     NEXT_WAKE_NS.store(next_wake, Ordering::Relaxed);
 
     let current_id = sched.current;
