@@ -1,0 +1,2 @@
+exit 0
+mapexec: copies written through a shared mapping run, unmapped or not

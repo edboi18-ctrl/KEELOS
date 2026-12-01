@@ -326,6 +326,14 @@ pub const TEST_PROGRAMS: &[TestProgram] = &[
         host: true,
     },
     TestProgram {
+        path: "test/mapexec",
+        binary: "mapexec",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: true,
+    },
+    TestProgram {
         path: "test/fsprobe",
         binary: "fsprobe",
         args: &[],

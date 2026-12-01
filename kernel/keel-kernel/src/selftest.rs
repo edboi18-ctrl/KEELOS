@@ -2186,6 +2186,7 @@ fn phase3(t: &mut Runner) {
     phase3_shared_mappings(t);
     phase3_shared_pages_released(t);
     phase3_write_back_race(t);
+    phase3_mapped_exit(t);
     phase3_filesystem(t);
     phase3_descriptors(t);
     phase3_procfs(t);
@@ -3742,6 +3743,31 @@ fn phase3_shared_mappings(t: &mut Runner) {
     if !ok {
         kprintln!(
             "  sharemap: {status:?}; cached pages {cached}; left in /tmp {left}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// Phase 4 audit, J1: a process that exits with a shared mapping in place
+/// still has its stores written back. `user/tests/mapexec` (which passes
+/// under Linux too) copies itself into a file through a shared mapping in
+/// a child, once unmapping first and once exiting with it mapped, and
+/// executes each copy. Afterwards no shared page is cached and every frame
+/// is back.
+fn phase3_mapped_exit(t: &mut Runner) {
+    const PROGRAM: &[u8] = b"/test/mapexec";
+    let (cached_before, frames_before) = (keel_hal::vm::shared_pages(), frames_outside_heap());
+    let status = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let (cached, frames) = (keel_hal::vm::shared_pages(), frames_outside_heap());
+    let ok = status == Some((0, None)) && cached == cached_before && frames == frames_before;
+    t.check(
+        "exec.mapped_exit",
+        ok,
+        "a file written through a shared mapping by a process that exits without unmapping holds the stores, as on Linux: the copy it made of a program runs, and no page of it stays cached; every frame back",
+    );
+    if !ok {
+        kprintln!(
+            "  mapped exit: {status:?}; cached pages {cached_before} -> {cached}; frames outside the heap {frames_before} -> {frames}"
         );
     }
 }

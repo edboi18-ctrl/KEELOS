@@ -21,7 +21,27 @@ runs. F-0015 is the Phase 3 audit's finding E1 (`docs/PHASE3-AUDIT.md`).
 F-0016 was found on 2026-11-29 while designing F-0015's fix. F-0017 to
 F-0022 are the second Phase 3 audit's findings G1, G4, G2, G3, G6 and G7
 (`docs/PHASE3-AUDIT-2.md`). F-0023 to F-0025 are the third Phase 3
-audit's H1, H2 and H3 (`docs/PHASE3-AUDIT-3.md`).
+audit's H1, H2 and H3 (`docs/PHASE3-AUDIT-3.md`), and F-0026 to F-0028
+the fourth's J1, J2 and J3 (`docs/PHASE3-AUDIT-4.md`).
+
+### F-0026: a process that exited with a shared mapping skipped the write-back
+
+Found 2026-12-01 by the fourth Phase 3 audit (J1), with probes: four
+1 MiB windows stayed cached with every mapper gone, and a program copied
+through a shared mapping by a child that then exited was ENOEXEC (it
+runs on Linux).
+
+Cause. `Drop for AddressSpace` reported that it no longer mapped its
+files before freeing its pages, so the write-back saw each page still
+held and skipped it; the pages then stayed cached, charged to no one, and
+the file's own bytes stayed old.
+
+Fix (ADR 0021, amended): pages first, then the report, as `munmap`; a
+page that cannot be written into its file goes back into the cache.
+
+Regression test: `exec.mapped_exit` with `user/tests/mapexec` (also a
+conformance program, passing under Linux): with the old order, the copy
+is ENOEXEC and 3 pages stay cached.
 
 ### F-0025: a record-lock change could hold interrupts off for milliseconds
 

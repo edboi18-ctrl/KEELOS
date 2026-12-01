@@ -62,6 +62,17 @@ memory.
      uses the one already cached. `read(2)`, `write(2)` and the fault
      path's file read update or overlay the cached pages inside the
      filesystem's lock, so the file and its pages change together.
+   - **On exit too** (since the fourth Phase 3 audit, J1). An address
+     space that goes (a process's exit, or `execve`) used to report that
+     it no longer mapped its files before freeing its pages, so the
+     write-back found each page still held by it and left it cached: the
+     file kept its old bytes for every reader that does not overlay the
+     cache (`execve`, the loader, copy-up), and the pages were charged to
+     no one. It now frees its pages first and reports after, as `munmap`
+     does. A page whose bytes cannot be written into the file goes back
+     into the cache instead of being lost (`WriteBackPage::put_back`);
+     with nothing cached for unmapped files, that should no longer
+     happen, but a frozen image's file would otherwise lose them.
 2. **Coherence with read(2) and write(2).** The cached frames hold the
    file's newest bytes:
    - `read` and `pread` copy cached pages over what tmpfs returns;

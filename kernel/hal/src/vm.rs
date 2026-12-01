@@ -232,12 +232,11 @@ pub fn shared_truncate(object: u64, len: u64) {
 
 /// No address space maps `object` any more (Phase 3 audit 2, G7): its
 /// cached pages would otherwise stay, charged to no compartment, until
-/// the file shrinks or goes. For each page, `put(offset, take)` is called
-/// with the filesystem's lock held by `put`; `take()` returns the page's
-/// bytes and takes the page out of the cache, or None if the page is
-/// gone or a mapping holds it (that mapping charges it, and it goes when
-/// that mapping does). `put` then writes the bytes into the file before
-/// it lets go of the filesystem's lock.
+/// the file shrinks or goes. For each page, `put(offset, page)` is called;
+/// `put` takes the filesystem's lock, calls `page.take()` for the page's
+/// bytes ([`WriteBackPage::take`]), writes them into the file, and calls
+/// `page.put_back()` if that fails, all before it lets go of the
+/// filesystem's lock.
 ///
 /// Each page is checked, read and removed in one hold of the cache's lock
 /// (Phase 3 audit 3, H1). Reading a frame outside it, as the first version
@@ -251,10 +250,7 @@ pub fn shared_truncate(object: u64, len: u64) {
 ///
 /// Lock order: the filesystem's (taken by `put`), then the cache's, as
 /// everywhere else.
-pub fn shared_write_back(
-    object: u64,
-    mut put: impl FnMut(u64, &mut dyn FnMut() -> Option<[u8; PAGE as usize]>),
-) {
+pub fn shared_write_back(object: u64, mut put: impl FnMut(u64, &mut WriteBackPage)) {
     let offsets: alloc::vec::Vec<u64> = SHARED_PAGES
         .lock()
         .range((object, 0)..=(object, u64::MAX))
@@ -263,26 +259,65 @@ pub fn shared_write_back(
     #[cfg(feature = "test-hooks")]
     test_hooks::write_back_pause(offsets.len());
     for offset in offsets {
-        let mut taken = None;
-        {
-            let mut take = || {
-                let mut cache = SHARED_PAGES.lock();
-                let &frame = cache.get(&(object, offset))?;
-                // The cache's own reference only: no mapping holds it.
-                if memory::references(frame) != 1 {
-                    return None;
-                }
-                let mut bytes = [0u8; PAGE as usize];
-                memory::read_frame_at(frame, 0, &mut bytes).ok()?;
-                cache.remove(&(object, offset));
-                taken = Some(frame);
-                Some(bytes)
-            };
-            put(offset, &mut take);
-        }
+        let mut page = WriteBackPage {
+            object,
+            offset,
+            taken: None,
+        };
+        put(offset, &mut page);
         // Freed once the bytes are in the file, outside both locks.
-        if let Some(frame) = taken {
+        if let Some(frame) = page.taken {
             let _ = memory::release(frame);
+        }
+    }
+}
+
+/// One page of a write-back ([`shared_write_back`]), handed to the caller
+/// inside the filesystem's lock.
+pub struct WriteBackPage {
+    object: u64,
+    offset: u64,
+    taken: Option<Frame>,
+}
+
+impl WriteBackPage {
+    /// The page's bytes, the page taken out of the cache; None if it is
+    /// gone or a mapping holds it (that mapping charges it, and it goes
+    /// when that mapping does). Checked, read and removed in one hold of
+    /// the cache's lock (Phase 3 audit 3, H1).
+    pub fn take(&mut self) -> Option<[u8; PAGE as usize]> {
+        let mut cache = SHARED_PAGES.lock();
+        let &frame = cache.get(&(self.object, self.offset))?;
+        // The cache's own reference only: no mapping holds it.
+        if memory::references(frame) != 1 {
+            return None;
+        }
+        let mut bytes = [0u8; PAGE as usize];
+        memory::read_frame_at(frame, 0, &mut bytes).ok()?;
+        cache.remove(&(self.object, self.offset));
+        self.taken = Some(frame);
+        Some(bytes)
+    }
+
+    /// The bytes could not be written into the file (a frozen image's file
+    /// is read-only): the page goes back into the cache, so they are not
+    /// lost (Phase 4 audit, J1). Called inside the filesystem's lock, as
+    /// `take` was, so no fault has read the file meanwhile and nothing
+    /// else can have cached the page.
+    pub fn put_back(&mut self) {
+        if let Some(frame) = self.taken.take() {
+            let mut cache = SHARED_PAGES.lock();
+            let spare = match cache.entry((self.object, self.offset)) {
+                alloc::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(frame);
+                    None
+                }
+                alloc::collections::btree_map::Entry::Occupied(_) => Some(frame),
+            };
+            drop(cache);
+            if let Some(frame) = spare {
+                let _ = memory::release(frame);
+            }
         }
     }
 }
@@ -999,7 +1034,12 @@ pub fn live_address_spaces() -> u64 {
 impl Drop for AddressSpace {
     fn drop(&mut self) {
         LIVE.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
-        // Every file it maps is no longer mapped by it.
+        // Every file it maps is no longer mapped by it: reported once its
+        // pages are freed below, as `unmap` does. Reported first, the
+        // write-back found each shared page still held by this space's
+        // page tables and left it cached, charged to no one, with the
+        // file's own bytes old (Phase 4 audit, J1: a program copied through
+        // a mapping by a process that then exited could not be executed).
         let objects: alloc::vec::Vec<(u64, bool)> = self
             .inner
             .lock()
@@ -1007,7 +1047,6 @@ impl Drop for AddressSpace {
             .objects()
             .map(|object| (object, false))
             .collect();
-        report_objects(objects);
         let mut inner = self.inner.lock();
         for (_, frame) in core::mem::take(&mut inner.parked) {
             let _ = memory::release(frame);
@@ -1029,6 +1068,9 @@ impl Drop for AddressSpace {
         // The user view shares the (now freed) lower-level tables and the
         // permanent trampoline entry; only its own top-level frame is freed.
         let _ = memory::release(self.user_root);
+        // No lock held: the report may run a write-back, which takes the
+        // filesystem's and the cache's.
+        report_objects(objects);
     }
 }
 
