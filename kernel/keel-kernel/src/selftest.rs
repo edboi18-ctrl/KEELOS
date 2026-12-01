@@ -2172,6 +2172,7 @@ fn phase3(t: &mut Runner) {
     phase3_tmpfs_quota(t);
     phase3_tmpfs_shares(t);
     phase3_private_tree_quota(t);
+    phase3_tree_quota_shrink(t);
     phase3_dynamic(t);
     phase3_file_mappings(t);
     phase3_execve(t);
@@ -2186,6 +2187,8 @@ fn phase3(t: &mut Runner) {
     phase3_shared_mappings(t);
     phase3_shared_pages_released(t);
     phase3_write_back_race(t);
+    phase3_mapped_exit(t);
+    phase3_image_locks(t);
     phase3_filesystem(t);
     phase3_descriptors(t);
     phase3_procfs(t);
@@ -2555,6 +2558,77 @@ fn phase3_kernel_memory(t: &mut Runner) {
     );
     if !ok {
         kprintln!("  kernel memory: {failed:?}");
+    }
+}
+
+/// Phase 3 audit 4, J2: a file of a read-only image is one node in every
+/// tree laid over it, but its lock list is each compartment's own. In A,
+/// `lockshare fill` takes read locks on the image's `/shared` until the
+/// per-file cap refuses one; in B, over the same image, `lockshare try`
+/// must still take its lock and see none of A's through F_GETLK.
+fn phase3_image_locks(t: &mut Runner) {
+    use keel_core::vfs::ROOT;
+    use keel_linux_abi::{compartment, fs, process};
+    const PROGRAM: &[u8] = b"/test/lockshare";
+    let made = fs::with(|f| {
+        let image = f.create_dir(ROOT, b"lock-img", 0o755)?;
+        let file = f.create_file(image, b"shared", 0o644)?;
+        f.write_as(file, 0, &[0u8; 64], None)?;
+        f.freeze(image)?;
+        let comp = f.lookup(ROOT, ROOT, b"/comp")?;
+        for name in [&b"lock-a"[..], b"lock-b"] {
+            let tree = f.create_dir(comp, name, 0o755)?;
+            f.layer(tree, image, None)?;
+        }
+        Ok(())
+    });
+    let limits = keel_core::compartment::Limits {
+        processes: 4,
+        ..keel_core::compartment::Limits::UNLIMITED
+    };
+    let (Ok(()), Ok(a), Ok(b), Ok(file)) = (
+        made,
+        compartment::create(b"/comp/lock-a", limits),
+        compartment::create(b"/comp/lock-b", limits),
+        fs::read_file(PROGRAM),
+    ) else {
+        t.check("compartment.image_locks", false, "setting up");
+        return;
+    };
+    let start = |c: &alloc::sync::Arc<keel_core::compartment::Compartment>, mode: &[u8]| {
+        keel_linux_abi::exec::load_in(c.root(), &file, PROGRAM, &[PROGRAM, mode], &[])
+            .ok()
+            .and_then(|loaded| process::spawn_in(c, "lockshare", &loaded).ok())
+    };
+    let filler = start(&a, b"fill");
+    let filled = filler.is_some()
+        && (0..6000).any(|_| {
+            let found = fs::lookup(b"/comp/lock-a/filled").is_ok();
+            if !found {
+                sched::sleep_ms(10);
+            }
+            found
+        });
+    let tried = if filled {
+        start(&b, b"try").map(|s| {
+            join(s.thread);
+            sched::exit_status(s.thread)
+        })
+    } else {
+        None
+    };
+    process::kill_every(&a, |_| true);
+    if let Some(s) = filler {
+        join(s.thread);
+    }
+    let ok = filled && tried == Some(Some((0, None)));
+    t.check(
+        "compartment.image_locks",
+        ok,
+        "a file of a read-only image two compartments share has a lock list for each: one filling its list to the per-file cap does not refuse the other's lock, nor show it any of its locks",
+    );
+    if !ok {
+        kprintln!("  image locks: filled {filled}; try {tried:?}");
     }
 }
 
@@ -3742,6 +3816,31 @@ fn phase3_shared_mappings(t: &mut Runner) {
     if !ok {
         kprintln!(
             "  sharemap: {status:?}; cached pages {cached}; left in /tmp {left}; processes {processes} -> {processes_after}; frames outside the heap {frames} -> {frames_after}"
+        );
+    }
+}
+
+/// Phase 4 audit, J1: a process that exits with a shared mapping in place
+/// still has its stores written back. `user/tests/mapexec` (which passes
+/// under Linux too) copies itself into a file through a shared mapping in
+/// a child, once unmapping first and once exiting with it mapped, and
+/// executes each copy. Afterwards no shared page is cached and every frame
+/// is back.
+fn phase3_mapped_exit(t: &mut Runner) {
+    const PROGRAM: &[u8] = b"/test/mapexec";
+    let (cached_before, frames_before) = (keel_hal::vm::shared_pages(), frames_outside_heap());
+    let status = run_test_program(PROGRAM, &[PROGRAM]);
+    sched::sleep_ms(50);
+    let (cached, frames) = (keel_hal::vm::shared_pages(), frames_outside_heap());
+    let ok = status == Some((0, None)) && cached == cached_before && frames == frames_before;
+    t.check(
+        "exec.mapped_exit",
+        ok,
+        "a file written through a shared mapping by a process that exits without unmapping holds the stores, as on Linux: the copy it made of a program runs, and no page of it stays cached; every frame back",
+    );
+    if !ok {
+        kprintln!(
+            "  mapped exit: {status:?}; cached pages {cached_before} -> {cached}; frames outside the heap {frames_before} -> {frames}"
         );
     }
 }
@@ -5590,6 +5689,74 @@ fn phase3_private_tree_quota(t: &mut Runner) {
     if !ok {
         kprintln!(
             "  private tree quota: written {written:?}; tree holds {held}; reserved between launches {reserved_between:?}; reserved {before:?} -> {after:?}"
+        );
+    }
+}
+
+/// Phase 3 audit 4, J3: a launch asking for less tmpfs than its tree
+/// already holds never shrinks the tree's reservation below what it holds.
+/// A first compartment over a tree with a 16 MiB quota fills it; a second
+/// over the same tree asks for 1 MiB: it is made, its files are refused
+/// growth, and at least the 16 MiB stays reserved. Removing the tree gives
+/// it all back.
+fn phase3_tree_quota_shrink(t: &mut Runner) {
+    use keel_core::vfs::ROOT;
+    use keel_linux_abi::{compartment, fs};
+    let limits = |mib: usize| keel_core::compartment::Limits {
+        processes: 4,
+        tmpfs_bytes: mib << 20,
+        tmpfs_nodes: 64,
+        ..keel_core::compartment::Limits::UNLIMITED
+    };
+    let made = fs::with(|f| {
+        let comp = f.lookup(ROOT, ROOT, b"/comp")?;
+        f.create_dir(comp, b"shrink", 0o755)
+    });
+    let before = compartment::tmpfs_reserved().0;
+    let held = (16 << 20) - 4096;
+    let filled = compartment::create(b"/comp/shrink", limits(16))
+        .ok()
+        .and_then(|first| {
+            let quota = first.tmpfs().cloned();
+            fs::with(|f| {
+                let dir = f.lookup(ROOT, ROOT, b"/comp/shrink")?;
+                let ino = f.create_file_as(dir, b"big", 0o644, quota.as_ref())?;
+                f.write_as(ino, 0, &alloc::vec![1u8; held], quota.as_ref())
+            })
+            .ok()
+        });
+    let second = compartment::create(b"/comp/shrink", limits(1));
+    let reserved = compartment::tmpfs_reserved().0 - before;
+    let grows = second.as_ref().ok().map(|c| {
+        let quota = c.tmpfs().cloned();
+        fs::with(|f| {
+            let dir = f.lookup(ROOT, ROOT, b"/comp/shrink")?;
+            let ino = f.create_file_as(dir, b"more", 0o644, quota.as_ref())?;
+            f.write_as(ino, 0, &[2u8; 4096], quota.as_ref())
+        })
+    });
+    drop(second);
+    let _ = fs::with(|f| {
+        let dir = f.lookup(ROOT, ROOT, b"/comp/shrink")?;
+        let _ = f.unlink(dir, b"big");
+        let _ = f.unlink(dir, b"more");
+        let comp = f.lookup(ROOT, ROOT, b"/comp")?;
+        f.rmdir(comp, b"shrink")
+    });
+    let after = compartment::tmpfs_reserved().0;
+    let ok = made.is_ok()
+        && filled == Some(held)
+        && reserved >= held
+        && grows == Some(Err(keel_core::errno::Errno::ENOSPC))
+        && after == before;
+    t.check(
+        "compartment.tree_quota_shrink",
+        ok,
+        "a launch asking for less tmpfs than its tree holds keeps the tree's reservation at least what it holds and refuses it growth; removing the tree gives the reservation back",
+    );
+    if !ok {
+        kprintln!(
+            "  tree quota shrink: filled {filled:?}; reserved after the second launch {reserved} (tree holds {held}); its write {grows:?}; reserved {before} -> {after}"
         );
     }
 }

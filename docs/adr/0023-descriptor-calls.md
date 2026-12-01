@@ -199,3 +199,19 @@ These are the descriptor-level calls in the Wine traces
   (4,096 records, the next ENOLCK and nothing changed, a change adding no
   record allowed, room again after an unlock, another file unaffected).
   Without the cap it fails.
+
+## Amended: an image file's lock list is each compartment's own (fourth Phase 3 audit, J2)
+
+- **The gap.** A file of a read-only image is one node in every private
+  tree laid over it (ADR 0046), and the lock table was keyed by node, so
+  two compartments over one image shared one list. One could fill the
+  4,096-record cap with read locks and make the other's lock calls
+  ENOLCK, and `F_GETLK` showed each the other's locks.
+- **Now** locks are keyed by node and a scope (`keel_core::lock::FileKey`):
+  0 for ordinary files, the compartment's number for a frozen file
+  (`lock_file` in `fscalls.rs`). Nothing is lost: no compartment can hold
+  a write lock on a frozen file (opening it for writing copies it up
+  first), and read locks never conflict.
+- **Evidence:** `compartment.image_locks`: A fills its list to the cap,
+  and B, over the same image, still takes its lock and sees none of A's.
+  With one shared list, B's F_GETLK reports A's lock (exit 50).

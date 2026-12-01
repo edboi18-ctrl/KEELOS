@@ -70,6 +70,16 @@ covered"). The owner chose strict reservation over that trade
     launch, or any tree removed), the filesystem's free hook drops the
     entry and the reservation goes back.
 - **Two compartments over one tree at once** share its quota.
+- **Never less than the tree holds** (fourth Phase 3 audit, J3). A launch
+  asking for a lower limit than its tree already holds set the
+  reservation to the new limit, below what the tree held, so reserved
+  quotas could again add up past the tmpfs. Now the new limits are set
+  first (nothing grows past them from then), and the reservation is the
+  larger of each new limit and what the tree holds. The launch is let in,
+  and its files are refused growth until the tree is back within the
+  limit. `compartment.tree_quota_shrink`: a tree holding 16 MiB, then a
+  launch asking for 1 MiB: at least 16 MiB stays reserved and a write is
+  ENOSPC (with the old resize, 1 MiB was reserved).
 
 ## Evidence
 

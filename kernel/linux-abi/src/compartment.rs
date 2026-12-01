@@ -67,11 +67,32 @@ fn tree_quota(root: keel_core::vfs::Ino, limits: &Limits) -> Result<Option<Arc<Q
     }
     let mut trees = TREES.lock();
     if let Some(tree) = trees.get_mut(&root) {
-        if !tree.share.resize(limits) {
-            return Err(Errno::ENOSPC);
-        }
+        // The new limits first, so nothing over the tree grows past them
+        // from here; then the reservation, never below what the tree
+        // already holds (Phase 3 audit 4, J3): a launch asking for less
+        // than the tree has is let in, but its files are refused growth
+        // until the tree is back within the limit, and the shared tmpfs
+        // stays reserved for all of it.
+        let old = (tree.quota.bytes.limit(), tree.quota.nodes.limit());
         tree.quota.bytes.set_limit(limits.tmpfs_bytes);
         tree.quota.nodes.set_limit(limits.tmpfs_nodes);
+        let at_least = |limit: usize, used: usize| {
+            if limit == usize::MAX {
+                limit
+            } else {
+                limit.max(used)
+            }
+        };
+        let reserve = Limits {
+            tmpfs_bytes: at_least(limits.tmpfs_bytes, tree.quota.bytes.used()),
+            tmpfs_nodes: at_least(limits.tmpfs_nodes, tree.quota.nodes.used()),
+            ..*limits
+        };
+        if !tree.share.resize(&reserve) {
+            tree.quota.bytes.set_limit(old.0);
+            tree.quota.nodes.set_limit(old.1);
+            return Err(Errno::ENOSPC);
+        }
         return Ok(Some(tree.quota.clone()));
     }
     let share = tmpfs_shares().reserve(limits).ok_or(Errno::ENOSPC)?;

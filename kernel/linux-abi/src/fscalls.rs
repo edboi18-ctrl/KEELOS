@@ -860,7 +860,7 @@ static LOCK_WAIT: keel_hal::sched::WaitQueue = keel_hal::sched::WaitQueue::new()
 /// wakes F_SETLKW waiters if any went: a close of any descriptor of the
 /// file (`locks_remove_posix`), and a process's exit. Their charge goes
 /// with them; it is dropped outside the table's lock.
-pub fn release_locks(owner: u64, file: Option<Ino>) {
+pub fn release_locks(owner: u64, file: Option<keel_core::lock::FileKey>) {
     let (released, charge) = {
         let mut table = LOCKS.lock();
         match file {
@@ -881,14 +881,26 @@ pub fn release_locks(owner: u64, file: Option<Ino>) {
     }
 }
 
+/// The lock list `node`'s locks taken by a process of `compartment` are
+/// in ([`keel_core::lock::FileKey`]): its own for a file of a read-only
+/// image, so one compartment's records cannot fill another's cap or be
+/// seen through `F_GETLK` (Phase 3 audit 4, J2); the shared one otherwise.
+fn lock_file(node: Ino, compartment: u32) -> keel_core::lock::FileKey {
+    let frozen = fs::with(|fs| fs.is_frozen(node)).unwrap_or(false);
+    (node, if frozen { compartment } else { 0 })
+}
+
 /// What closing a handle does beyond dropping it: if it was a file, the
 /// process's locks on that file go (`filp_flush` -> `locks_remove_posix`,
 /// whatever other descriptors of it stay open).
 pub fn closed(p: &ProcessRef, handle: keel_core::handle::Handle<crate::process::Object>) {
     if let Object::File(file) = &handle.object {
         let node = file.lock().node;
-        let owner = p.lock().lock_owner;
-        release_locks(owner, Some(node));
+        let (owner, compartment) = {
+            let process = p.lock();
+            (process.lock_owner, process.member.compartment().id())
+        };
+        release_locks(owner, Some(lock_file(node, compartment)));
     }
     drop(handle);
 }
@@ -1072,6 +1084,7 @@ fn record_lock(p: &ProcessRef, fd: i32, cmd: u32, arg: u64) -> SysResult {
             process.member.compartment().id(),
         )
     };
+    let file = lock_file(node, compartment);
     if cmd == F_GETLK {
         let exclusive = match l_type {
             F_RDLCK => false,
@@ -1081,7 +1094,7 @@ fn record_lock(p: &ProcessRef, fd: i32, cmd: u32, arg: u64) -> SysResult {
         let found = LOCKS
             .lock()
             .locks
-            .conflict(node, owner, start, end, exclusive);
+            .conflict(file, owner, start, end, exclusive);
         match found {
             None => raw[0..2].copy_from_slice(&F_UNLCK.to_le_bytes()),
             Some(l) => {
@@ -1129,7 +1142,7 @@ fn record_lock(p: &ProcessRef, fd: i32, cmd: u32, arg: u64) -> SysResult {
     let attempt = || {
         let mut table = LOCKS.lock();
         let LockTable { locks, charges } = &mut *table;
-        let result = locks.set(node, who, start, end, request, |records| {
+        let result = locks.set(file, who, start, end, request, |records| {
             let bytes = records * LOCK_RECORD_BYTES;
             match charges.get_mut(&owner) {
                 Some(held) => held.resize(bytes),

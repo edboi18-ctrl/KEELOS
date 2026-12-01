@@ -196,6 +196,14 @@ pub const TEST_PROGRAMS: &[TestProgram] = &[
         host: false,
     },
     TestProgram {
+        path: "test/lockshare",
+        binary: "lockshare",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: false,
+    },
+    TestProgram {
         path: "test/wbrace",
         binary: "wbrace",
         args: &[],
@@ -320,6 +328,14 @@ pub const TEST_PROGRAMS: &[TestProgram] = &[
     TestProgram {
         path: "test/sharemap",
         binary: "sharemap",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: true,
+    },
+    TestProgram {
+        path: "test/mapexec",
+        binary: "mapexec",
         args: &[],
         env: &[],
         stdin: b"",

@@ -340,6 +340,14 @@ yet clear:
   `compartment.private_tree_quota` covers it.
 - H3 (F-0025, fixed): at most 4,096 record locks a file, ENOLCK beyond,
   so a lock change's interrupts-off time is bounded.
+- The fourth Phase 3 audit (`docs/PHASE3-AUDIT-4.md`) found the phase
+  clear for Phase 4, with three gaps to fix first. J1 (F-0026): a
+  process that exited with a shared mapping skipped the write-back;
+  fixed, `exec.mapped_exit` covers it. J2 (F-0027): compartments over
+  one image shared its files' lock lists; each now has its own,
+  `compartment.image_locks` covers it. J3 (F-0028): a lower tmpfs limit
+  shrank a tree's reservation below what it held; now never less,
+  `compartment.tree_quota_shrink` covers it.
 - The nightly security run on `main` (46432650622) failed one fuzzing
   shard on a race in the fuzzer's own check, not a leak: it read a run's
   memory charge after its last process had left the count but before its

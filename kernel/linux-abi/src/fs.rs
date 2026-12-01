@@ -159,24 +159,31 @@ pub fn object_mapped(object: u64, mapped: bool) {
         }
     };
     if last && let Ok(ino) = keel_core::vfs::Ino::try_from(object) {
-        keel_hal::vm::shared_write_back(object, |offset, take| {
+        keel_hal::vm::shared_write_back(object, |offset, page| {
             // Under the filesystem's lock: the page leaves the cache and
-            // its bytes reach the file in one step (Phase 3 audit 3, H1).
+            // its bytes reach the file in one step (Phase 3 audit 3, H1),
+            // or it goes back into the cache if they cannot (audit 4, J1).
             let _ = with(|fs| {
-                let Some(page) = take() else {
+                let Some(bytes) = page.take() else {
                     return Ok(());
                 };
                 // The bytes within the file, written only where they
                 // changed (a frozen image's file never does).
-                let size = fs.stat(ino)?.size;
-                if offset >= size {
-                    return Ok(());
-                }
-                let n = (size - offset).min(page.len() as u64) as usize;
-                let mut now = [0u8; 4096];
-                let read = fs.read(ino, offset, &mut now[..n])?;
-                if read != n || now[..n] != page[..n] {
-                    fs.write_as(ino, offset, &page[..n], None)?;
+                let written = (|| {
+                    let size = fs.stat(ino)?.size;
+                    if offset >= size {
+                        return Ok(());
+                    }
+                    let n = (size - offset).min(bytes.len() as u64) as usize;
+                    let mut now = [0u8; 4096];
+                    let read = fs.read(ino, offset, &mut now[..n])?;
+                    if read != n || now[..n] != bytes[..n] {
+                        fs.write_as(ino, offset, &bytes[..n], None)?;
+                    }
+                    Ok::<(), Errno>(())
+                })();
+                if written.is_err() {
+                    page.put_back();
                 }
                 Ok(())
             });
