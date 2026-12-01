@@ -24,6 +24,39 @@ F-0022 are the second Phase 3 audit's findings G1, G4, G2, G3, G6 and G7
 audit's H1, H2 and H3 (`docs/PHASE3-AUDIT-3.md`), and F-0026 to F-0028
 the fourth's J1, J2 and J3 (`docs/PHASE3-AUDIT-4.md`).
 
+### F-0028: a lower tmpfs limit shrank a tree's reservation below its use
+
+Found 2026-12-01 by the fourth Phase 3 audit (J3), with a probe: after a
+tree filled 64 MiB, a launch over it asking for 1 MiB cut its
+reservation to 1 MiB, and another tree could then reserve the rest: 224
+MiB promised with the first tree 63 MiB over its share.
+
+Cause. `tree_quota` resized a tree's reservation to the new launch's
+limits without looking at what the tree held.
+
+Fix (ADR 0050, amended): the reservation is never less than what the tree
+holds; the lower limit is set first, so the tree cannot grow meanwhile.
+
+Regression test: `compartment.tree_quota_shrink`; with the old resize,
+1 MiB is reserved for 16 MiB of files and the test fails.
+
+### F-0027: compartments over one image shared its files' lock lists
+
+Found 2026-12-01 by the fourth Phase 3 audit (J2), with a probe: while A
+held 4,096 read locks on a file of an image both compartments were laid
+over, B's read lock on it was ENOLCK, and B's F_GETLK reported A's lock.
+
+Cause. The lock table was keyed by inode, and an image's file is one
+inode in every tree over it; H3's per-file cap (F-0025) made the shared
+list a way for one compartment to refuse another's locks, and F_GETLK a
+way to see them.
+
+Fix (ADR 0023, amended): a frozen file's locks are kept in a list per
+compartment.
+
+Regression test: `compartment.image_locks`; with one shared list, B sees
+A's lock and the test fails.
+
 ### F-0026: a process that exited with a shared mapping skipped the write-back
 
 Found 2026-12-01 by the fourth Phase 3 audit (J1), with probes: four

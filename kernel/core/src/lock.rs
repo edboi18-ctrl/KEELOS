@@ -26,6 +26,15 @@ use crate::errno::Errno;
 /// spinlock with interrupts enabled (`posix_lock_inode`, `fs/locks.c`).
 pub const FILE_RECORD_LIMIT: usize = 4096;
 
+/// Which lock list a file's locks are in: its inode number, and a scope,
+/// 0 for a file every compartment shares one list of, or a compartment's
+/// number for a file of a read-only image, whose list is that
+/// compartment's own (Phase 3 audit 4, J2): no compartment can write-lock
+/// such a file (opening it for writing copies it up first) and read locks
+/// never conflict, so the lists lose nothing, and one compartment's
+/// records do not fill another's `FILE_RECORD_LIMIT`.
+pub type FileKey = (u64, u32);
+
 /// The largest offset (`OFFSET_MAX`, `include/linux/fs.h`: `LLONG_MAX`).
 pub const OFFSET_MAX: i64 = i64::MAX;
 
@@ -70,7 +79,7 @@ pub enum Request {
 /// holds, so the kernel can charge them (Phase 3 audit 2, G2).
 #[derive(Debug, Default)]
 pub struct Locks {
-    files: BTreeMap<u64, Vec<Lock>>,
+    files: BTreeMap<FileKey, Vec<Lock>>,
     held: BTreeMap<u64, usize>,
 }
 
@@ -102,7 +111,7 @@ impl Locks {
     /// reports, and why F_SETLK fails.
     pub fn conflict(
         &self,
-        file: u64,
+        file: FileKey,
         owner: u64,
         start: i64,
         end: i64,
@@ -125,7 +134,7 @@ impl Locks {
     /// `room` is not asked otherwise.
     pub fn set(
         &mut self,
-        file: u64,
+        file: FileKey,
         who: Owner,
         start: i64,
         end: i64,
@@ -213,7 +222,7 @@ impl Locks {
     /// Drops every lock `owner` holds on `file` (a close of any of its
     /// descriptors for the file: `locks_remove_posix`). Returns whether it
     /// held any, so the caller knows to wake waiters.
-    pub fn release(&mut self, file: u64, owner: u64) -> bool {
+    pub fn release(&mut self, file: FileKey, owner: u64) -> bool {
         let Some(locks) = self.files.get_mut(&file) else {
             return false;
         };
@@ -243,7 +252,7 @@ impl Locks {
     }
 
     /// The locks on `file`, in order (tests).
-    pub fn of(&self, file: u64) -> Vec<Lock> {
+    pub fn of(&self, file: FileKey) -> Vec<Lock> {
         self.files.get(&file).cloned().unwrap_or_default()
     }
 
@@ -291,11 +300,11 @@ mod tests {
             pid: owner as u32,
             compartment: 0,
         };
-        l.set(1, who, start, end, r, |_| true)
+        l.set((1, 0), who, start, end, r, |_| true)
     }
 
     fn spans(l: &Locks) -> Vec<(u64, i64, i64, bool)> {
-        l.of(1)
+        l.of((1, 0))
             .iter()
             .map(|k| (k.owner, k.start, k.end, k.exclusive))
             .collect()
@@ -309,11 +318,15 @@ mod tests {
         assert_eq!(set(&mut l, 3, 9, 9, Request::Exclusive), Err(Errno::EAGAIN));
         assert_eq!(set(&mut l, 3, 15, 20, Request::Exclusive), Ok(()));
         assert_eq!(
-            l.conflict(1, 4, 0, OFFSET_MAX, true).map(|k| k.owner),
+            l.conflict((1, 0), 4, 0, OFFSET_MAX, true).map(|k| k.owner),
             Some(1),
             "lowest start"
         );
-        assert_eq!(l.conflict(1, 4, 0, 4, false), None, "shared with shared");
+        assert_eq!(
+            l.conflict((1, 0), 4, 0, 4, false),
+            None,
+            "shared with shared"
+        );
         // The owner's own locks never conflict: it upgrades in place.
         set(&mut l, 1, 0, 3, Request::Exclusive).unwrap();
         assert_eq!(
@@ -363,10 +376,11 @@ mod tests {
             pid: 1,
             compartment: 0,
         };
-        l.set(2, who, 0, 9, Request::Exclusive, |_| true).unwrap();
+        l.set((2, 0), who, 0, 9, Request::Exclusive, |_| true)
+            .unwrap();
         set(&mut l, 2, 10, 19, Request::Exclusive).unwrap();
-        assert!(l.release(1, 1));
-        assert!(!l.release(1, 1));
+        assert!(l.release((1, 0), 1));
+        assert!(!l.release((1, 0), 1));
         assert_eq!(spans(&l), [(2, 10, 19, true)]);
         assert!(l.release_owner(1));
         assert_eq!(l.files(), 1);
@@ -384,12 +398,13 @@ mod tests {
         // Two records on file 1, one on file 2.
         set(&mut l, 1, 0, 9, Request::Exclusive).unwrap();
         set(&mut l, 1, 20, 29, Request::Exclusive).unwrap();
-        l.set(2, who(1), 0, 0, Request::Shared, |_| true).unwrap();
+        l.set((2, 0), who(1), 0, 0, Request::Shared, |_| true)
+            .unwrap();
         assert_eq!(l.held_by(1), 3);
         // A split would make 4: refused, with ENOLCK and nothing changed;
         // `room` is asked for the total after the change.
         let mut asked = None;
-        let refused = l.set(1, who(1), 4, 5, Request::Unlock, |n| {
+        let refused = l.set((1, 0), who(1), 4, 5, Request::Unlock, |n| {
             asked = Some(n);
             false
         });
@@ -397,16 +412,18 @@ mod tests {
         assert_eq!(spans(&l), [(1, 0, 9, true), (1, 20, 29, true)]);
         assert_eq!(l.held_by(1), 3);
         // A merge (3 records to 2 over both files) is never asked.
-        l.set(1, who(1), 10, 19, Request::Exclusive, |_| panic!("asked"))
-            .unwrap();
+        l.set((1, 0), who(1), 10, 19, Request::Exclusive, |_| {
+            panic!("asked")
+        })
+        .unwrap();
         assert_eq!(l.held_by(1), 2);
         // A conflict is EAGAIN before `room` is asked.
         assert_eq!(
-            l.set(1, who(2), 0, 0, Request::Shared, |_| panic!("asked")),
+            l.set((1, 0), who(2), 0, 0, Request::Shared, |_| panic!("asked")),
             Err(Errno::EAGAIN)
         );
         // Closing a file and exiting give the counts back.
-        assert!(l.release(2, 1));
+        assert!(l.release((2, 0), 1));
         assert_eq!(l.held_by(1), 1);
         set(&mut l, 2, 50, 50, Request::Shared).unwrap();
         assert!(l.release_owner(1));
@@ -421,14 +438,14 @@ mod tests {
             let owner = 1 + (i % 2) as u64;
             set(&mut l, owner, 2 * i, 2 * i, Request::Exclusive).unwrap();
         }
-        assert_eq!(l.of(1).len(), FILE_RECORD_LIMIT);
+        assert_eq!(l.of((1, 0)).len(), FILE_RECORD_LIMIT);
         let n = FILE_RECORD_LIMIT as i64;
         assert_eq!(
             set(&mut l, 1, 2 * n, 2 * n, Request::Exclusive),
             Err(Errno::ENOLCK)
         );
         assert_eq!(
-            l.of(1).len(),
+            l.of((1, 0)).len(),
             FILE_RECORD_LIMIT,
             "a refusal changes nothing"
         );
@@ -445,7 +462,10 @@ mod tests {
             pid: 1,
             compartment: 0,
         };
-        assert_eq!(l.set(2, who, 0, 0, Request::Exclusive, |_| true), Ok(()));
+        assert_eq!(
+            l.set((2, 0), who, 0, 0, Request::Exclusive, |_| true),
+            Ok(())
+        );
     }
 
     #[test]

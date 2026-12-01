@@ -383,13 +383,12 @@ fn shared_frame(object: u64, offset: u64) -> Option<Frame> {
     // Another fault may have made it meanwhile: the one in the cache is
     // the page, and this frame goes.
     if let Some(&cached) = cache.get(&(object, offset)) {
+        // Retained in this same hold of the lock, so the page cannot leave
+        // the cache first (Phase 3 audit 4, a note).
+        let got = memory::retain(cached).ok().map(|()| cached);
         drop(cache);
         let _ = memory::release(frame);
-        let cache = SHARED_PAGES.lock();
-        return match cache.get(&(object, offset)) {
-            Some(&again) if again == cached => memory::retain(cached).ok().map(|()| cached),
-            _ => None,
-        };
+        return got;
     }
     // The cache's reference, and the caller's.
     if memory::retain(frame).is_err() {
