@@ -330,6 +330,21 @@ limit (G1 to G3) and five smaller items. Fixed so far:
 - G7 (F-0022): shared file pages are written back and freed once nothing
   maps their file.
 
+The third Phase 3 audit (`docs/PHASE3-AUDIT-3.md`) found the phase not
+yet clear:
+- H1 (F-0023, blocking, fixed): G7's write-back read frames it held no
+  reference to, so another process's memory could be copied into a file.
+  `vm.write_back_race` covers it.
+- H2 (F-0024, fixed): a private root's quota and reservation now belong
+  to the tree, not to each launch's compartment;
+  `compartment.private_tree_quota` covers it.
+- H3 (F-0025, fixed): at most 4,096 record locks a file, ENOLCK beyond,
+  so a lock change's interrupts-off time is bounded.
+- The nightly security run on `main` (46432650622) failed one fuzzing
+  shard on a race in the fuzzer's own check, not a leak: it read a run's
+  memory charge after its last process had left the count but before its
+  address space was reaped. The fuzzer now waits for both (ADR 0047).
+
 Found on the way, both fixed:
 - **Timed sleeps woke up to 10 ms late.** `schedule()` recomputed the
   next wake-up from the threads already asleep, before marking the caller

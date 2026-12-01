@@ -339,3 +339,21 @@ waits now stop on `signal::should_stop`, which includes an exit request.
   are P4-S4.
 - **Security acceptance P3 item 5,** an independent review of the
   compartment code, needs a reviewer.
+
+## Amended: "empty" waits for the charge too (2026-11-30)
+
+- **What failed.** The nightly security run 46432650622 failed shard 4
+  after 896 runs: "after run 895: 0 processes and 65461 frames left in its
+  compartment; outside intact true". No panic, no hang, nothing outside
+  changed, and the session's free frames ended 87 short of where they
+  started, so the 256 MiB came back.
+- **Why.** A process leaves its compartment's count in its exit hook,
+  while its last thread still runs on its address space. The address
+  space, and the charge for its pages, goes only when that thread has
+  switched away for the last time and been reaped. Run 895 filled its
+  memory and ended on its own just before the check, which read the count
+  at 0 and the charge not yet given back.
+- **Change.** The fuzzer now waits, within its usual limit, until the
+  compartment has no process and nothing charged. A real leak still fails
+  at the limit. The kernel's order is unchanged: the count is of live
+  processes, and the charge follows its pages.

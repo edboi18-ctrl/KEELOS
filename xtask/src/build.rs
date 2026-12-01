@@ -196,6 +196,14 @@ pub const TEST_PROGRAMS: &[TestProgram] = &[
         host: false,
     },
     TestProgram {
+        path: "test/wbrace",
+        binary: "wbrace",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: false,
+    },
+    TestProgram {
         path: "test/waiter",
         binary: "waiter",
         args: &[],

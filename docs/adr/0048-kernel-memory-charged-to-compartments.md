@@ -295,6 +295,13 @@ and that a page can still be written in the system tree.
 
 ## Not yet covered
 
+- **exec holds two charges for a moment.** It charges the new program's
+  process structure and strings before its point of no return, and the
+  old charge goes only when it is replaced, so an exec near the
+  compartment's limit can be ENOMEM where it would fit afterwards (third
+  Phase 3 audit, a note). Accepted: the other order would let an exec fail
+  after the old program is gone.
+
 - **PTY_MAX is system-wide.** There are 64 pty pairs in all. A
   compartment granted /dev/ptmx can open them all within a 4 MiB charge,
   leaving none for other compartments. Linux has a system-wide limit as

@@ -77,15 +77,22 @@ impl Limits {
 #[derive(Debug)]
 pub struct Budget {
     used: AtomicUsize,
-    limit: usize,
+    limit: AtomicUsize,
 }
 
 impl Budget {
     pub fn new(limit: usize) -> Budget {
         Budget {
             used: AtomicUsize::new(0),
-            limit,
+            limit: AtomicUsize::new(limit),
         }
+    }
+
+    /// Sets a new limit. What is charged stays; below a lower limit no
+    /// more is admitted until enough is given back (a private tree's quota
+    /// when its manifest asks for less, Phase 3 audit 3, H2).
+    pub fn set_limit(&self, limit: usize) {
+        self.limit.store(limit, Ordering::Release);
     }
 
     /// Adds `n` if that keeps the count within the limit.
@@ -93,7 +100,8 @@ impl Budget {
     pub fn try_charge(&self, n: usize) -> bool {
         self.used
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(n).filter(|&total| total <= self.limit)
+                used.checked_add(n)
+                    .filter(|&total| total <= self.limit.load(Ordering::Acquire))
             })
             .is_ok()
     }
@@ -114,7 +122,7 @@ impl Budget {
     }
 
     pub fn limit(&self) -> usize {
-        self.limit
+        self.limit.load(Ordering::Acquire)
     }
 }
 
@@ -343,8 +351,36 @@ impl TmpfsShares {
     }
 }
 
-/// One compartment's reservation of the shared tmpfs, given back when it
-/// is dropped (with its compartment).
+impl Share {
+    /// Changes the reservation to `limits`' finite tmpfs parts: false,
+    /// changing nothing, if the growth does not fit.
+    pub fn resize(&mut self, limits: &Limits) -> bool {
+        let finite = |n: usize| if n == usize::MAX { 0 } else { n };
+        let (bytes, nodes) = (finite(limits.tmpfs_bytes), finite(limits.tmpfs_nodes));
+        let grow =
+            |budget: &Budget, from: usize, to: usize| to <= from || budget.try_charge(to - from);
+        if !grow(&self.shares.bytes, self.bytes, bytes) {
+            return false;
+        }
+        if !grow(&self.shares.nodes, self.nodes, nodes) {
+            if bytes > self.bytes {
+                self.shares.bytes.uncharge(bytes - self.bytes);
+            }
+            return false;
+        }
+        if bytes < self.bytes {
+            self.shares.bytes.uncharge(self.bytes - bytes);
+        }
+        if nodes < self.nodes {
+            self.shares.nodes.uncharge(self.nodes - nodes);
+        }
+        (self.bytes, self.nodes) = (bytes, nodes);
+        true
+    }
+}
+
+/// A reservation of the shared tmpfs for one tree's quota, given back
+/// when it is dropped.
 #[derive(Debug)]
 pub struct Share {
     shares: Arc<TmpfsShares>,
@@ -390,6 +426,14 @@ impl Compartment {
     /// long as it lives.
     pub fn holding(mut self, share: Share) -> Compartment {
         self._share = Some(share);
+        self
+    }
+
+    /// The same compartment, charging its files to `quota`, which another
+    /// compartment over the same tree may share (a private tree keeps one
+    /// quota across launches, Phase 3 audit 3, H2).
+    pub fn with_quota(mut self, quota: Arc<Quota>) -> Compartment {
+        self.tmpfs = Some(quota);
         self
     }
 

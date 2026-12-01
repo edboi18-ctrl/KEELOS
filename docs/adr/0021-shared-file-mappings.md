@@ -49,6 +49,19 @@ memory.
      until the file shrank or went, charged to no compartment: up to the
      file's size beside the file's own bytes. A page a new mapping holds
      meanwhile (a reference beyond the cache's) stays, charged to it.
+   - **Each page in one step** (since the third Phase 3 audit, H1). The
+     first write-back read each frame after dropping the cache's lock,
+     holding no reference to it: a second write-back of the same file
+     could free the frame meanwhile, and whoever was given it next had
+     their memory written into the file. Now, for each page and inside
+     the filesystem's lock, the cache's lock is taken, the page is
+     checked (still cached, no mapping holding it), read and removed,
+     and its bytes are written into the file before the filesystem's lock
+     is let go. A fault takes its reference to a cached frame under the
+     cache's lock too (`shared_frame`), and a lost race to insert a page
+     uses the one already cached. `read(2)`, `write(2)` and the fault
+     path's file read update or overlay the cached pages inside the
+     filesystem's lock, so the file and its pages change together.
 2. **Coherence with read(2) and write(2).** The cached frames hold the
    file's newest bytes:
    - `read` and `pread` copy cached pages over what tmpfs returns;

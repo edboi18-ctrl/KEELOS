@@ -39,7 +39,7 @@ exist in a release image at all, rather than being unreachable.
 
 | Feature | Holds | In |
 | --- | --- | --- |
-| `selftest` | the self-tests (`selftest.rs`), the options that start them, and the KASLR addresses that test boots print. It brings `debug-tracing`, which the self-tests check | test, fuzz and stress builds |
+| `selftest` | the self-tests (`selftest.rs`), the options that start them, and the KASLR addresses that test boots print. It brings `debug-tracing`, which the self-tests check, and `keel-hal`'s `test-hooks` (since the third Phase 3 audit): a pause a self-test can ask a shared-page write-back for, and a count of refused reads of unreferenced frames | test, fuzz and stress builds |
 | `debug-tracing` | `trace=` and `trace.pid=`, and the tracing code in `keel-linux-abi` (`trace.rs`) and `keel-hal` (the scheduler's) | test builds, and `cargo xtask run --trace` |
 
 - **xtask chooses** them per boot mode (`BootMode::kernel_features`). A

@@ -52,6 +52,25 @@ RAM, outside every compartment's memory limit (ADR 0048, "Not yet
 covered"). The owner chose strict reservation over that trade
 (2026-11-30).
 
+### Amended: the quota belongs to the tree (third Phase 3 audit, H2)
+
+- **The hole.** A private root (ADR 0046, `writable = "private"`) keeps
+  its files from one launch to the next, but each launch's compartment
+  had a fresh quota and gave its reservation back when it ended. So each
+  launch could add another whole quota of files: three 8 MiB launches
+  left 24 MiB in one tree with nothing reserved for it.
+- **Now** the quota and its reservation are kept with the tree, by its
+  root node, for as long as the tree exists (`TREES` in
+  `keel-linux-abi`'s `compartment.rs`):
+  - every compartment made over the tree charges its files to that one
+    quota, so the tree never holds more than it;
+  - a launch asking for other limits resizes the quota and its
+    reservation, ENOSPC if the growth does not fit;
+  - when the root node is freed (an ephemeral tree removed after its
+    launch, or any tree removed), the filesystem's free hook drops the
+    entry and the reservation goes back.
+- **Two compartments over one tree at once** share its quota.
+
 ## Evidence
 
 - **Host test** (`tmpfs_shares_are_reserved_while_a_compartment_lives`):
@@ -66,6 +85,12 @@ covered"). The owner chose strict reservation over that trade
   back.
 - **Mutation:** with no reservation, every creation succeeds and the test
   fails.
+- **`compartment.private_tree_quota`** (phase 3, H2): three compartments,
+  one after another, over one tree with an 8 MiB quota each write 8 MiB
+  of new files. The first succeeds and the others are ENOSPC; the tree
+  holds at most the quota; 8 MiB stays reserved between launches and
+  goes back when the tree is removed. With a fresh quota each launch,
+  all three succeed and the tree holds 25,153,536 bytes.
 
 ## Not yet covered
 
