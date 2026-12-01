@@ -52,9 +52,15 @@ This file is a work list in the same form as the earlier audits.
 - `cargo xtask test --timeout 2400`: phases 0, 1 (every scenario) and 2
   passed. Phase 3 main: 65/65, with the new `vm.write_back_race` and
   `compartment.private_tree_quota`.
-- Phase 3's scenarios (busybox_testsuite, conformance), its release
-  checks and the escape boot were still running when this file was first
-  committed. Their results are added in the next commit.
+- Phase 3's scenarios, in the same run:
+  - busybox_testsuite passed. BusyBox 1.37.0's suite: 896 pass, 27 fail,
+    12 skipped, 1 untested, in 1627 s. Every test that
+    `fixtures/busybox/keel-expected.txt` lists passed; the counts are the
+    same as in the earlier passes.
+  - conformance passed: all 42 programs match Linux.
+  - The release checks passed (`sr21.release_kernel`,
+    `sr21.release_ignores_options`).
+- `--phase 3 --scenario escape`: 9/9.
 - CI: run 46549905506 on `main` at `962fbfe` passed.
 - Probes for J1, J2 and J3 in a scratch worktree. Nothing in the
   repository was changed. Their code is at the end of this file.
