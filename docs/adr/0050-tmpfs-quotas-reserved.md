@@ -120,6 +120,13 @@ covered"). The owner chose strict reservation over that trade
   goes back when the tree is removed. With a fresh quota each launch,
   all three succeed and the tree holds 25,153,536 bytes.
 
+### The boot image is outside the caps (ADR 0052)
+
+The boot image's files are no longer counted against `TMPFS_LIMIT` and
+`NODE_LIMIT`; the caps grow by exactly what it holds. So the system
+tree's 32 MiB share is all for files written after boot, however large
+the image (Wine's alone is about 279 MB).
+
 ## Not yet covered
 
 - **tmpfs data is not in the memory limit.** A compartment's files are

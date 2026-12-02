@@ -1827,6 +1827,22 @@ impl Fs {
         self.bytes_used
     }
 
+    /// Unpacks the boot image (ADR 0052): as `unpack`, but its files and
+    /// nodes are not counted against the caps. Both caps grow by exactly
+    /// what the image added, so what is left for files written later is
+    /// what it was before. The image's size is bounded by the
+    /// hash-checked boot module it comes from (SR-27), not by the tmpfs
+    /// caps, and every byte of it still passes the allocation check.
+    pub fn unpack_image(&mut self, root: Ino, entries: &[cpio::Entry<'_>]) -> Result<usize, Errno> {
+        let (bytes, slots) = (self.bytes_used, self.slots);
+        let limits = (self.byte_limit, self.node_limit);
+        (self.byte_limit, self.node_limit) = (usize::MAX, usize::MAX);
+        let result = self.unpack(root, entries);
+        self.byte_limit = limits.0.saturating_add(self.bytes_used - bytes);
+        self.node_limit = limits.1.saturating_add(self.slots - slots);
+        result
+    }
+
     /// Unpacks a cpio archive beneath `root`. Every name must be a plain
     /// relative path (no `.` or `..` components); directories are created
     /// as needed. Members that are neither files nor directories (symbolic
@@ -2378,6 +2394,37 @@ mod tests {
             permissions: 0o644,
             data,
         }
+    }
+
+    /// ADR 0052: the image does not count against the caps. A 16-byte
+    /// image in a tree capped at 10 bytes and 3 nodes unpacks, and the
+    /// tree still takes exactly 10 more bytes and 2 more nodes (the root
+    /// is one).
+    #[test]
+    fn the_image_is_outside_the_caps() {
+        let mut fs = Fs::new(10);
+        fs.set_node_limit(3);
+        fs.unpack_image(
+            ROOT,
+            &[
+                entry(b"opt/a", cpio::Kind::File, b"0123456789"),
+                entry(b"opt/b", cpio::Kind::File, b"abcdef"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(fs.usage(), (16, 4));
+        assert_eq!(fs.limits(), (26, 6));
+        let f = fs.create_file(ROOT, b"f", 0o644).unwrap();
+        assert_eq!(fs.write(f, 0, b"0123456789"), Ok(10));
+        assert_eq!(fs.write(f, 10, b"x"), Err(Errno::ENOSPC));
+        fs.create_file(ROOT, b"g", 0o644).unwrap();
+        assert_eq!(fs.create_file(ROOT, b"h", 0o644), Err(Errno::ENOSPC));
+        // A plain unpack counts it: the same image does not fit.
+        let mut plain = Fs::new(10);
+        assert_eq!(
+            plain.unpack(ROOT, &[entry(b"a", cpio::Kind::File, b"0123456789x")]),
+            Err(Errno::ENOSPC)
+        );
     }
 
     #[test]

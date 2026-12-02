@@ -89,8 +89,32 @@ RUN ./configure --prefix=/opt/wine \
  && sed -i "s|^LDFLAGS = \$|LDFLAGS = -Wl,-rpath,'\$\$ORIGIN'|" Makefile \
  && grep -x "LDFLAGS = -Wl,-rpath,'\$\$ORIGIN'" Makefile \
  && make -j"$(nproc)" \
- && make install \
+ && make install-lib \
  && readelf -d /opt/wine/lib/wine/x86_64-unix/ws2_32.so | grep -F 'RUNPATH' | grep -F '$ORIGIN'
+
+# Trim (spec section 5, memory budget: "trim Wine (unused DLLs, tests,
+# debug symbols) before raising it"). Keel's root filesystem is in RAM.
+# - `make install-lib`, not `make install`: no headers, import libraries
+#   or build tools (widl, winebuild, winegcc, ...). Wine 11.0
+#   tools/makedep.c line 124 lists install-lib, install-dev,
+#   install-unixlib and install-test as separate targets.
+# - Debug information stripped: 909 MB installed (wine-image run
+#   46283401328) becomes about 279 MB (`du` below: 272,028 KiB in run
+#   46794916650, 2026-12-02). makedep's own
+#   strip (`install --strip-program`, lines 2461-2470 and 4794-4804) does
+#   not work here: Alpine's `install` is BusyBox's, which has no
+#   --strip-program and strips with the host `strip` only (BusyBox
+#   coreutils/install.c). So strip after installing: the ELF files with
+#   binutils' strip, the PE files with the PE cross-compiler's
+#   (configure.ac line 460 makes it Wine's x86_64 STRIP). --strip-debug
+#   keeps the symbol tables and the "Wine builtin DLL" mark at offset
+#   0x40 of each PE file, which Wine uses to tell its own DLLs from
+#   native ones (checked on the stripped tree; checked again below).
+RUN strip --strip-debug /opt/wine/bin/wine /opt/wine/bin/wineserver \
+      /opt/wine/lib/wine/x86_64-unix/* \
+ && x86_64-w64-mingw32-strip --strip-debug /opt/wine/lib/wine/x86_64-windows/* \
+ && head -c 80 /opt/wine/lib/wine/x86_64-windows/ntdll.dll | tail -c 16 | grep -F 'Wine builtin DLL' \
+ && du -s /opt/wine
 
 # The trace (spec section 10, "trace first"): on the CI runner's real
 # Linux kernel, through musl. The prefix is created first and traced on
