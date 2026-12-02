@@ -326,7 +326,9 @@ limit (G1 to G3) and five smaller items. Fixed so far:
 - G8: `host.procprobe` takes program paths up to PATH_MAX.
 - G6 (F-0021, ADR 0050): compartments' tmpfs quotas are reserved from the
   shared tmpfs, less a share for the system tree; creation is ENOSPC if
-  one does not fit.
+  one does not fit. The manifest's default quota is 32 MiB (owner's
+  decision, 2026-12-02, on the fourth audit's note), so seven default
+  compartments or private trees fit.
 - G7 (F-0022): shared file pages are written back and freed once nothing
   maps their file.
 

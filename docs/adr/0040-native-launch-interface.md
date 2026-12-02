@@ -147,7 +147,7 @@ manifest is valid TOML meaning the same.
 | `[[grant]]` | a directory mounted inside | refused until P3-S5 (needs mounts) |
 | `[display] allowed` | compositor connection | only `false` until Phase 5 |
 | `[network] allowed` | network | only `false` |
-| `[limits] memory_mb`, `processes`, `tmpfs_mb`, `tmpfs_nodes` | the compartment's limits | optional; default 256 MiB, 64, 64 MiB, 4096 |
+| `[limits] memory_mb`, `processes`, `tmpfs_mb`, `tmpfs_nodes` | the compartment's limits | optional; default 256 MiB, 64, 32 MiB (ADR 0050), 4096 |
 | `[limits] handles` | descriptors per process (ADR 0042) | 3 to 1024; 1024 when left out |
 
 Fail closed (SR-10): an unknown key or table, a value of the wrong type,

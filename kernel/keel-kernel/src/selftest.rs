@@ -5532,13 +5532,13 @@ fn phase3_dynamic(t: &mut Runner) {
 /// compartment that grows it.
 /// Phase 3 audit 2, G6: compartments' tmpfs quotas are reserved from
 /// the tmpfs they share, so together they can never fill it. Compartments
-/// with a 64 MiB quota are made until one is refused: as many fit as
-/// the 224 MiB compartments may reserve allows (less what others hold
-/// now), the next is ENOSPC, and once one ends another fits; when all
-/// have ended every reservation is back.
+/// with the manifest's default quota (32 MiB, ADR 0040) are made until one
+/// is refused: as many fit as the 224 MiB compartments may reserve allows
+/// (seven, less what others hold now), the next is ENOSPC, and once one
+/// ends another fits; when all have ended every reservation is back.
 fn phase3_tmpfs_shares(t: &mut Runner) {
     use keel_linux_abi::compartment;
-    const QUOTA: usize = 64 << 20;
+    const QUOTA: usize = 32 << 20;
     // A tree each: a tree's quota is reserved once, however many
     // compartments run over it (audit 3, H2).
     let _ = keel_linux_abi::fs::with(|f| {
@@ -5604,7 +5604,7 @@ fn phase3_tmpfs_shares(t: &mut Runner) {
     t.check(
         "compartment.tmpfs_shares",
         ok,
-        "compartments' tmpfs quotas are reserved from the tmpfs they share, less a share for the system tree: 64 MiB quotas fit as many times as the room allows, the next compartment is ENOSPC, removing one's tree makes room for another, and every reservation comes back with its tree",
+        "compartments' tmpfs quotas are reserved from the tmpfs they share, less a share for the system tree: 32 MiB quotas fit as many times as the room allows, the next compartment is ENOSPC, removing one's tree makes room for another, and every reservation comes back with its tree",
     );
     if !ok {
         kprintln!(
