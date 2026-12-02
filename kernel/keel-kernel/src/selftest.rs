@@ -2171,6 +2171,7 @@ fn phase3(t: &mut Runner) {
     phase3_memory_limit(t);
     phase3_tmpfs_quota(t);
     phase3_tmpfs_shares(t);
+    phase4_image_outside_limit(t);
     phase3_private_tree_quota(t);
     phase3_tree_quota_shrink(t);
     phase3_dynamic(t);
@@ -5522,6 +5523,36 @@ fn phase3_dynamic(t: &mut Runner) {
     );
     if !ok {
         kprintln!("  missing {missing:?}, fixed {refused:?}, with ld.so {runs:?}");
+    }
+}
+
+/// ADR 0052: the boot image's files are not counted against the tmpfs
+/// caps. The byte cap is TMPFS_LIMIT plus exactly the image's file bytes,
+/// and the node cap more than NODE_LIMIT, so compartments' reservations
+/// (ADR 0050) and the system tree's share are all left for files written
+/// after boot, however large the image.
+fn phase4_image_outside_limit(t: &mut Runner) {
+    let image: usize = keel_hal::boot::modules()
+        .find(|m| m.path.ends_with("/initramfs.cpio"))
+        .and_then(|m| keel_core::cpio::parse(m.data).ok())
+        .map_or(0, |entries| {
+            entries
+                .iter()
+                .filter(|e| e.kind == keel_core::cpio::Kind::File)
+                .map(|e| e.data.len())
+                .sum()
+        });
+    let (bytes, nodes) = keel_linux_abi::fs::with(|f| Ok(f.limits())).unwrap_or((0, 0));
+    let ok = image > 0
+        && bytes == keel_linux_abi::fs::TMPFS_LIMIT + image
+        && nodes > keel_core::vfs::NODE_LIMIT;
+    t.check(
+        "fs.image_outside_limit",
+        ok,
+        "the boot image's files are not counted against the tmpfs caps: the byte cap is 256 MiB plus exactly the image's file bytes, and the node cap is more than 65,536",
+    );
+    if !ok {
+        kprintln!("  image {image} bytes; caps {bytes} bytes, {nodes} nodes");
     }
 }
 

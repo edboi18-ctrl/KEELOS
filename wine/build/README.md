@@ -42,9 +42,9 @@
 
 Keel's root filesystem is in RAM, so the image is trimmed as the spec's
 memory budget asks (section 5): `make install-lib` instead of `make
-install`, then `strip --strip-debug` on every ELF and PE file. On
-wine-image run 46283401328's tree that takes the install from 909 MB to
-316 MB. Wine's own install-time strip needs `install --strip-program`,
+install`, then `strip --strip-debug` on every ELF and PE file. That
+takes the install from 909 MB (wine-image run 46283401328) to about
+279 MB (`du`: 272,028 KiB, run 46794916650); the `.tar.xz` is 32 MB. Wine's own install-time strip needs `install --strip-program`,
 which Alpine's BusyBox `install` does not have, so the Dockerfile strips
 after installing. Stripping keeps the "Wine builtin DLL" mark at offset
 0x40 of each PE file; the build checks it on `ntdll.dll`.

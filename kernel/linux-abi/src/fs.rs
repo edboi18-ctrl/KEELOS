@@ -10,8 +10,9 @@ use keel_core::vfs::{Device, Fs, Ino, ROOT};
 use keel_hal::sync::IrqMutex;
 use keel_hal::{boot, console, random};
 
-/// Cap on file data in the tmpfs. Phase 1 has one tree and 8 GB of RAM on
-/// the target; per-compartment caps replace this in Phase 3 (SR-8).
+/// Cap on file data written to the tmpfs after boot. The boot image's
+/// files are not counted (ADR 0052); the cap grows by their size.
+/// Compartments' quotas are reserved from it (ADR 0050).
 pub const TMPFS_LIMIT: usize = 256 << 20;
 
 static FS: IrqMutex<Option<Fs>> = IrqMutex::new(None);
@@ -84,7 +85,9 @@ pub fn init() -> Result<Report, InitError> {
     fs.set_clock(now);
     // A freed file's shared pages go with it (ADR 0021, 0022).
     fs.set_free_hook(node_freed);
-    let skipped = fs.unpack(ROOT, &entries).map_err(InitError::Unpack)?;
+    // The boot image is outside the caps (ADR 0052): TMPFS_LIMIT and
+    // NODE_LIMIT are what is left for files written after boot.
+    let skipped = fs.unpack_image(ROOT, &entries).map_err(InitError::Unpack)?;
     let dev = match fs.lookup(ROOT, ROOT, b"/dev") {
         Ok(dev) => dev,
         Err(_) => fs

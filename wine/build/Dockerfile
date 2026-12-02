@@ -98,8 +98,9 @@ RUN ./configure --prefix=/opt/wine \
 #   or build tools (widl, winebuild, winegcc, ...). Wine 11.0
 #   tools/makedep.c line 124 lists install-lib, install-dev,
 #   install-unixlib and install-test as separate targets.
-# - Debug information stripped: 909 MB installed becomes 316 MB (measured
-#   on wine-image run 46283401328's tree, 2026-12-02). makedep's own
+# - Debug information stripped: 909 MB installed (wine-image run
+#   46283401328) becomes about 279 MB (`du` below: 272,028 KiB in run
+#   46794916650, 2026-12-02). makedep's own
 #   strip (`install --strip-program`, lines 2461-2470 and 4794-4804) does
 #   not work here: Alpine's `install` is BusyBox's, which has no
 #   --strip-program and strips with the host `strip` only (BusyBox
