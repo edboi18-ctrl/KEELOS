@@ -45,8 +45,9 @@ compartment's quota is its share of it.
 
 ### The cost
 
-With the default quota (64 MiB), three compartments fit at once. A
-manifest asking for less fits more. Raising `TMPFS_LIMIT` makes room for
+With the default quota (32 MiB since 2026-12-02; 64 MiB before, see
+below), seven compartments fit at once. A manifest asking for less fits
+more. Raising `TMPFS_LIMIT` makes room for
 more, at the cost of memory headroom on the 8 GB target: tmpfs data is
 RAM, outside every compartment's memory limit (ADR 0048, "Not yet
 covered"). The owner chose strict reservation over that trade
@@ -81,6 +82,20 @@ covered"). The owner chose strict reservation over that trade
   launch asking for 1 MiB: at least 16 MiB stays reserved and a write is
   ENOSPC (with the old resize, 1 MiB was reserved).
 
+### Amended: the default quota is 32 MiB (2026-12-02)
+
+- **Why.** Since H2 a private tree keeps its reservation while no
+  program runs over it, so the default quota limits how many
+  private-root programs can be installed at all, not only how many run
+  at once. At 64 MiB that was three (fourth Phase 3 audit, notes).
+- **Decision (owner, 2026-12-02):** the manifest's default `tmpfs_mb`
+  is 32 MiB (`keel_manifest::Limits::DEFAULT`, ADR 0040), so seven
+  default compartments, or private trees, fit in the 224 MiB. A program
+  needing more asks for it with `[limits] tmpfs_mb`. The default node
+  quota stays 4,096 (seven fit in 61,440).
+- **Unchanged:** reservation stays strict. Quotas are still reserved
+  whole at creation, and never below what a tree holds.
+
 ## Evidence
 
 - **Host test** (`tmpfs_shares_are_reserved_while_a_compartment_lives`):
@@ -88,9 +103,12 @@ covered"). The owner chose strict reservation over that trade
     refused, taking nothing;
   - an unlimited part reserves nothing;
   - dropping the compartment gives its reservation back.
-- **`compartment.tmpfs_shares`** (phase 3): compartments with 64 MiB
-  quotas are made until refused. As many fit as the 224 MiB allows (less
-  what other compartments hold then: 3 in the boot), the next is
+- **Host test** (`seven_default_quotas_fit_the_launch_ceiling`, in
+  `user/manifest`): seven default quotas, bytes and nodes, fit in 224 MiB
+  and 61,440 nodes. With the old 64 MiB default it fails.
+- **`compartment.tmpfs_shares`** (phase 3): compartments with the
+  default 32 MiB quota are made until refused. As many fit as the
+  224 MiB allows (less what other compartments hold then), the next is
   ENOSPC, one ending makes room for another, and every reservation comes
   back.
 - **Mutation:** with no reservation, every creation succeeds and the test

@@ -70,12 +70,16 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// ADR 0040's defaults.
+    /// ADR 0040's defaults. The tmpfs quota is 32 MiB so that seven
+    /// default compartments' quotas fit in what compartments may reserve
+    /// of the shared tmpfs (224 MiB, ADR 0050); a private tree keeps its
+    /// reservation while idle, so this is also how many private-root
+    /// programs can be installed. A program needing more asks for it.
     pub const DEFAULT: Limits = Limits {
         memory_mb: 256,
         processes: 64,
         handles: 1024,
-        tmpfs_mb: 64,
+        tmpfs_mb: 32,
         tmpfs_nodes: 4096,
     };
 }
@@ -650,6 +654,22 @@ processes = 8
                 ..Limits::DEFAULT
             }
         );
+    }
+
+    /// ADR 0050 (amended 2026-12-02): seven default quotas, bytes and
+    /// nodes, fit in what keel-init's `LAUNCH_CEILING` lets compartments
+    /// reserve of the shared tmpfs: 224 MiB and 61,440 nodes.
+    #[test]
+    fn seven_default_quotas_fit_the_launch_ceiling() {
+        const RESERVABLE_MB: u64 = 224;
+        const RESERVABLE_NODES: u64 = 61440;
+        // What a manifest that names no tmpfs limits gets.
+        let l = parse(b"name = \"x\"\nexec = \"/x\"\n[root]\nbase = \"/r\"\n")
+            .unwrap()
+            .limits;
+        assert_eq!(l.tmpfs_mb, 32);
+        assert!(RESERVABLE_MB / l.tmpfs_mb >= 7);
+        assert!(RESERVABLE_NODES / l.tmpfs_nodes >= 7);
     }
 
     #[test]
