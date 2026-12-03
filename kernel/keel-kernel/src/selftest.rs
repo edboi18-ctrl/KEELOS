@@ -1229,6 +1229,43 @@ const FUZZ_RUN_LIMIT_MS: u64 = 600_000;
 /// from running for longer than this, the kernel failed to preempt the
 /// fuzz process (as before system calls became preemptible).
 const FUZZ_MAX_WAKE_MS: u64 = 5_000;
+/// A wake-up later than this is reported in full (`late_wake_report`):
+/// well under the limit above, and above every delay a passing nightly
+/// shard has shown (at most 404 ms). At most `FUZZ_LATE_REPORTS` a session.
+const FUZZ_REPORT_LATE_MS: u64 = 1_000;
+const FUZZ_LATE_REPORTS: u32 = 20;
+
+/// Stall diagnostics, after nightly run 47020182054's harness woke 42 s
+/// late with nothing in its log to say why. Over the gap: the timer ticks
+/// counted (about one a millisecond if interrupts stayed on), the context
+/// switches (none if one thread kept the CPU), and every thread's state
+/// and the system call it is in. Interrupts on and switches made, with
+/// the harness not run: the scheduler passed it over. Few ticks and no
+/// switches with a thread inside a call: that call held the CPU with
+/// interrupts off. Few ticks and no thread inside a call: the machine as
+/// a whole was stopped (the host).
+fn late_wake_report(late_ms: u64, gap_ms: u64, ticks: u64, switches: u64, run: u64, seed: u64) {
+    kprintln!(
+        "fuzz: late wake-up: {late_ms} ms late in run {run} (seed {seed}); over the {gap_ms} ms gap {ticks} timer ticks and {switches} context switches"
+    );
+    for t in sched::call_snapshot() {
+        match t.call {
+            Some((nr, ms)) => kprintln!(
+                "fuzz:   thread {} {} {}: in {} ({nr}) for {ms} ms",
+                t.id,
+                t.name,
+                t.state,
+                keel_linux_abi::syscall::call_name(nr)
+            ),
+            None => kprintln!(
+                "fuzz:   thread {} {} {}: not in a call",
+                t.id,
+                t.name,
+                t.state
+            ),
+        }
+    }
+}
 /// A run that makes no system call for this long is waiting, by itself
 /// or for its own children (since P3-S8 it can fork): it is killed, and
 /// must then end (ADR 0047).
@@ -1247,6 +1284,8 @@ struct FuzzReport {
     blocked: u64,
     /// Longest the harness thread waited past its one-second wake-up.
     worst_wake_ms: u64,
+    /// Late wake-ups reported in full so far.
+    late_reports: u32,
     /// Seed of a run after which something outside the fuzzer's
     /// compartment had changed, or the compartment had not emptied.
     escaped: Option<u64>,
@@ -1371,6 +1410,7 @@ fn fuzz_session(
         hung: None,
         blocked: 0,
         worst_wake_ms: 0,
+        late_reports: 0,
         escaped: None,
     };
     let Ok(file) = keel_linux_abi::fs::read_file(PATH) else {
@@ -1419,6 +1459,7 @@ fn fuzz_session(
         };
         let run_start = time::monotonic_nanos();
         let mut last_wake = run_start;
+        let (mut last_ticks, mut last_switches) = (time::ticks(), sched::switch_count());
         // System calls made, and when they last went up.
         let (mut seen, mut progress_at) = (keel_linux_abi::syscall::count(), run_start);
         let mut killed_at = None;
@@ -1427,7 +1468,19 @@ fn fuzz_session(
             let now = time::monotonic_nanos();
             let late_ms = (now - last_wake).saturating_sub(1_000_000_000) / 1_000_000;
             report.worst_wake_ms = report.worst_wake_ms.max(late_ms);
-            last_wake = now;
+            let (ticks, switches) = (time::ticks(), sched::switch_count());
+            if late_ms > FUZZ_REPORT_LATE_MS && report.late_reports < FUZZ_LATE_REPORTS {
+                report.late_reports += 1;
+                late_wake_report(
+                    late_ms,
+                    (now - last_wake) / 1_000_000,
+                    ticks - last_ticks,
+                    switches - last_switches,
+                    report.runs,
+                    run_seed,
+                );
+            }
+            (last_wake, last_ticks, last_switches) = (now, ticks, switches);
             if verbose && now >= next_report {
                 next_report = now + 60_000_000_000;
                 kprintln!(

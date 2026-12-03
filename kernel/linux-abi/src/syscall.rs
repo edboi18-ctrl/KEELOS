@@ -430,6 +430,15 @@ static SLOW_LOG: AtomicBool = AtomicBool::new(false);
 static SLOW_LOGGED: AtomicU64 = AtomicU64::new(0);
 const SLOW_LOG_MAX: u64 = 20;
 const SLOW_NS: u64 = 1_000_000_000;
+/// Calls over this are logged whatever the count above, with the timer
+/// ticks counted while they ran (the stall diagnostics after nightly run
+/// 47020182054: about one tick a millisecond means interrupts were on
+/// throughout; far fewer means they were off, or the whole machine was
+/// stopped). A blocking call that waits longer is logged too, which its
+/// arguments tell apart. At most `LONG_LOG_MAX` lines.
+const LONG_NS: u64 = 5_000_000_000;
+static LONG_LOGGED: AtomicU64 = AtomicU64::new(0);
+const LONG_LOG_MAX: u64 = 200;
 
 /// Lines the unimplemented-call log has printed (F-0005's regression
 /// test checks it stays bounded).
@@ -437,6 +446,11 @@ static UNIMPLEMENTED_LINES: AtomicU64 = AtomicU64::new(0);
 
 pub fn unimplemented_lines() -> u64 {
     UNIMPLEMENTED_LINES.load(Ordering::Relaxed)
+}
+
+/// A system call's name, or "unknown" (diagnostics).
+pub fn call_name(nr: u64) -> &'static str {
+    names::name(nr).unwrap_or("unknown")
 }
 
 pub fn set_slow_log(on: bool) {
@@ -468,9 +482,28 @@ fn handle_untraced(call: &SyscallArgs) -> i64 {
     if !SLOW_LOG.load(Ordering::Relaxed) {
         return dispatch(call);
     }
+    sched::enter_call(call.number);
     let start = time::monotonic_nanos();
+    let ticks = keel_hal::time::ticks();
     let result = dispatch(call);
     let took = time::monotonic_nanos() - start;
+    sched::leave_call();
+    if took > LONG_NS && LONG_LOGGED.fetch_add(1, Ordering::Relaxed) < LONG_LOG_MAX {
+        let a = call.args;
+        kprintln!(
+            "syscall: long: {} ({}) took {} ms with {} timer ticks; args {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} -> {result:#x}",
+            names::name(call.number).unwrap_or("unknown"),
+            call.number,
+            took / 1_000_000,
+            keel_hal::time::ticks() - ticks,
+            a[0],
+            a[1],
+            a[2],
+            a[3],
+            a[4],
+            a[5]
+        );
+    }
     if took > SLOW_NS && SLOW_LOGGED.fetch_add(1, Ordering::Relaxed) < SLOW_LOG_MAX {
         let a = call.args;
         kprintln!(
