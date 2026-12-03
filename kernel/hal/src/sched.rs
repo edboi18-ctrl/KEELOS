@@ -75,6 +75,89 @@ struct Thread {
     /// Its group for CPU share: its compartment's ID, 0 for kernel
     /// threads and the system compartment (ADR 0042).
     group: u32,
+    /// The system call it is in while switched out, for stall diagnostics
+    /// (`call_snapshot`); the running thread's is in `CALL`.
+    call: CallSlot,
+}
+
+/// A system call in progress: its number and when it began, or `NO_CALL`.
+#[derive(Clone, Copy)]
+struct CallSlot {
+    nr: u64,
+    since_ns: u64,
+}
+
+const NO_CALL: CallSlot = CallSlot {
+    nr: u64::MAX,
+    since_ns: 0,
+};
+
+/// The running thread's system call (the fuzzer's stall diagnostics, after
+/// a 42 s harness wake-up delay in nightly run 47020182054 that its logs
+/// could not explain). Kept in atomics rather than in `Thread` so a system
+/// call need not take the scheduler lock: `schedule` saves it into the
+/// outgoing thread and loads the incoming thread's. One CPU (D8), and both
+/// are written only by the running thread or by `schedule` with interrupts
+/// off, so the pair is never seen half-written by `schedule`.
+static CALL_NR: AtomicU64 = AtomicU64::new(u64::MAX);
+static CALL_SINCE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Records that the running thread entered system call `nr`.
+pub fn enter_call(nr: u64) {
+    CALL_SINCE_NS.store(time::monotonic_nanos(), Ordering::Relaxed);
+    CALL_NR.store(nr, Ordering::Relaxed);
+}
+
+/// Records that the running thread left its system call.
+pub fn leave_call() {
+    CALL_NR.store(u64::MAX, Ordering::Relaxed);
+}
+
+/// One thread as `call_snapshot` sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct ThreadCall {
+    pub id: u64,
+    pub name: &'static str,
+    /// "running", "ready", "sleeping", "blocked" or "exited".
+    pub state: &'static str,
+    /// The system call it is in and for how long, in milliseconds.
+    pub call: Option<(u64, u64)>,
+}
+
+/// Every thread's state and the system call it is in (diagnostics).
+pub fn call_snapshot() -> Vec<ThreadCall> {
+    let guard = SCHED.lock();
+    let Some(sched) = guard.as_ref() else {
+        return Vec::new();
+    };
+    let now = time::monotonic_nanos();
+    sched
+        .threads
+        .iter()
+        .map(|(&id, t)| {
+            let slot = if id == sched.current {
+                CallSlot {
+                    nr: CALL_NR.load(Ordering::Relaxed),
+                    since_ns: CALL_SINCE_NS.load(Ordering::Relaxed),
+                }
+            } else {
+                t.call
+            };
+            ThreadCall {
+                id,
+                name: t.name,
+                state: match t.state {
+                    State::Running => "running",
+                    State::Ready => "ready",
+                    State::Sleeping { .. } => "sleeping",
+                    State::Blocked => "blocked",
+                    State::Exited => "exited",
+                },
+                call: (slot.nr != u64::MAX)
+                    .then(|| (slot.nr, now.saturating_sub(slot.since_ns) / 1_000_000)),
+            }
+        })
+        .collect()
 }
 
 /// A user thread's first entry to user mode.
@@ -176,6 +259,7 @@ pub fn init() -> Result<(), SchedError> {
         interrupted: false,
         exit_request: None,
         group: 0,
+        call: NO_CALL,
     });
     let mut sched = Scheduler {
         threads: BTreeMap::new(),
@@ -264,6 +348,7 @@ fn new_thread(name: &'static str, entry: fn(), id: u64) -> Result<Box<Thread>, S
         interrupted: false,
         exit_request: None,
         group: 0,
+        call: NO_CALL,
     }))
 }
 
@@ -980,6 +1065,10 @@ fn schedule(next_state: State) {
         .threads
         .get_mut(&current_id)
         .expect("current thread exists");
+    current.call = CallSlot {
+        nr: CALL_NR.load(Ordering::Relaxed),
+        since_ns: CALL_SINCE_NS.load(Ordering::Relaxed),
+    };
     current.fpu.save();
     let save: *mut u64 = &raw mut current.rsp;
 
@@ -988,6 +1077,8 @@ fn schedule(next_state: State) {
         .get_mut(&next_id)
         .expect("ready thread exists");
     next.state = State::Running;
+    CALL_SINCE_NS.store(next.call.since_ns, Ordering::Relaxed);
+    CALL_NR.store(next.call.nr, Ordering::Relaxed);
     next.fpu.restore();
     let load = next.rsp;
     // Tell the entry code about the incoming thread, and switch to its

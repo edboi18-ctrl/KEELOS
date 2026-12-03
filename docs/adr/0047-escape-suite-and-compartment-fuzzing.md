@@ -357,3 +357,31 @@ waits now stop on `signal::should_stop`, which includes an exit request.
   compartment has no process and nothing charged. A real leak still fails
   at the limit. The kernel's order is unchanged: the count is of live
   processes, and the charge follows its pages.
+
+## Amended: stall diagnostics (2026-12-03)
+
+- **The failure.** Nightly run 47020182054 (main at 49b1e19) failed
+  shard 2 on the responsiveness check alone: once, between minutes 49
+  and 50, the harness woke 42,030 ms late (limit 5,000; the seven other
+  shards' worst was 404 ms). No panic, hung run, escape, fault or leak.
+  The log could not say why: the slow-call log had used its 20 lines in
+  the first minute. Replaying the seed (752322914572) and the 98 runs
+  after it under TCG gave a worst delay of 13 ms.
+- **Two explanations fit:** the host stopped the virtual machine for
+  ~42 s (QEMU's clocks run on), or a call held the CPU with interrupts
+  off, or the scheduler passed the harness over, for that long.
+- **Now logged**, to tell them apart if it happens again:
+  - at any harness wake-up over 1 s late (at most 20 a session): the
+    gap, the timer ticks and context switches counted over it, and every
+    thread's state and the system call it is in, how long
+    (`sched::call_snapshot`; the running thread's call is kept in two
+    atomics that `schedule` saves and restores, so a system call takes
+    no lock for it);
+  - every system call over 5 s (at most 200), with the timer ticks
+    counted while it ran: about one a millisecond means interrupts were
+    on.
+- **Reading it:** ticks and switches normal with the harness not run:
+  the scheduler. Few ticks, no switches, a thread inside a call: that
+  call, with interrupts off. Few ticks and no thread in a call: the host.
+- **Checked** with the thresholds lowered to 0 ms and 1 s for a 2-minute
+  session: the lines appear as above, about 1,000 ticks a second.
