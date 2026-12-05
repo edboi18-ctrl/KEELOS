@@ -23,6 +23,41 @@ F-0022 are the second Phase 3 audit's findings G1, G4, G2, G3, G6 and G7
 (`docs/PHASE3-AUDIT-2.md`). F-0023 to F-0025 are the third Phase 3
 audit's H1, H2 and H3 (`docs/PHASE3-AUDIT-3.md`), and F-0026 to F-0028
 the fourth's J1, J2 and J3 (`docs/PHASE3-AUDIT-4.md`).
+F-0029 was found on 2026-12-05 by the nightly fuzzing run.
+
+### F-0029: the HPET clock could jump 42.9 s ahead and then back
+
+Found 2026-12-05 by the nightly security run on f012a94 (run
+47517839667, shard 0, seed 760285434672): after 24 minutes the kernel
+panicked with "attempt to subtract with overflow" at
+`kernel/linux-abi/src/syscall.rs:489`, the slow-call log's
+`monotonic_nanos() - start`, so the clock had gone back during a system
+call. The same shard-hour on 2026-12-03 (run 47020182054, shard 2) saw a
+42,030 ms late wake-up and no other fault. Every CI runner's TSC is not
+invariant, so the kernel's clock there is the HPET. Replaying the run's
+own seed (760285435483) for 10 minutes passed: the fault follows timing,
+not the seed.
+
+Cause. `hpet_counter` read the 64-bit main counter with one 64-bit load.
+QEMU before 9.1 accepts only 4-byte accesses to its HPET (`hpet_ram_ops`
+in `hw/timer/hpet.c`, v8.2.2, the version on ubuntu-24.04 runners), so it
+serves that load as two reads, 0F0h then 0F4h (`flatview_read_continue`
+and `memory_access_size` in `system/physmem.c`), each from a fresh
+counter value. When the low half rolled over between them, the value was
+2^32 counts (42,949.67 ms at QEMU's 10 ns period) ahead, and the next read
+went back by as much. The HPET specification warns of this (section
+2.4.7: "some platforms may break the 64 bit read into two 32 bit reads").
+The 2026-12-03 delay fits one such read: the harness reports a wait
+as late by its length less 1 s, and a wait cut short when its run ended
+about 80 ms in, read 42,949.67 ms ahead, is reported 42,030 ms late.
+
+Fix: the counter is read as section 2.4.7 says, in 32-bit halves: high,
+low, high again, until both high reads agree
+(`keel_core::hpet::read_split_counter`).
+
+Regression tests: `hpet::tests` in keel-core, with a counter that runs
+on between half reads. Reading low then high without a retry (QEMU's
+order) fails all three; dropping the second high read fails two.
 
 ### F-0028: a lower tmpfs limit shrank a tree's reservation below its use
 

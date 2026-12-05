@@ -20,6 +20,7 @@ pub mod fairq;
 
 pub mod frame;
 pub mod handle;
+pub mod hpet;
 pub mod keyboard;
 pub mod lock;
 pub mod paging;

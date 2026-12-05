@@ -379,6 +379,7 @@ built).
 | --- | --- | --- |
 | P4-T1 | Minimal Wine build | Trimmed: `make install-lib` and debug information stripped, 909 MB to about 279 MB installed, 32 MB as `.tar.xz` (`wine/build/README.md`). wine-image run 46794916650 built it and ran `wine cmd /c echo hello` (prints `hello`, exit 0). Release asset for the owner to upload: `wine-11.0-musl-x86_64.tar.xz` from that run, SHA-256 `1f72b28f89061332d25a24468838fe118be1d1eda6e3f234e0fc2d68879224c2`. |
 | P4-T3 (part) | Room for Wine in the image | ADR 0052: the boot image's files are not counted against the tmpfs caps, which grow by exactly what it holds; files written after boot keep 256 MiB and 65,536 nodes. Host test `the_image_is_outside_the_caps` and boot test `fs.image_outside_limit`, each mutation-checked. |
+| (finding) | F-0029: torn HPET clock reads | Found by the 2026-12-05 nightly fuzz (shard 0 panicked: the clock went back 42.9 s during a system call). QEMU before 9.1 splits a 64-bit HPET read into two 32-bit reads; the counter is now read high, low, high (HPET spec section 2.4.7). Host tests `hpet::tests` in keel-core, mutation-checked. |
 
 ## Test results (local, QEMU 8.2.2 TCG, OVMF, Ubuntu 24.04)
 
