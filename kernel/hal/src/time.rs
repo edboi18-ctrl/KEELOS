@@ -49,8 +49,27 @@ fn hpet_write(offset: u64, value: u64) {
     unsafe { ((base + offset) as *mut u64).write_volatile(value) }
 }
 
+fn hpet_read32(offset: u64) -> u32 {
+    let base = HPET_BASE.load(Ordering::Acquire);
+    // SAFETY: as in `hpet_read`; `offset` is the low (0F0h) or high (0F4h)
+    // half of the main counter, both allowed 32-bit access offsets (IA-PC
+    // HPET Specification 1.0a, section 2.3.7, rule 1).
+    unsafe { ((base + offset) as *const u32).read_volatile() }
+}
+
+/// The main counter, read as two 32-bit halves: high, low, high again,
+/// repeated until both high reads agree (IA-PC HPET Specification 1.0a,
+/// section 2.4.7). A single 64-bit read is not safe: that section notes
+/// that some platforms split it into two 32-bit reads, and QEMU before 9.1
+/// does (its HPET region accepts 4-byte accesses only, `hpet_ram_ops` in
+/// `hw/timer/hpet.c` v8.2.2, so `flatview_read_continue` in
+/// `system/physmem.c` reads 0F0h then 0F4h, each from a fresh counter
+/// value). When the low half rolled over between those two reads the value
+/// was 2^32 counts (42.9 s at QEMU's 100 MHz) ahead, and the next read went
+/// back by as much: the fuzzer's 42 s late wake-up (2026-12-03) and its
+/// subtraction-overflow panic (2026-12-05).
 fn hpet_counter() -> u64 {
-    hpet_read(0xF0)
+    keel_core::hpet::read_split_counter(|| hpet_read32(0xF4), || hpet_read32(0xF0))
 }
 
 /// Busy-waits for `nanos` nanoseconds by the HPET.
