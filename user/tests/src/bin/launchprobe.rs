@@ -124,6 +124,7 @@ fn child(mode: &[u8]) -> i32 {
         // and prefix images. `layered` is a first launch (exit 46),
         // `layered-again` a later one of the same private tree (47).
         b"layered" | b"layered-again" => layered(mode == b"layered-again"),
+        b"wineenv" => wine_env(),
         b"manifest" | b"manifest-full" => {
             let full = mode == b"manifest-full";
             if (sys::getppid() == ENOSYS) == full {
@@ -707,12 +708,125 @@ fn layered(again: bool) -> i32 {
     46
 }
 
+/// The `wineenv` child mode (P4-T4): what Wine needs of its compartment,
+/// run under the Wine manifest's root and environment
+/// (`xtask/src/wine.rs`). Wine 11.0 sources checked:
+/// - `HOME` and `USER` set: `set_home_dir` (dlls/ntdll/unix/loader.c,
+///   lines 406-426) then never calls getpwuid, so no /etc/passwd is read;
+/// - `WINEPREFIX` absolute (`set_config_dir`, same file);
+/// - the prefix owned by the caller's uid (`setup_config_dir`,
+///   dlls/ntdll/unix/server.c line 1346), and so the server directory
+///   `/tmp/.wine-<uid>` it makes (line 1311, checked at 1420; the server
+///   side is server/request.c line 647), which needs `/tmp` writable;
+/// - the prefix writable (wineboot rewrites `.update-timestamp`).
+///
+/// `struct stat` on x86-64 (Linux arch/x86/include/uapi/asm/stat.h at
+/// v6.12): st_ino at 8, st_mode at 24, st_uid at 28.
+fn wine_env() -> i32 {
+    const S_IFMT: u32 = 0o170000;
+    const S_IFDIR: u32 = 0o040000;
+    const S_IFREG: u32 = 0o100000;
+    const O_TRUNC: u64 = 0o1000;
+    let field = |st: &[u8; 144], at: usize| {
+        u32::from_le_bytes([st[at], st[at + 1], st[at + 2], st[at + 3]])
+    };
+    let ino = |st: &[u8; 144]| u64::from_le_bytes(st[8..16].try_into().unwrap_or([0; 8]));
+    // The environment, exactly as the manifest gives it.
+    if WINE_ENV_SEEN.load(core::sync::atomic::Ordering::Relaxed) != WINE_ENV.len() as u8 {
+        return 80;
+    }
+    // Keel's processes run as root; the prefix must be the caller's.
+    let uid = sys::getuid();
+    let mut st = [0u8; 144];
+    if uid != 0
+        || sys::stat(c"/home/wine/.wine", &mut st) != 0
+        || i64::from(field(&st, 28)) != uid
+        || field(&st, 24) & S_IFMT != S_IFDIR
+    {
+        return 81;
+    }
+    // The prefix is the template: its registry as wineboot wrote it.
+    if !contents(c"/home/wine/.wine/system.reg")
+        .is_some_and(|(b, n)| b[..n].starts_with(b"WINE REGISTRY Version 2\n"))
+    {
+        return 82;
+    }
+    // The prefix is writable: a file of the template copied up.
+    let fd = sys::open(
+        c"/home/wine/.wine/.update-timestamp",
+        sys::O_WRONLY | sys::O_CREAT | O_TRUNC,
+        0o644,
+    );
+    if fd < 0 || sys::write(fd as i32, b"0\n") != 2 {
+        return 83;
+    }
+    sys::close(fd as i32);
+    // /tmp is writable, and the server directory Wine makes there is the
+    // caller's, mode 0700.
+    if sys::mkdir(c"/tmp/.wine-0", 0o700) != 0
+        || sys::stat(c"/tmp/.wine-0", &mut st) != 0
+        || i64::from(field(&st, 28)) != uid
+        || field(&st, 24) & 0o7777 != 0o700
+    {
+        return 84;
+    }
+    let made = sys::open(c"/tmp/.wine-0/probe", sys::O_WRONLY | sys::O_CREAT, 0o600);
+    if made < 0 {
+        return 85;
+    }
+    sys::close(made as i32);
+    // Only calls Wine's trace has: the manifest gets the `default`
+    // allowlist (ADR 0041), and rmdir is not among them (ENOSYS), so the
+    // directory stays; the ephemeral root goes with the compartment.
+    if sys::unlink(c"/tmp/.wine-0/probe") != 0 {
+        return 86;
+    }
+    // Wine itself, and the libc name its programs ask for (DT_NEEDED
+    // libc.musl-x86_64.so.1), the musl loader under another name.
+    let mut loader = [0u8; 144];
+    if sys::stat(c"/opt/wine/bin/wineserver", &mut st) != 0
+        || field(&st, 24) != S_IFREG | 0o755
+        || sys::stat(c"/lib/ld-musl-x86_64.so.1", &mut loader) != 0
+        || sys::stat(c"/lib/libc.musl-x86_64.so.1", &mut st) != 0
+        || ino(&st) != ino(&loader)
+    {
+        return 87;
+    }
+    48
+}
+
+/// The Wine manifest's environment (`xtask/src/wine.rs`, `ENV`), and how
+/// many of its entries this process was given.
+const WINE_ENV: [&[u8]; 6] = [
+    b"HOME=/home/wine",
+    b"USER=wine",
+    b"WINEPREFIX=/home/wine/.wine",
+    b"WINEDEBUG=-all",
+    b"TMPDIR=/tmp",
+    b"PATH=/opt/wine/bin",
+];
+static WINE_ENV_SEEN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
 /// Whether GREETING=hello was in the environment (the manifest mode).
 static ENV_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn main(startup: &Startup) -> i32 {
     ENV_SEEN.store(
         startup.env().any(|e| e == b"GREETING=hello"),
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    // Each of the Wine environment's entries once, and nothing else.
+    let env_count = startup.env().count();
+    let wine_seen = WINE_ENV
+        .iter()
+        .filter(|want| startup.env().filter(|e| e == *want).count() == 1)
+        .count();
+    WINE_ENV_SEEN.store(
+        if env_count == WINE_ENV.len() {
+            wine_seen as u8
+        } else {
+            0
+        },
         core::sync::atomic::Ordering::Relaxed,
     );
     let mut args = startup.args();

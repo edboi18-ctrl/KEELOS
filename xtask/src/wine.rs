@@ -56,6 +56,55 @@ fn url(asset: &Asset) -> String {
     )
 }
 
+/// The environment of every Wine compartment (P4-T4, ADR 0054). Wine
+/// 11.0's own code decides each:
+/// - `HOME` and `USER`: with both set, `set_home_dir`
+///   (dlls/ntdll/unix/loader.c, lines 406-426) never calls getpwuid, so
+///   no /etc/passwd is needed. The build's trace read it in every process
+///   only because Docker sets no `USER`.
+/// - `WINEPREFIX`: an absolute path (`set_config_dir`, same file), where
+///   the prefix template is laid.
+/// - `WINEDEBUG=-all`: as the build's trace ran; a bring-up run turns
+///   channels on.
+/// - `TMPDIR=/tmp`, the spec's list. Wine's server directory is
+///   `/tmp/.wine-<uid>` whatever it says (dlls/ntdll/unix/server.c line
+///   1311, server/request.c line 647), so `/tmp` must be writable: it is
+///   a directory of the compartment's private tree.
+/// - `PATH=/opt/wine/bin`: Wine's programs, and nothing else in the root.
+pub const ENV: [&str; 6] = [
+    "HOME=/home/wine",
+    "USER=wine",
+    "WINEPREFIX=/home/wine/.wine",
+    "WINEDEBUG=-all",
+    "TMPDIR=/tmp",
+    "PATH=/opt/wine/bin",
+];
+
+/// A manifest (ADR 0040) running `exec` with `args` in a Wine compartment:
+/// `base` and `prefix` laid as read-only images under a `writable` private
+/// tree (ADR 0046), with [`ENV`].
+pub fn manifest(
+    name: &str,
+    exec: &str,
+    args: &[&str],
+    base: &str,
+    prefix: &str,
+    writable: &str,
+) -> String {
+    let list = |items: &[&str]| {
+        items
+            .iter()
+            .map(|item| format!("\"{item}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "name = \"{name}\"\nexec = \"{exec}\"\nargs = [{}]\nenv = [{}]\n[root]\nbase = \"{base}\"\nprefix = \"{prefix}\"\nwritable = \"{writable}\"\n",
+        list(args),
+        list(&ENV)
+    )
+}
+
 /// Returns the members of the verified archive, downloading it first if
 /// needed.
 pub fn members(asset: &Asset) -> Result<Vec<tar::Entry>> {
@@ -147,6 +196,32 @@ mod tests {
         assert_eq!(xz[7], 0x00, "lzma-rs writes check type None");
         let error = unpack(&xz).unwrap_err().to_string();
         assert!(error.contains("CRC64"), "{error}");
+    }
+
+    /// The manifest parses (keel-launch's parser), with the environment in
+    /// order, and launchprobe's `wineenv` mode expects that environment.
+    #[test]
+    fn the_manifest_carries_the_environment() {
+        let text = manifest(
+            "wine-env",
+            "/test/launchprobe",
+            &["child", "wineenv"],
+            "/apps/wine",
+            "/apps/wine-prefix",
+            "ephemeral",
+        );
+        let parsed = keel_manifest::parse(text.as_bytes()).unwrap();
+        let env: Vec<&[u8]> = parsed.env().collect();
+        let want: Vec<&[u8]> = ENV.iter().map(|e| e.as_bytes()).collect();
+        assert_eq!(env, want);
+        assert_eq!(parsed.root(), b"/apps/wine");
+        let probe = std::fs::read_to_string(
+            crate::util::workspace_root().join("user/tests/src/bin/launchprobe.rs"),
+        )
+        .unwrap();
+        for entry in ENV {
+            assert!(probe.contains(&format!("b\"{entry}\",")), "{entry}");
+        }
     }
 
     /// The URLs name the pinned release and files, and the hashes are

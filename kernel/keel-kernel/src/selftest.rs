@@ -5590,9 +5590,54 @@ fn phase3_dynamic(t: &mut Runner) {
 fn phase4(t: &mut Runner) {
     phase4_wine_image(t);
     phase4_wine_prefix(t);
+    phase4_wine_env(t);
 }
 
-/// P4-T3: the prefix template arrives with Wine, at `/opt/wine-prefix`.
+/// P4-T4: Wine's environment on Keel. keel-launch runs the Wine manifest's
+/// root and environment (`/apps/wine-env.toml`, written by xtask from
+/// `xtask/src/wine.rs`) with launchprobe's `wineenv` mode as the program:
+/// the environment exactly, the prefix the caller's and writable, `/tmp`
+/// writable with a server directory the caller's, Wine and its libc name
+/// in place (exit 48; each failed check its own status). The root is
+/// ephemeral, so it is gone after.
+fn phase4_wine_env(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const INIT: &[u8] = b"/sbin/keel-init";
+    let status = (|| {
+        let file = fs::read_file(INIT).ok()?;
+        let loaded = keel_linux_abi::exec::load(
+            &file,
+            INIT,
+            &[INIT, b"--launch", b"/apps/wine-env.toml"],
+            &[],
+        )
+        .ok()?;
+        let spawned =
+            process::spawn_with_fd3("launch", &loaded, keel_linux_abi::native::root_factory())
+                .ok()?;
+        join(spawned.thread);
+        sched::exit_status(spawned.thread)
+    })();
+    sched::sleep_ms(50);
+    let gone = fs::with(|f| {
+        let run = f.lookup(keel_core::vfs::ROOT, keel_core::vfs::ROOT, b"/run/keel")?;
+        Ok(f.entries(run)?
+            .iter()
+            .all(|(name, _)| !name.starts_with(b"wine-env-")))
+    })
+    .unwrap_or(false);
+    t.check(
+        "wine.env",
+        status == Some((48, None)) && gone,
+        "Wine's compartment through keel-launch: HOME, USER, WINEPREFIX, WINEDEBUG, TMPDIR and PATH exactly; the prefix the caller's and writable; /tmp writable for the server directory; Wine and its libc name in place; the ephemeral root removed after",
+    );
+    if status != Some((48, None)) || !gone {
+        kprintln!("  status {status:?}, ephemeral root gone {gone}");
+    }
+}
+
+/// P4-T3: the prefix template arrives with Wine, at
+/// `/apps/wine-prefix/home/wine/.wine` (ADR 0054).
 /// Its registry is the one `wineboot --init` wrote (the file starts with
 /// Wine's registry header), `dosdevices/c:` is the link to `../drive_c`
 /// and leads to that directory, `z:` leads to the root, the prefix's copy
@@ -5602,25 +5647,38 @@ fn phase4(t: &mut Runner) {
 fn phase4_wine_prefix(t: &mut Runner) {
     use keel_core::vfs::ROOT;
     let found = keel_linux_abi::fs::with(|fs| {
-        let reg = fs.lookup(ROOT, ROOT, b"/opt/wine-prefix/system.reg")?;
+        let reg = fs.lookup(ROOT, ROOT, b"/apps/wine-prefix/home/wine/.wine/system.reg")?;
         let mut header = [0u8; 24];
         fs.read(reg, 0, &mut header)?;
-        let c = fs.resolve(ROOT, ROOT, b"/opt/wine-prefix/dosdevices/c:", false)?;
+        let c = fs.resolve(
+            ROOT,
+            ROOT,
+            b"/apps/wine-prefix/home/wine/.wine/dosdevices/c:",
+            false,
+        )?;
         let target = fs.readlink(c)?;
-        let drive_c = fs.lookup(ROOT, ROOT, b"/opt/wine-prefix/drive_c")?;
-        let via_c = fs.lookup(ROOT, ROOT, b"/opt/wine-prefix/dosdevices/c:")?;
-        let z = fs.lookup(ROOT, ROOT, b"/opt/wine-prefix/dosdevices/z:")?;
+        let drive_c = fs.lookup(ROOT, ROOT, b"/apps/wine-prefix/home/wine/.wine/drive_c")?;
+        let via_c = fs.lookup(
+            ROOT,
+            ROOT,
+            b"/apps/wine-prefix/home/wine/.wine/dosdevices/c:",
+        )?;
+        let z = fs.lookup(
+            ROOT,
+            ROOT,
+            b"/apps/wine-prefix/home/wine/.wine/dosdevices/z:",
+        )?;
         let ntdll = fs.lookup(
             ROOT,
             ROOT,
-            b"/opt/wine-prefix/dosdevices/c:/windows/system32/ntdll.dll",
+            b"/apps/wine-prefix/home/wine/.wine/dosdevices/c:/windows/system32/ntdll.dll",
         )?;
         let mut mark = [0u8; 16];
         fs.read(ntdll, 0x40, &mut mark)?;
         let long = fs.lookup(
             ROOT,
             ROOT,
-            b"/opt/wine-prefix/drive_c/windows/winsxs/amd64_microsoft.vc80.crt_1fc8b3b9a1e18e3b_8.0.50727.9672_none_deadbeef/msvcr80.dll",
+            b"/apps/wine-prefix/home/wine/.wine/drive_c/windows/winsxs/amd64_microsoft.vc80.crt_1fc8b3b9a1e18e3b_8.0.50727.9672_none_deadbeef/msvcr80.dll",
         )?;
         let mut mz = [0u8; 2];
         fs.read(long, 0, &mut mz)?;
@@ -5644,7 +5702,8 @@ fn phase4_wine_prefix(t: &mut Runner) {
     }
 }
 
-/// P4-T3: the built Wine arrives in the image intact. `/opt/wine/bin/wine`
+/// P4-T3: the built Wine arrives in the image intact, in its compartment's
+/// base image (ADR 0054). `/apps/wine/opt/wine/bin/wine`
 /// is an executable ELF file (mode 0755, as in the archive), the symbolic
 /// link `winecfg -> wine` beside it is a link with that target and leads
 /// to the same file, and `ntdll.dll` keeps the "Wine builtin DLL" mark at
@@ -5652,14 +5711,18 @@ fn phase4_wine_prefix(t: &mut Runner) {
 fn phase4_wine_image(t: &mut Runner) {
     use keel_core::vfs::{ROOT, S_IFREG};
     let found = keel_linux_abi::fs::with(|fs| {
-        let wine = fs.lookup(ROOT, ROOT, b"/opt/wine/bin/wine")?;
+        let wine = fs.lookup(ROOT, ROOT, b"/apps/wine/opt/wine/bin/wine")?;
         let mode = fs.stat(wine)?.mode;
         let mut magic = [0u8; 4];
         fs.read(wine, 0, &mut magic)?;
-        let link = fs.resolve(ROOT, ROOT, b"/opt/wine/bin/winecfg", false)?;
+        let link = fs.resolve(ROOT, ROOT, b"/apps/wine/opt/wine/bin/winecfg", false)?;
         let target = fs.readlink(link)?;
-        let followed = fs.lookup(ROOT, ROOT, b"/opt/wine/bin/winecfg")?;
-        let ntdll = fs.lookup(ROOT, ROOT, b"/opt/wine/lib/wine/x86_64-windows/ntdll.dll")?;
+        let followed = fs.lookup(ROOT, ROOT, b"/apps/wine/opt/wine/bin/winecfg")?;
+        let ntdll = fs.lookup(
+            ROOT,
+            ROOT,
+            b"/apps/wine/opt/wine/lib/wine/x86_64-windows/ntdll.dll",
+        )?;
         let mut mark = [0u8; 16];
         fs.read(ntdll, 0x40, &mut mark)?;
         Ok((mode, magic, target, followed == wine, mark))
@@ -5675,7 +5738,7 @@ fn phase4_wine_image(t: &mut Runner) {
     t.check(
         "wine.image",
         ok,
-        "the built Wine is in the image: /opt/wine/bin/wine an executable ELF file, winecfg a symbolic link to it, ntdll.dll marked as Wine's own",
+        "the built Wine is in the image: /apps/wine/opt/wine/bin/wine an executable ELF file, winecfg a symbolic link to it, ntdll.dll marked as Wine's own",
     );
     if !ok {
         kprintln!("  found {found:?}");
