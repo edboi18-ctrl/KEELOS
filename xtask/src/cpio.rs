@@ -19,6 +19,7 @@ use crate::util::Result;
 
 const S_IFDIR: u32 = 0o040000; // directory (inode(7))
 const S_IFREG: u32 = 0o100000; // regular file
+const S_IFLNK: u32 = 0o120000; // symbolic link
 
 /// An archive under construction: path -> file contents, or `None` for a
 /// directory. `BTreeMap` keeps members in a deterministic order in which
@@ -29,6 +30,10 @@ pub struct Archive {
     /// Permission bits given explicitly (`add_file_mode`), instead of the
     /// rule in `to_bytes`.
     modes: BTreeMap<String, u32>,
+    /// Members that are symbolic links (`add_symlink`); their contents in
+    /// `members` are the target, as newc stores it (Linux
+    /// init/initramfs.c, do_symlink).
+    links: std::collections::BTreeSet<String>,
 }
 
 impl Archive {
@@ -48,6 +53,13 @@ impl Archive {
                 .or_insert(None);
         }
         self.members.insert(path.to_string(), Some(data));
+        self.links.remove(path);
+    }
+
+    /// Adds a symbolic link to `target` (and its parent directories).
+    pub fn add_symlink(&mut self, path: &str, target: &str) {
+        self.add_file(path, target.as_bytes().to_vec());
+        self.links.insert(path.to_string());
     }
 
     /// Adds one file with these permission bits, as a tar member has them.
@@ -98,6 +110,8 @@ impl Archive {
         for (inode, (name, contents)) in (1u32..).zip(&self.members) {
             let (mode, nlink, data): (u32, u32, &[u8]) = match contents {
                 None => (S_IFDIR | 0o755, 2, &[]),
+                // Mode 0777, as every Linux symbolic link.
+                Some(target) if self.links.contains(name) => (S_IFLNK | 0o777, 1, target),
                 Some(data) if self.modes.contains_key(name) => {
                     (S_IFREG | self.modes[name], 1, data)
                 }
@@ -178,6 +192,27 @@ mod tests {
         );
         assert_eq!(entries[0].kind, keel_core::cpio::Kind::Directory);
         assert_eq!(entries[2].permissions, 0o644);
+    }
+
+    /// A symbolic link reaches the kernel's reader as one, its target as
+    /// its data; a file added later at the same path is a file again.
+    #[test]
+    fn symbolic_links_reach_the_kernel_reader() {
+        let mut archive = Archive::default();
+        archive.add_file("opt/wine/bin/wine", b"\x7fELF".to_vec());
+        archive.add_symlink("opt/wine/bin/winecfg", "wine");
+        archive.add_symlink("x", "y");
+        archive.add_file("x", b"file".to_vec());
+        let bytes = archive.to_bytes().unwrap();
+        let entries = keel_core::cpio::parse(&bytes).unwrap();
+        let link = entries
+            .iter()
+            .find(|e| e.name == b"opt/wine/bin/winecfg")
+            .unwrap();
+        assert_eq!(link.kind, keel_core::cpio::Kind::Symlink);
+        assert_eq!(link.data, b"wine");
+        assert_eq!(link.permissions, 0o777);
+        assert_eq!(keel_core::cpio::find(&entries, b"x"), Some(&b"file"[..]));
     }
 
     #[test]

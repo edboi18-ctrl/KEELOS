@@ -62,6 +62,8 @@ Host tool `xtask` only (never linked into the image):
 | `sha2` | 0.11.1 | MIT OR Apache-2.0 | SHA-256 of downloads and release artifacts |
 | `blake2` | 0.11.0 | MIT OR Apache-2.0 | BLAKE2B hashes written into `limine.conf` (SR-27) |
 | `fatfs` | 0.3.6 | MIT | Writes the FAT32 system partition of the release disk image (built without the `chrono` feature, so no timestamps) |
+| `lzma-rs` | 0.3.0 | MIT | Decodes the built Wine (`.tar.xz`, ADR 0053); no unsafe code |
+| `crc` 3.4.0, `crc-catalog` 2.5.0 | see `Cargo.lock` | MIT OR Apache-2.0 | Dependencies of `lzma-rs` (its xz checks) |
 | `bitflags` 1.3.2, `byteorder` 1.5.0, `log` 0.4.35 | see `Cargo.lock` | MIT OR Apache-2.0; Unlicense OR MIT (`byteorder`) | Dependencies of `fatfs` |
 | `digest`, `crypto-common`, `block-buffer`, `hybrid-array`, `typenum`, `const-oid`, `cpufeatures`, `cmov`, `ctutils`, `cfg-if`, `libc` | see `Cargo.lock` | MIT OR Apache-2.0 | Transitive dependencies of the two RustCrypto crates above (`libc` only on non-x86 hosts) |
 
@@ -70,7 +72,8 @@ Host tool `xtask` only (never linked into the image):
 Built by `wine/build/Dockerfile` (the `wine-image` workflow); see
 `wine/build/README.md`. The built tree is a release asset the owner
 uploads, pinned below and fetched by `cargo xtask fetch-wine`
-(`xtask/src/wine.rs`). Not yet part of any Keel image.
+(`xtask/src/wine.rs`). It is in the phase 4 test image, at `/opt/wine`
+(ADR 0053).
 
 | Input | Version | License | Pin |
 | --- | --- | --- | --- |

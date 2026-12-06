@@ -16,14 +16,37 @@
 
 use std::path::PathBuf;
 
-use crate::fetch;
-use crate::util::Result;
+use crate::util::{self, Result};
+use crate::{fetch, tar};
 
 /// The release the asset is attached to.
 pub const RELEASE: &str = "wine-11.0-keel1";
 const ASSET: &str = "wine-11.0-musl-x86_64.tar.xz";
 const ASSET_URL: &str = "https://github.com/edboi18-ctrl/KEELOS/releases/download/wine-11.0-keel1/wine-11.0-musl-x86_64.tar.xz";
 const ASSET_SHA256: &str = "1f72b28f89061332d25a24468838fe118be1d1eda6e3f234e0fc2d68879224c2";
+
+/// Returns the members of the verified Wine tree (`wine/...`), downloading
+/// the archive first if needed.
+pub fn tree() -> Result<Vec<tar::Entry>> {
+    unpack(&util::read(&ensure()?)?)
+}
+
+/// Decodes a `.tar.xz` and reads its members. The stream must carry a
+/// CRC64 check, which the decoder verifies for each block. The xz format
+/// (The .xz File Format 1.2.1, sections 2.1.1.1 and 2.1.1.2: the magic
+/// FD 37 7A 58 5A 00, then two Stream Flags bytes, the first zero, the
+/// second's low four bits the Check type, 0x04 for CRC64, its high four
+/// reserved and zero) also allows no check at all, and lzma-rs accepts
+/// that, so it is refused here. XZ Utils writes CRC64 by default.
+fn unpack(xz: &[u8]) -> Result<Vec<tar::Entry>> {
+    const MAGIC: &[u8] = &[0xFD, b'7', b'z', b'X', b'Z', 0x00];
+    if xz.get(..6) != Some(MAGIC) || xz.get(6..8) != Some(&[0x00, 0x04]) {
+        return Err("xz: not an xz stream with a CRC64 check".into());
+    }
+    let mut archive = Vec::new();
+    lzma_rs::xz_decompress(&mut &xz[..], &mut archive).map_err(|e| format!("xz: {e}"))?;
+    tar::read(&archive)
+}
 
 /// Returns the path of the verified Wine archive, downloading it into
 /// `target/keel-cache/` if it is not already there.
@@ -36,6 +59,64 @@ pub fn ensure() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `testdata/wine-mini.tar.xz`, made with the real tools (216 bytes):
+    /// `wine/bin/wine` (4 bytes, mode 755) and `wine/bin/winecfg -> wine`,
+    /// `tar --format=ustar --owner=0 --group=0 --numeric-owner
+    /// --mtime=2026-12-06 --sort=name -cf mini.tar wine`, then
+    /// `xz -9 -C crc64` (XZ Utils 5.8).
+    const MINI: &[u8] = include_bytes!("../testdata/wine-mini.tar.xz");
+
+    #[test]
+    fn unpack_reads_a_tar_xz() {
+        let entries = unpack(MINI).unwrap();
+        let find = |path: &str| entries.iter().find(|e| e.path == path).unwrap();
+        assert_eq!(
+            find("wine/bin/wine").kind,
+            tar::Kind::File(b"\x7fELF".to_vec())
+        );
+        assert_eq!(find("wine/bin/wine").mode, 0o755);
+        assert_eq!(
+            find("wine/bin/winecfg").kind,
+            tar::Kind::Symlink("wine".into())
+        );
+        assert_eq!(find("wine/bin").kind, tar::Kind::Directory);
+    }
+
+    /// Changing any one byte of the file never yields different contents:
+    /// it is refused (the headers and index carry CRC32s, the data its
+    /// block's CRC64) or reads back the same. lzma-rs 0.3.0 does not check
+    /// five fields here that XZ Utils would: the first LZMA2 chunk's
+    /// compressed size (bytes 27-28), the range coder's first byte, which
+    /// must be zero (30), and the block padding, which must be zeros
+    /// (179-180). Changing them still decodes the same data, which the
+    /// CRC64 confirms; that is what matters for a pinned input.
+    #[test]
+    fn unpack_never_yields_changed_contents() {
+        let good = unpack(MINI).unwrap();
+        let mut accepted = Vec::new();
+        for at in 0..MINI.len() {
+            let mut xz = MINI.to_vec();
+            xz[at] ^= 1;
+            if let Ok(entries) = unpack(&xz) {
+                assert_eq!(entries, good, "byte {at} changed the contents");
+                accepted.push(at);
+            }
+        }
+        assert_eq!(accepted, [27, 28, 30, 179, 180]);
+    }
+
+    /// A stream with no integrity check (lzma-rs's own encoder writes
+    /// these, and its decoder accepts them) is refused.
+    #[test]
+    fn unpack_requires_a_crc64_check() {
+        let plain = vec![0u8; 1024];
+        let mut xz = Vec::new();
+        lzma_rs::xz_compress(&mut &plain[..], &mut xz).unwrap();
+        assert_eq!(xz[7], 0x00, "lzma-rs writes check type None");
+        let error = unpack(&xz).unwrap_err().to_string();
+        assert!(error.contains("CRC64"), "{error}");
+    }
 
     /// The URL names the pinned release and file, so a renewal cannot
     /// change one and leave the other.

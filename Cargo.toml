@@ -58,6 +58,14 @@ opt-level = 3
 [profile.dev.package.pe-fuzz]
 opt-level = 3
 
+# The xz decoder, for the same reason: `xtask` unpacks the 264 MiB Wine
+# tree on every phase 4 build.
+[profile.dev.package.lzma-rs]
+opt-level = 3
+
+[profile.dev.package.crc]
+opt-level = 3
+
 [profile.release]
 panic = "abort"
 overflow-checks = true

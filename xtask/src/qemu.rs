@@ -87,6 +87,15 @@ pub const PHASES: &[Phase] = &[
         ],
         expect_prefixes: &[],
     },
+    // Phase 4 (Wine console bring-up): the image carries the built Wine
+    // (P4-T3); the kernel checks it arrived intact.
+    Phase {
+        number: 4,
+        complete: false,
+        scenarios: &[],
+        expect_lines: &[],
+        expect_prefixes: &[],
+    },
 ];
 
 /// The escape suite's scenario, run only on request (ADR 0047).
