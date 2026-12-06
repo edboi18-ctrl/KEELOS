@@ -125,11 +125,22 @@ RUN strip --strip-debug /opt/wine/bin/wine /opt/wine/bin/wineserver \
 # dlls/ntdll/unix/env.c, build_initial_params), which redoes the wine.inf
 # install only when .update-timestamp is stale (programs/wineboot/
 # wineboot.c, update_wineprefix).
+#
+# The prefix template (P4-T3: pre-generated on Linux and packed into the
+# initramfs, so Keel need not survive first-run prefix creation yet) is
+# the prefix as `wineboot --init` left it, before the warm runs: `wineserver
+# -w` (Wine 11.0 server/main.c line 100) waits for the server to exit,
+# and on its way out it writes the registry files (server/request.c,
+# close_socket_timeout calls flush_registry). It shuts down 3 s after its
+# last user process ends (server/process.c, process_died and
+# server_shutdown_timeout; master_socket_timeout, server/main.c line 47).
 FROM build AS trace
 ENV WINEPREFIX=/tmp/prefix WINEDEBUG=-all PATH=/opt/wine/bin:$PATH
 WORKDIR /trace
 RUN strace -f -s 256 -o prefix-trace.txt wineboot --init > prefix-stdout.txt 2>&1; \
     echo "exit $?" >> prefix-stdout.txt; \
+    wineserver -w; \
+    cd /tmp && tar -cf - prefix | xz -9 > /trace/wine-prefix-11.0-musl-x86_64.tar.xz; cd /trace; \
     strace -f -s 256 -o trace.txt wine cmd /c echo hello > hello-stdout.txt 2>&1; \
     echo "exit $?" >> hello-stdout.txt; \
     strace -f -c -o counts.txt wine cmd /c echo hello > /dev/null 2>&1; \

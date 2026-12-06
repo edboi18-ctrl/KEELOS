@@ -41,6 +41,13 @@ jobs:
         run: |
           tr -d '\r' < out/hello-stdout.txt | grep -qx 'hello'
           grep -qx 'exit 0' out/hello-stdout.txt
+      # The prefix template must hold the registry wineboot wrote.
+      - name: Check the prefix template
+        run: |
+          xz -dc out/wine-prefix-11.0-musl-x86_64.tar.xz | tar -tvf - > prefix-list.txt
+          grep -E ' prefix/(system|user|userdef)\.reg$' prefix-list.txt
+          grep -E ' prefix/dosdevices/c: -> \.\./drive_c$' prefix-list.txt
+          wc -l < prefix-list.txt
       - name: Keep the output
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
