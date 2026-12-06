@@ -88,13 +88,14 @@ pub const PHASES: &[Phase] = &[
         expect_prefixes: &[],
     },
     // Phase 4 (Wine console bring-up): the image carries the built Wine
-    // (P4-T3); the kernel checks it arrived intact.
+    // (P4-T3); the kernel checks it arrived intact and runs wineserver
+    // (P4-T5), whose debug output (-d1) starts with this line.
     Phase {
         number: 4,
         complete: false,
         scenarios: &[],
         expect_lines: &[],
-        expect_prefixes: &[],
+        expect_prefixes: &["wineserver: starting (pid="],
     },
 ];
 

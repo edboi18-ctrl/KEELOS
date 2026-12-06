@@ -5591,6 +5591,154 @@ fn phase4(t: &mut Runner) {
     phase4_wine_image(t);
     phase4_wine_prefix(t);
     phase4_wine_env(t);
+    phase4_wineserver(t);
+}
+
+/// What wineserver has made in its compartment's root so far: its server
+/// directory's entries under `/tmp/.wine-0/` (the root is
+/// `/run/keel/wine-server-<pid>`, ephemeral).
+fn wineserver_files() -> alloc::vec::Vec<(alloc::vec::Vec<u8>, keel_core::vfs::Kind)> {
+    use keel_core::vfs::ROOT;
+    keel_linux_abi::fs::with(|f| {
+        let run = f.lookup(ROOT, ROOT, b"/run/keel")?;
+        let mut found = alloc::vec::Vec::new();
+        for (name, root) in f.entries(run)? {
+            if !name.starts_with(b"wine-server-") {
+                continue;
+            }
+            let Ok(base) = f.lookup(ROOT, root, b"tmp/.wine-0") else {
+                continue;
+            };
+            for (dir, ino) in f.entries(base)? {
+                if dir.starts_with(b"server-") {
+                    for (file, node) in f.entries(ino)? {
+                        found.push((file, f.kind(node)?));
+                    }
+                }
+            }
+        }
+        Ok(found)
+    })
+    .unwrap_or_default()
+}
+
+/// P4-T5: wineserver alone. keel-launch runs `/apps/wine-server.toml`:
+/// `wineserver -f -p -d1` in Wine's compartment (ADR 0055). It must start
+/// (its "wineserver: starting" line on serial, which xtask checks), make
+/// its lock file and its socket in `/tmp/.wine-0/server-<dev>-<ino>/`
+/// (server/request.c, `acquire_lock`, `open_master_socket`), and idle in
+/// its main loop: sampled every 50 ms for 2 s, each of its threads is
+/// always inside epoll_pwait (Wine's `main_loop_epoll`, server/fd.c,
+/// calls epoll_wait, which musl makes as epoll_pwait; the Linux trace
+/// shows the same), and it makes fewer than 1,000 system calls a second. With no client it never times out, so the test then kills its
+/// compartment, and keel-launch removes the ephemeral root.
+fn phase4_wineserver(t: &mut Runner) {
+    use keel_linux_abi::{fs, process, syscall};
+    const INIT: &[u8] = b"/sbin/keel-init";
+    const SERVER: &[u8] = b"/opt/wine/bin/wineserver";
+    const EPOLL_PWAIT: u64 = 281;
+    // The scheduler records each thread's system call while this is on.
+    syscall::set_slow_log(true);
+    let launcher = (|| {
+        let file = fs::read_file(INIT).ok()?;
+        let loaded = keel_linux_abi::exec::load(
+            &file,
+            INIT,
+            &[INIT, b"--launch", b"/apps/wine-server.toml"],
+            &[],
+        )
+        .ok()?;
+        process::spawn_with_fd3("launch", &loaded, keel_linux_abi::native::root_factory()).ok()
+    })();
+    let Some(launcher) = launcher else {
+        syscall::set_slow_log(false);
+        t.check("wine.server", false, "starting keel-launch");
+        return;
+    };
+    // TCG is slow: allow two minutes for the server to come up.
+    let mut files = alloc::vec::Vec::new();
+    for _ in 0..120 {
+        sched::sleep_ms(1000);
+        files = wineserver_files();
+        if files.iter().any(|(n, _)| n == b"socket") {
+            break;
+        }
+    }
+    let has = |name: &[u8], kind: keel_core::vfs::Kind| {
+        files.iter().any(|(n, k)| n == name && *k == kind)
+    };
+    let made =
+        has(b"lock", keel_core::vfs::Kind::File) && has(b"socket", keel_core::vfs::Kind::Socket);
+    // Give the loop time to settle, then see where its threads are.
+    sched::sleep_ms(2000);
+    let compartment = process::compartment_running(SERVER);
+    let threads: alloc::vec::Vec<u64> = compartment
+        .as_ref()
+        .map(|c| {
+            process::members(c, |q| q.exe == SERVER)
+                .iter()
+                .flat_map(|p| {
+                    p.lock()
+                        .threads
+                        .keys()
+                        .copied()
+                        .collect::<alloc::vec::Vec<_>>()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // Sample where its threads are, every 50 ms for 2 s, and count the
+    // system calls made meanwhile (the system is otherwise quiet).
+    let mut calls: alloc::vec::Vec<(&str, Option<(u64, u64)>)> = alloc::vec::Vec::new();
+    let mut in_loop = !threads.is_empty();
+    let before = syscall::count();
+    for _ in 0..40 {
+        sched::sleep_ms(50);
+        let now: alloc::vec::Vec<(&str, Option<(u64, u64)>)> = sched::call_snapshot()
+            .into_iter()
+            .filter(|c| threads.contains(&c.id))
+            .map(|c| (c.state, c.call))
+            .collect();
+        in_loop &= now.len() == threads.len()
+            && now.iter().all(|(state, call)| {
+                // "ready": its timeout fired and it waits for the CPU,
+                // still inside the call.
+                matches!(*state, "sleeping" | "blocked" | "ready")
+                    && matches!(call, Some((EPOLL_PWAIT, _)))
+            });
+        calls = now;
+    }
+    let per_second = (syscall::count() - before) / 2;
+    kprintln!("  wineserver: {per_second} system calls a second while idle");
+    // The loop wakes every 16 ms to update the shared user data's time
+    // (server/fd.c: `user_shared_data_timeout`, line 356, returned by
+    // `get_next_timeout`, line 898), 62.5 times a second, a few calls each
+    // (about 176 a second measured under TCG). A loop that spun instead
+    // would make far more.
+    let idle = in_loop && per_second < 1000;
+    syscall::set_slow_log(false);
+    if let Some(c) = &compartment {
+        process::kill_every(c, |_| true);
+    }
+    join(launcher.thread);
+    sched::sleep_ms(50);
+    let gone = wineserver_files().is_empty()
+        && fs::with(|f| {
+            let run = f.lookup(keel_core::vfs::ROOT, keel_core::vfs::ROOT, b"/run/keel")?;
+            Ok(f.entries(run)?
+                .iter()
+                .all(|(name, _)| !name.starts_with(b"wine-server-")))
+        })
+        .unwrap_or(false);
+    let ok = made && idle && gone;
+    t.check(
+        "wine.server",
+        ok,
+        "wineserver alone through keel-launch: its lock file and socket in /tmp/.wine-0/server-*, every thread idle in epoll_pwait, then killed and its ephemeral root removed",
+    );
+    if !ok {
+        kprintln!("  files {files:?}; threads {threads:?} in {calls:?}; root gone {gone}");
+    }
 }
 
 /// P4-T4: Wine's environment on Keel. keel-launch runs the Wine manifest's

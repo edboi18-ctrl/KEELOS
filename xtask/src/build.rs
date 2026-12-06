@@ -848,6 +848,25 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Vec<u8>) -> R
             "wine-env",
             "/test/launchprobe",
             &["child", "wineenv"],
+            &[],
+            "/apps/wine",
+            "/apps/wine-prefix",
+            "ephemeral",
+        )
+        .into_bytes(),
+    );
+    // P4-T5: wineserver alone, in the foreground (-f), persistent (-p:
+    // with no client it would never time out anyway, server/process.c
+    // arms the exit timer only when the last client ends) and with its
+    // debug output on (-d1). It opens /dev/null first
+    // (server/request.c, open_master_socket).
+    archive.add_file(
+        WINE_SERVER_MANIFEST,
+        crate::wine::manifest(
+            "wine-server",
+            "/opt/wine/bin/wineserver",
+            &["-f", "-p", "-d1"],
+            &["null"],
             "/apps/wine",
             "/apps/wine-prefix",
             "ephemeral",
@@ -856,6 +875,9 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Vec<u8>) -> R
     );
     Ok(())
 }
+
+/// The manifest that runs wineserver alone (P4-T5), in the image.
+pub const WINE_SERVER_MANIFEST: &str = "apps/wine-server.toml";
 
 /// Reads a fixture and checks it against its recorded SHA-256 (SR-29: every
 /// input is verified); a mismatch stops the build.

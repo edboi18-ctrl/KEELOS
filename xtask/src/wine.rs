@@ -87,6 +87,7 @@ pub fn manifest(
     name: &str,
     exec: &str,
     args: &[&str],
+    devices: &[&str],
     base: &str,
     prefix: &str,
     writable: &str,
@@ -99,9 +100,10 @@ pub fn manifest(
             .join(", ")
     };
     format!(
-        "name = \"{name}\"\nexec = \"{exec}\"\nargs = [{}]\nenv = [{}]\n[root]\nbase = \"{base}\"\nprefix = \"{prefix}\"\nwritable = \"{writable}\"\n",
+        "name = \"{name}\"\nexec = \"{exec}\"\nargs = [{}]\nenv = [{}]\ndevices = [{}]\n[root]\nbase = \"{base}\"\nprefix = \"{prefix}\"\nwritable = \"{writable}\"\n",
         list(args),
-        list(&ENV)
+        list(&ENV),
+        list(devices)
     )
 }
 
@@ -206,6 +208,7 @@ mod tests {
             "wine-env",
             "/test/launchprobe",
             &["child", "wineenv"],
+            &["null"],
             "/apps/wine",
             "/apps/wine-prefix",
             "ephemeral",
@@ -215,6 +218,10 @@ mod tests {
         let want: Vec<&[u8]> = ENV.iter().map(|e| e.as_bytes()).collect();
         assert_eq!(env, want);
         assert_eq!(parsed.root(), b"/apps/wine");
+        assert_eq!(
+            parsed.devices().collect::<Vec<_>>(),
+            [keel_manifest::Device::Null]
+        );
         let probe = std::fs::read_to_string(
             crate::util::workspace_root().join("user/tests/src/bin/launchprobe.rs"),
         )
