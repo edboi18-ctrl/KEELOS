@@ -87,6 +87,15 @@ pub const PHASES: &[Phase] = &[
         ],
         expect_prefixes: &[],
     },
+    // Phase 4 (Wine console bring-up): the image carries the built Wine
+    // (P4-T3); the kernel checks it arrived intact.
+    Phase {
+        number: 4,
+        complete: false,
+        scenarios: &[],
+        expect_lines: &[],
+        expect_prefixes: &[],
+    },
 ];
 
 /// The escape suite's scenario, run only on request (ADR 0047).
@@ -576,6 +585,39 @@ fn failure_details(lines: &[String]) -> Vec<String> {
 
 /// Boots one phase's self-tests, or one of its scenarios, headless and
 /// judges the result.
+/// The most file bytes a test boot puts on QEMU's virtual FAT drive
+/// (`fat:`). That drive's geometry is fixed at 1024 cylinders, 16 heads and
+/// 63 sectors of 512 bytes, 504 MiB in all (QEMU 8.2.2 `block/vvfat.c`,
+/// `vvfat_open`, lines 1196-1203, whatever the FAT type), and the FAT, the
+/// directories and cluster rounding need room too: 448 MiB leaves 56 MiB
+/// for them. A larger tree (the phase 4 image with Wine and its prefix,
+/// about 565 MB) boots from a disk image instead.
+const VVFAT_PAYLOAD_MAX: usize = 448 << 20;
+
+fn tree_payload(tree: &build::BootTree) -> usize {
+    tree.files.iter().map(|(_, data)| data.len()).sum()
+}
+
+/// Writes `tree` as a raw disk image, the release's layout
+/// (`dist::disk_image`: GPT, one FAT32 system partition), to
+/// `target/test-disk.img`, and removes `target/esp` so that a stale tree
+/// is not mistaken for this one and the disk is not held twice.
+fn write_test_disk(tree: &build::BootTree) -> Result<std::path::PathBuf> {
+    let target = util::workspace_root().join("target");
+    let esp = target.join("esp");
+    if esp.exists() {
+        std::fs::remove_dir_all(&esp)?;
+    }
+    let path = target.join("test-disk.img");
+    util::write(&path, &crate::dist::disk_image(tree)?)?;
+    println!(
+        "xtask: boot files ({} MiB) over the virtual FAT drive's room; disk image written to {}",
+        tree_payload(tree) >> 20,
+        path.display()
+    );
+    Ok(path)
+}
+
 fn test_boot(
     phase: &Phase,
     scenario: Option<&'static str>,
@@ -587,8 +629,16 @@ fn test_boot(
         None => println!("xtask: ---- phase {number} ----"),
         Some(name) => println!("xtask: ---- phase {number}, scenario {name} ----"),
     }
-    let esp = build::build(BootMode::Test(number, scenario))?;
-    let capture = boot_headless(BootDisk::Directory(&esp), options, timeout, |_| false)?;
+    let tree = build::build_tree(BootMode::Test(number, scenario))?;
+    let disk_path;
+    let disk = if tree_payload(&tree) <= VVFAT_PAYLOAD_MAX {
+        disk_path = build::write_esp(&tree)?;
+        BootDisk::Directory(&disk_path)
+    } else {
+        disk_path = write_test_disk(&tree)?;
+        BootDisk::Image(&disk_path)
+    };
+    let capture = boot_headless(disk, options, timeout, |_| false)?;
     // Keep every boot's full serial log, so a failure can be examined
     // afterwards however the console output was filtered.
     let log_dir = util::workspace_root().join("target").join("test-logs");

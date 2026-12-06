@@ -1845,10 +1845,11 @@ impl Fs {
 
     /// Unpacks a cpio archive beneath `root`. Every name must be a plain
     /// relative path (no `.` or `..` components); directories are created
-    /// as needed. Members that are neither files nor directories (symbolic
-    /// links, devices) are skipped and counted: the archive makes none
-    /// Keel needs, and device nodes come only from [`Fs::create_device`]
-    /// (SR-9). Returns the number skipped.
+    /// as needed. Symbolic links are made with their target as written,
+    /// resolved at lookup time like any other (Wine's tree and prefix have
+    /// them: P4-T3). Other members (devices and the rest) are skipped and
+    /// counted: device nodes come only from [`Fs::create_device`] (SR-9).
+    /// Returns the number skipped.
     pub fn unpack(&mut self, root: Ino, entries: &[cpio::Entry<'_>]) -> Result<usize, Errno> {
         let mut skipped = 0;
         for entry in entries {
@@ -1880,6 +1881,9 @@ impl Fs {
                 (cpio::Kind::File, Err(Errno::ENOENT)) => {
                     let ino = self.create_file(dir, last, entry.permissions)?;
                     self.write(ino, 0, entry.data)?;
+                }
+                (cpio::Kind::Symlink, Err(Errno::ENOENT)) => {
+                    self.create_symlink_as(dir, last, entry.data, None)?;
                 }
                 (_, Ok(_)) => return Err(Errno::EEXIST),
                 (_, Err(error)) => return Err(error),
@@ -2437,14 +2441,27 @@ mod tests {
                     entry(b"etc", cpio::Kind::Directory, &[]),
                     entry(b"etc/keel-release", cpio::Kind::File, b"Keel\n"),
                     entry(b"test/startup", cpio::Kind::File, b"\x7fELF"),
-                    entry(b"bin/sh", cpio::Kind::Other, b"busybox"),
+                    entry(b"dev/sda", cpio::Kind::Other, b""),
+                    entry(b"test/run", cpio::Kind::Symlink, b"startup"),
+                    entry(b"prefix/dosdevices/z:", cpio::Kind::Symlink, b"/"),
                 ],
             )
             .unwrap();
         assert_eq!(skipped, 1);
         let f = fs.lookup(ROOT, ROOT, b"/test/startup").unwrap();
         assert_eq!(&fs.contents(f).unwrap()[..], b"\x7fELF");
-        assert_eq!(fs.lookup(ROOT, ROOT, b"/bin/sh"), Err(Errno::ENOENT));
+        assert_eq!(fs.lookup(ROOT, ROOT, b"/dev/sda"), Err(Errno::ENOENT));
+        // Links keep their targets and resolve like any other.
+        let run = fs.resolve(ROOT, ROOT, b"/test/run", false).unwrap();
+        assert_eq!(fs.readlink(run).unwrap(), b"startup");
+        assert_eq!(fs.lookup(ROOT, ROOT, b"/test/run"), Ok(f));
+        let z = fs.lookup(ROOT, ROOT, b"/prefix/dosdevices/z:").unwrap();
+        assert_eq!(z, ROOT);
+        // An empty target is refused, as symlink(2) refuses it.
+        assert_eq!(
+            Fs::new(1 << 20).unpack(ROOT, &[entry(b"l", cpio::Kind::Symlink, b"")]),
+            Err(Errno::ENOENT)
+        );
         let mut fs = Fs::new(1 << 20);
         assert_eq!(
             fs.unpack(ROOT, &[entry(b"a/../../x", cpio::Kind::File, b"")]),

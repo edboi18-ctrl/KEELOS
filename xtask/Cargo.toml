@@ -11,6 +11,9 @@ sha2 = "0.11.1"
 blake2 = "0.11.0"
 fatfs = { version = "0.3.6", default-features = false, features = ["std", "alloc"] }
 pe-fuzz = { path = "../fuzz/pe-fuzz" }
+# Decodes the built Wine (`.tar.xz`, a release asset pinned by SHA-256):
+# pure Rust, no unsafe code, checks each xz block's CRC64.
+lzma-rs = "=0.3.0"
 
 [dev-dependencies]
 keel-core = { path = "../kernel/core" }

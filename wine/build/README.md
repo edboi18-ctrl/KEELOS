@@ -11,6 +11,7 @@
 | File | What |
 | --- | --- |
 | `wine-11.0-musl-x86_64.tar.xz` | The installed tree (`/opt/wine`): `make install-lib` (no headers, import libraries or build tools), debug information stripped |
+| `wine-prefix-11.0-musl-x86_64.tar.xz` | The prefix template (P4-T3): `/tmp/prefix` as `wineboot --init` left it, registry written out (`wineserver -w`), before the warm runs |
 | `trace.txt` | `strace -f` of `wine cmd /c echo hello`, warm prefix |
 | `counts.txt` | `strace -f -c` of the same: calls and errors per system call |
 | `prefix-trace.txt` | `strace -f` of `wineboot --init` (creating the prefix) |
@@ -86,3 +87,12 @@ Renewals:
   3.24-stable on 2026-11-24 ("main/zstd: security upgrade to 1.6.0"),
   and `wine-image` run 9 failed to fetch the old file. The other 38 pins
   are unchanged.
+- **2026-12-06:** xz and xz-libs 5.8.4-r0 to 5.8.5-r0, an upstream
+  security release (xz 5.8.5 NEWS, 2026-12-03: a data corruption fix in
+  the LZMA2 encoder, GHSA-vhhh-g38j-pr8q); `wine-image` run 47684358482
+  failed to fetch the old files and showed the other 37 pins unchanged.
+  Renewed by hand, because this environment's containers cannot reach
+  Alpine over TLS: the two files from
+  `https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/`, hashed, and
+  their control-section SHA-1s checked against the `C:` entries of that
+  APKINDEX. The build checks every pin and Alpine's package signatures.

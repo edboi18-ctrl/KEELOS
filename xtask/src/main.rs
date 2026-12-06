@@ -17,6 +17,7 @@ mod syscalls;
 mod tar;
 mod util;
 mod verify;
+mod wine;
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -66,6 +67,9 @@ Commands:
   syscalls <trace> [--counts FILE] [--out FILE] [--source TEXT]
                             Write the system-call inventory (default
                             docs/syscall-inventory.md) from an strace -f trace
+  fetch-wine                Download the built Wine and its prefix template
+                            (release wine-11.0-keel1) into target/keel-cache
+                            and check their SHA-256
   audit [--offline]         Format, lint, unsafe count, licenses, workflow
                             policy, dependency advisories
 
@@ -285,6 +289,19 @@ fn dispatch(mut args: Vec<String>) -> Result<()> {
                 &out,
                 &source,
             )
+        }
+        "fetch-wine" => {
+            no_extra_args(&args)?;
+            for asset in [&wine::TREE, &wine::PREFIX] {
+                let archive = wine::ensure(asset)?;
+                println!(
+                    "xtask: {} ({}) verified: {}",
+                    asset.name,
+                    wine::RELEASE,
+                    archive.display()
+                );
+            }
+            Ok(())
         }
         "audit" => {
             let offline = take_flag(&mut args, "--offline");

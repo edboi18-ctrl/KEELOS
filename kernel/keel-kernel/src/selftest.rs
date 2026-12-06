@@ -222,6 +222,7 @@ pub fn run(phase: u32, scenario: Scenario) -> bool {
         (3, Scenario::None) => phase3(&mut runner),
         (3, Scenario::BusyboxSuite) => phase3_busybox_suite(&mut runner),
         (3, Scenario::Conformance) => phase3_conformance(&mut runner),
+        (4, Scenario::None) => phase4(&mut runner),
         (3, Scenario::Escape) => {
             // The main boot's tests made `/comp` before; here it is first.
             let _ =
@@ -5584,6 +5585,103 @@ fn phase3_dynamic(t: &mut Runner) {
 /// and the node cap more than NODE_LIMIT, so compartments' reservations
 /// (ADR 0050) and the system tree's share are all left for files written
 /// after boot, however large the image.
+/// Phase 4 (Wine console bring-up). Its boot image carries the built Wine
+/// (`xtask/src/wine.rs`); nothing runs it yet.
+fn phase4(t: &mut Runner) {
+    phase4_wine_image(t);
+    phase4_wine_prefix(t);
+}
+
+/// P4-T3: the prefix template arrives with Wine, at `/opt/wine-prefix`.
+/// Its registry is the one `wineboot --init` wrote (the file starts with
+/// Wine's registry header), `dosdevices/c:` is the link to `../drive_c`
+/// and leads to that directory, `z:` leads to the root, the prefix's copy
+/// of `ntdll.dll` (reached through `c:`) keeps the builtin mark, and a
+/// file whose path is over 100 bytes, which the archive carries in a GNU
+/// long-name record (34 do), is there under its full name.
+fn phase4_wine_prefix(t: &mut Runner) {
+    use keel_core::vfs::ROOT;
+    let found = keel_linux_abi::fs::with(|fs| {
+        let reg = fs.lookup(ROOT, ROOT, b"/opt/wine-prefix/system.reg")?;
+        let mut header = [0u8; 24];
+        fs.read(reg, 0, &mut header)?;
+        let c = fs.resolve(ROOT, ROOT, b"/opt/wine-prefix/dosdevices/c:", false)?;
+        let target = fs.readlink(c)?;
+        let drive_c = fs.lookup(ROOT, ROOT, b"/opt/wine-prefix/drive_c")?;
+        let via_c = fs.lookup(ROOT, ROOT, b"/opt/wine-prefix/dosdevices/c:")?;
+        let z = fs.lookup(ROOT, ROOT, b"/opt/wine-prefix/dosdevices/z:")?;
+        let ntdll = fs.lookup(
+            ROOT,
+            ROOT,
+            b"/opt/wine-prefix/dosdevices/c:/windows/system32/ntdll.dll",
+        )?;
+        let mut mark = [0u8; 16];
+        fs.read(ntdll, 0x40, &mut mark)?;
+        let long = fs.lookup(
+            ROOT,
+            ROOT,
+            b"/opt/wine-prefix/drive_c/windows/winsxs/amd64_microsoft.vc80.crt_1fc8b3b9a1e18e3b_8.0.50727.9672_none_deadbeef/msvcr80.dll",
+        )?;
+        let mut mz = [0u8; 2];
+        fs.read(long, 0, &mut mz)?;
+        Ok((header, target, via_c == drive_c, z == ROOT, mark, mz))
+    });
+    let ok = matches!(
+        &found,
+        Ok((header, target, true, true, mark, mz))
+            if header == b"WINE REGISTRY Version 2\n"
+                && mz == b"MZ"
+                && target == b"../drive_c"
+                && mark == b"Wine builtin DLL"
+    );
+    t.check(
+        "wine.prefix",
+        ok,
+        "the prefix template is in the image: its registry as wineboot wrote it, c: a link to drive_c, z: to the root, ntdll.dll in system32",
+    );
+    if !ok {
+        kprintln!("  found {found:?}");
+    }
+}
+
+/// P4-T3: the built Wine arrives in the image intact. `/opt/wine/bin/wine`
+/// is an executable ELF file (mode 0755, as in the archive), the symbolic
+/// link `winecfg -> wine` beside it is a link with that target and leads
+/// to the same file, and `ntdll.dll` keeps the "Wine builtin DLL" mark at
+/// offset 0x40 that the build checks after stripping (wine/build/README.md).
+fn phase4_wine_image(t: &mut Runner) {
+    use keel_core::vfs::{ROOT, S_IFREG};
+    let found = keel_linux_abi::fs::with(|fs| {
+        let wine = fs.lookup(ROOT, ROOT, b"/opt/wine/bin/wine")?;
+        let mode = fs.stat(wine)?.mode;
+        let mut magic = [0u8; 4];
+        fs.read(wine, 0, &mut magic)?;
+        let link = fs.resolve(ROOT, ROOT, b"/opt/wine/bin/winecfg", false)?;
+        let target = fs.readlink(link)?;
+        let followed = fs.lookup(ROOT, ROOT, b"/opt/wine/bin/winecfg")?;
+        let ntdll = fs.lookup(ROOT, ROOT, b"/opt/wine/lib/wine/x86_64-windows/ntdll.dll")?;
+        let mut mark = [0u8; 16];
+        fs.read(ntdll, 0x40, &mut mark)?;
+        Ok((mode, magic, target, followed == wine, mark))
+    });
+    let ok = matches!(
+        &found,
+        Ok((mode, magic, target, true, mark))
+            if *mode == S_IFREG | 0o755
+                && magic == b"\x7fELF"
+                && target == b"wine"
+                && mark == b"Wine builtin DLL"
+    );
+    t.check(
+        "wine.image",
+        ok,
+        "the built Wine is in the image: /opt/wine/bin/wine an executable ELF file, winecfg a symbolic link to it, ntdll.dll marked as Wine's own",
+    );
+    if !ok {
+        kprintln!("  found {found:?}");
+    }
+}
+
 fn phase4_image_outside_limit(t: &mut Runner) {
     let image: usize = keel_hal::boot::modules()
         .find(|m| m.path.ends_with("/initramfs.cpio"))

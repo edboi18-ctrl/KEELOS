@@ -62,17 +62,24 @@ Host tool `xtask` only (never linked into the image):
 | `sha2` | 0.11.1 | MIT OR Apache-2.0 | SHA-256 of downloads and release artifacts |
 | `blake2` | 0.11.0 | MIT OR Apache-2.0 | BLAKE2B hashes written into `limine.conf` (SR-27) |
 | `fatfs` | 0.3.6 | MIT | Writes the FAT32 system partition of the release disk image (built without the `chrono` feature, so no timestamps) |
+| `lzma-rs` | 0.3.0 | MIT | Decodes the built Wine (`.tar.xz`, ADR 0053); no unsafe code |
+| `crc` 3.4.0, `crc-catalog` 2.5.0 | see `Cargo.lock` | MIT OR Apache-2.0 | Dependencies of `lzma-rs` (its xz checks) |
 | `bitflags` 1.3.2, `byteorder` 1.5.0, `log` 0.4.35 | see `Cargo.lock` | MIT OR Apache-2.0; Unlicense OR MIT (`byteorder`) | Dependencies of `fatfs` |
 | `digest`, `crypto-common`, `block-buffer`, `hybrid-array`, `typenum`, `const-oid`, `cpufeatures`, `cmov`, `ctutils`, `cfg-if`, `libc` | see `Cargo.lock` | MIT OR Apache-2.0 | Transitive dependencies of the two RustCrypto crates above (`libc` only on non-x86 hosts) |
 
 ## Wine (Phase 3 trace, Phase 4 build input)
 
 Built by `wine/build/Dockerfile` (the `wine-image` workflow); see
-`wine/build/README.md`. Not yet part of any Keel image.
+`wine/build/README.md`. The built tree is a release asset the owner
+uploads, pinned below and fetched by `cargo xtask fetch-wine`
+(`xtask/src/wine.rs`). It is in the phase 4 test image, at `/opt/wine`
+(ADR 0053).
 
 | Input | Version | License | Pin |
 | --- | --- | --- | --- |
 | Wine source | 11.0 (stable, 2026-01-13) | LGPL-2.1-or-later | `https://dl.winehq.org/wine/source/11.0/wine-11.0.tar.xz`, SHA-256 `c07a6857933c1fc60dff5448d79f39c92481c1e9db5aa628db9d0358446e0701`, checked by the build. Upstream signature verified 2026-11-22 against key `DA23 579A 74D4 AD9A F9D3 F945 CEFA C8EA AF17 519D` (Alexandre Julliard), fetched from keyserver.ubuntu.com: trust on first use. |
+| Built Wine | 11.0, musl, x86-64 (`make install-lib`, debug information stripped) | LGPL-2.1-or-later | `wine-11.0-musl-x86_64.tar.xz` of the release `wine-11.0-keel1` (`https://github.com/edboi18-ctrl/KEELOS/releases/download/wine-11.0-keel1/wine-11.0-musl-x86_64.tar.xz`), 32,441,964 bytes, SHA-256 `1f72b28f89061332d25a24468838fe118be1d1eda6e3f234e0fc2d68879224c2`: the output of wine-image run 46794916650 (its `SHA256SUMS` lists the same hash), uploaded by the owner on 2026-12-06. Checked by `xtask` on every fetch. |
+| Wine prefix template | made by `wineboot --init` with that Wine (11.0) | LGPL-2.1-or-later (Wine's own files) | `wine-prefix-11.0-musl-x86_64.tar.xz` of the same release, 32,331,540 bytes, SHA-256 `8a56f9e261e19abda31d781ff8f9aad7a4f2354e1900b6ae360229d9ea95e1dc`: the output of wine-image run 47692232983 (its `SHA256SUMS` lists the same hash), uploaded by the owner on 2026-12-06. Checked by `xtask` on every fetch. In the phase 4 image at `/opt/wine-prefix` (ADR 0053). |
 | Base image | `alpine:3.24.4` | MIT and others (Alpine) | digest `sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf` |
 | Build packages | Alpine 3.24: `build-base`, `mingw-w64-gcc` 15.2.0, `flex`, `bison`, `linux-headers`, `perl`, `xz`, `strace` 6.19 and their dependencies, 39 files | various (each package's license is in `packages.txt` in the output) | every file by SHA-256 in `wine/build/packages.lock`, checked before install; renewal procedure in `wine/build/README.md` |
 
@@ -83,7 +90,7 @@ contribute bytes to the image, so they are named here but not hash-pinned.
 
 | Tool | Used for |
 | --- | --- |
-| `curl`, `tar` | Downloading and unpacking the Limine archive (ADR 0001); the result is SHA-256 verified |
+| `curl`, `tar` | Downloading and unpacking the Limine archive, and downloading the built Wine (ADR 0001); the results are SHA-256 verified |
 | QEMU (`qemu-system-x86_64`) and OVMF/edk2 firmware | `cargo xtask run`, `test`, `boot-check`. CI installs the runner distribution's packages (`qemu-system-x86`, `ovmf` on Ubuntu 24.04). |
 | `cargo-deny` 0.21.0 (MIT OR Apache-2.0) | `cargo xtask audit` advisory check. Upstream release binary, pinned by SHA-256 in `xtask/src/audit.rs` and verified on every run: Linux `a2170b85...b4585a903`, Windows `8c445ef9...bfcef4824`; both equal the `.sha256` files upstream publishes beside the assets (checked 2026-11-17). It downloads the RustSec advisory database at run time, which is by nature unpinned. |
 | GitHub CLI (`gh`) | `cargo xtask verify` (attestation check) on the owner's PC; `gh release create` in the release workflow (preinstalled on hosted runners) |

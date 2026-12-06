@@ -23,6 +23,7 @@ const TRAILER: &[u8] = b"TRAILER!!!";
 const S_IFMT: u32 = 0o170000;
 const S_IFREG: u32 = 0o100000;
 const S_IFDIR: u32 = 0o040000;
+const S_IFLNK: u32 = 0o120000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CpioError {
@@ -39,7 +40,11 @@ pub enum CpioError {
 pub enum Kind {
     File,
     Directory,
-    /// Symbolic links, devices and the rest; listed, but not supported yet.
+    /// A symbolic link; its data is the target (as the kernel's own
+    /// initramfs unpacker reads it: init/initramfs.c, do_symlink, at
+    /// v6.12).
+    Symlink,
+    /// Devices and the rest; listed, but not supported.
     Other,
 }
 
@@ -122,6 +127,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Entry<'_>>, CpioError> {
         let kind = match mode & S_IFMT {
             S_IFREG => Kind::File,
             S_IFDIR => Kind::Directory,
+            S_IFLNK => Kind::Symlink,
             _ => Kind::Other,
         };
         entries.push(Entry {
@@ -184,6 +190,7 @@ mod tests {
         member(&mut out, "etc", S_IFDIR | 0o755, &[]);
         member(&mut out, "etc/hostname", S_IFREG | 0o644, b"keel\n");
         member(&mut out, "./test/startup", S_IFREG | 0o755, &[1, 2, 3]);
+        member(&mut out, "bin/winecfg", S_IFLNK | 0o777, b"wine");
         member(&mut out, "TRAILER!!!", 0, &[]);
         out
     }
@@ -192,8 +199,11 @@ mod tests {
     fn reads_members_in_order() {
         let bytes = sample();
         let entries = parse(&bytes).unwrap();
-        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.len(), 4);
         assert_eq!(entries[0].kind, Kind::Directory);
+        assert_eq!(entries[3].kind, Kind::Symlink);
+        assert_eq!(entries[3].data, b"wine");
+        assert_eq!(find(&entries, b"bin/winecfg"), None, "links are not files");
         assert_eq!(entries[0].permissions, 0o755);
         assert_eq!(find(&entries, b"etc/hostname"), Some(&b"keel\n"[..]));
         assert_eq!(find(&entries, b"test/startup"), Some(&[1u8, 2, 3][..]));
