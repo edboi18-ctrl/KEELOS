@@ -782,21 +782,36 @@ fn add_busybox_suite(root: &Path, archive: &mut cpio::Archive) -> Result<()> {
 /// Where the built Wine goes in the image: its `wine/` tree becomes
 /// `/opt/wine`, the `--prefix` it was configured with (wine/build/
 /// Dockerfile), so the paths Wine finds itself at are the ones it was
-/// built for.
-const WINE_DIR: &str = "opt";
+/// built for. The prefix template's `prefix/` becomes `/opt/wine-prefix`.
+const WINE_PARTS: [(&crate::wine::Asset, &str, &str); 2] = [
+    (&crate::wine::TREE, "wine", "opt/wine"),
+    (&crate::wine::PREFIX, "prefix", "opt/wine-prefix"),
+];
 
-/// Adds the built Wine (`xtask/src/wine.rs`, verified by SHA-256) to the
-/// image, files with their modes and symbolic links with their targets.
+/// Adds the built Wine and its prefix template (`xtask/src/wine.rs`, each
+/// verified by SHA-256) to the image: files with their modes, symbolic
+/// links with their targets. Every member must be under the archive's one
+/// top directory.
 fn add_wine(archive: &mut cpio::Archive) -> Result<()> {
-    for entry in crate::wine::tree()? {
-        if entry.path != "wine" && !entry.path.starts_with("wine/") {
-            return Err(format!("Wine archive: {} is outside wine/", entry.path).into());
-        }
-        let path = format!("{WINE_DIR}/{}", entry.path);
-        match entry.kind {
-            crate::tar::Kind::File(data) => archive.add_file_mode(&path, data, entry.mode),
-            crate::tar::Kind::Directory => archive.add_dir(&path),
-            crate::tar::Kind::Symlink(target) => archive.add_symlink(&path, &target),
+    for (asset, top, dest) in WINE_PARTS {
+        for entry in crate::wine::members(asset)? {
+            let rest = if entry.path == top {
+                ""
+            } else if let Some(rest) = entry.path.strip_prefix(&format!("{top}/")) {
+                rest
+            } else {
+                return Err(format!("{}: {} is outside {top}/", asset.name, entry.path).into());
+            };
+            let path = if rest.is_empty() {
+                dest.to_string()
+            } else {
+                format!("{dest}/{rest}")
+            };
+            match entry.kind {
+                crate::tar::Kind::File(data) => archive.add_file_mode(&path, data, entry.mode),
+                crate::tar::Kind::Directory => archive.add_dir(&path),
+                crate::tar::Kind::Symlink(target) => archive.add_symlink(&path, &target),
+            }
         }
     }
     Ok(())
@@ -1088,7 +1103,12 @@ pub fn build_tree(mode: BootMode) -> Result<BootTree> {
 /// Builds everything and writes the tree to `target/esp`, replacing what
 /// was there. Returns the directory.
 pub fn build(mode: BootMode) -> Result<PathBuf> {
-    let tree = build_tree(mode)?;
+    write_esp(&build_tree(mode)?)
+}
+
+/// Writes `tree` to `target/esp`, replacing what was there. Returns the
+/// directory.
+pub fn write_esp(tree: &BootTree) -> Result<PathBuf> {
     let esp = util::workspace_root().join("target").join("esp");
     if esp.exists() {
         std::fs::remove_dir_all(&esp)?;

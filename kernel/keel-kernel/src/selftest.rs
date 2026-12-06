@@ -5589,6 +5589,59 @@ fn phase3_dynamic(t: &mut Runner) {
 /// (`xtask/src/wine.rs`); nothing runs it yet.
 fn phase4(t: &mut Runner) {
     phase4_wine_image(t);
+    phase4_wine_prefix(t);
+}
+
+/// P4-T3: the prefix template arrives with Wine, at `/opt/wine-prefix`.
+/// Its registry is the one `wineboot --init` wrote (the file starts with
+/// Wine's registry header), `dosdevices/c:` is the link to `../drive_c`
+/// and leads to that directory, `z:` leads to the root, the prefix's copy
+/// of `ntdll.dll` (reached through `c:`) keeps the builtin mark, and a
+/// file whose path is over 100 bytes, which the archive carries in a GNU
+/// long-name record (34 do), is there under its full name.
+fn phase4_wine_prefix(t: &mut Runner) {
+    use keel_core::vfs::ROOT;
+    let found = keel_linux_abi::fs::with(|fs| {
+        let reg = fs.lookup(ROOT, ROOT, b"/opt/wine-prefix/system.reg")?;
+        let mut header = [0u8; 24];
+        fs.read(reg, 0, &mut header)?;
+        let c = fs.resolve(ROOT, ROOT, b"/opt/wine-prefix/dosdevices/c:", false)?;
+        let target = fs.readlink(c)?;
+        let drive_c = fs.lookup(ROOT, ROOT, b"/opt/wine-prefix/drive_c")?;
+        let via_c = fs.lookup(ROOT, ROOT, b"/opt/wine-prefix/dosdevices/c:")?;
+        let z = fs.lookup(ROOT, ROOT, b"/opt/wine-prefix/dosdevices/z:")?;
+        let ntdll = fs.lookup(
+            ROOT,
+            ROOT,
+            b"/opt/wine-prefix/dosdevices/c:/windows/system32/ntdll.dll",
+        )?;
+        let mut mark = [0u8; 16];
+        fs.read(ntdll, 0x40, &mut mark)?;
+        let long = fs.lookup(
+            ROOT,
+            ROOT,
+            b"/opt/wine-prefix/drive_c/windows/winsxs/amd64_microsoft.vc80.crt_1fc8b3b9a1e18e3b_8.0.50727.9672_none_deadbeef/msvcr80.dll",
+        )?;
+        let mut mz = [0u8; 2];
+        fs.read(long, 0, &mut mz)?;
+        Ok((header, target, via_c == drive_c, z == ROOT, mark, mz))
+    });
+    let ok = matches!(
+        &found,
+        Ok((header, target, true, true, mark, mz))
+            if header == b"WINE REGISTRY Version 2\n"
+                && mz == b"MZ"
+                && target == b"../drive_c"
+                && mark == b"Wine builtin DLL"
+    );
+    t.check(
+        "wine.prefix",
+        ok,
+        "the prefix template is in the image: its registry as wineboot wrote it, c: a link to drive_c, z: to the root, ntdll.dll in system32",
+    );
+    if !ok {
+        kprintln!("  found {found:?}");
+    }
 }
 
 /// P4-T3: the built Wine arrives in the image intact. `/opt/wine/bin/wine`
