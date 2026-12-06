@@ -779,20 +779,29 @@ fn add_busybox_suite(root: &Path, archive: &mut cpio::Archive) -> Result<()> {
     Ok(())
 }
 
-/// Where the built Wine goes in the image: its `wine/` tree becomes
-/// `/opt/wine`, the `--prefix` it was configured with (wine/build/
-/// Dockerfile), so the paths Wine finds itself at are the ones it was
-/// built for. The prefix template's `prefix/` becomes `/opt/wine-prefix`.
+/// Where the built Wine goes in the image (P4-T3, P4-T4): a compartment
+/// root of its own, laid out as Wine was built for it (ADR 0054).
+/// - `/apps/wine`, the base image: the `wine/` tree as `/opt/wine` (the
+///   `--prefix` it was configured with, wine/build/Dockerfile), musl's
+///   dynamic linker, and empty `/tmp` and `/dev`;
+/// - `/apps/wine-prefix`, laid over it: the prefix template's `prefix/` as
+///   `/home/wine/.wine`, the manifest's `WINEPREFIX`.
 const WINE_PARTS: [(&crate::wine::Asset, &str, &str); 2] = [
-    (&crate::wine::TREE, "wine", "opt/wine"),
-    (&crate::wine::PREFIX, "prefix", "opt/wine-prefix"),
+    (&crate::wine::TREE, "wine", "apps/wine/opt/wine"),
+    (
+        &crate::wine::PREFIX,
+        "prefix",
+        "apps/wine-prefix/home/wine/.wine",
+    ),
 ];
 
+/// The manifest of the phase 4 Wine environment check, in the image.
+pub const WINE_ENV_MANIFEST: &str = "apps/wine-env.toml";
+
 /// Adds the built Wine and its prefix template (`xtask/src/wine.rs`, each
-/// verified by SHA-256) to the image: files with their modes, symbolic
-/// links with their targets. Every member must be under the archive's one
-/// top directory.
-fn add_wine(archive: &mut cpio::Archive) -> Result<()> {
+/// verified by SHA-256) to the image as Wine's compartment root, with the
+/// manifest that checks its environment.
+fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Vec<u8>) -> Result<()> {
     for (asset, top, dest) in WINE_PARTS {
         for entry in crate::wine::members(asset)? {
             let rest = if entry.path == top {
@@ -814,6 +823,37 @@ fn add_wine(archive: &mut cpio::Archive) -> Result<()> {
             }
         }
     }
+    // musl's dynamic linker, which is also its libc: Wine's programs name
+    // it as their interpreter, /lib/ld-musl-x86_64.so.1, and as the
+    // library libc.musl-x86_64.so.1 (DT_NEEDED), which Alpine provides as
+    // a link to it. The fixture's is musl 1.2.6-r3, from the same pinned
+    // Alpine image the Wine build used (fixtures/musl-dynamic).
+    let loader = TEST_FIXTURES
+        .iter()
+        .find(|f| f.path == "lib/ld-musl-x86_64.so.1")
+        .ok_or("the musl dynamic linker fixture is missing")?;
+    archive.add_file(
+        "apps/wine/lib/ld-musl-x86_64.so.1",
+        load_fixture(root, loader)?,
+    );
+    archive.add_symlink("apps/wine/lib/libc.musl-x86_64.so.1", "ld-musl-x86_64.so.1");
+    archive.add_dir("apps/wine/tmp");
+    archive.add_dir("apps/wine/dev");
+    // The check runs launchprobe inside the compartment: a copy in the
+    // base image, as nothing outside the root can be run.
+    archive.add_file("apps/wine/test/launchprobe", launchprobe);
+    archive.add_file(
+        WINE_ENV_MANIFEST,
+        crate::wine::manifest(
+            "wine-env",
+            "/test/launchprobe",
+            &["child", "wineenv"],
+            "/apps/wine",
+            "/apps/wine-prefix",
+            "ephemeral",
+        )
+        .into_bytes(),
+    );
     Ok(())
 }
 
@@ -1059,9 +1099,16 @@ pub fn build_tree(mode: BootMode) -> Result<BootTree> {
     for ((path, _), binary) in SYSTEM_PROGRAMS.iter().zip(build_system_programs(&root)?) {
         archive.add_file(path, util::read(&binary)?);
     }
+    // The test program the phase 4 Wine environment check runs inside
+    // Wine's compartment (`add_wine`).
+    let mut launchprobe = None;
     if let BootMode::Test(..) | BootMode::Fuzz { .. } | BootMode::Stress { .. } = mode {
         for (program, binary) in TEST_PROGRAMS.iter().zip(build_user_tests(&root)?) {
-            archive.add_file(program.path, util::read(&binary)?);
+            let data = util::read(&binary)?;
+            if program.path == "test/launchprobe" {
+                launchprobe = Some(data.clone());
+            }
+            archive.add_file(program.path, data);
         }
         for fixture in TEST_FIXTURES.iter().chain(PE_FIXTURES) {
             archive.add_file(fixture.path, load_fixture(&root, fixture)?);
@@ -1081,7 +1128,8 @@ pub fn build_tree(mode: BootMode) -> Result<BootTree> {
         add_busybox_suite(&root, &mut archive)?;
     }
     if let BootMode::Test(4, _) = mode {
-        add_wine(&mut archive)?;
+        let launchprobe = launchprobe.ok_or("the launchprobe test program was not built")?;
+        add_wine(&root, &mut archive, launchprobe)?;
     }
     let initramfs = archive.to_bytes()?;
 

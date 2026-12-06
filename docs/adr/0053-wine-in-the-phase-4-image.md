@@ -95,3 +95,11 @@ pinned inputs).
 - **The prefix is a second copy of Wine's DLLs.** About 272 MiB of the
   image could be saved by links instead of copies; not tried.
 - **Nothing runs Wine yet** (P4-T4 onwards).
+
+## Amended: Wine's own compartment root (2026-12-06)
+
+ADR 0054 moves the tree and the template off the system root: Wine is at
+`/apps/wine/opt/wine` and the prefix template at
+`/apps/wine-prefix/home/wine/.wine`, the base and prefix of Wine's
+compartment, which sees them as `/opt/wine` and `/home/wine/.wine`. The
+boot tests `wine.image` and `wine.prefix` check them there.

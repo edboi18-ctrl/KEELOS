@@ -33,6 +33,7 @@ pub mod nr {
     pub const UNLINK: u64 = 87;
     pub const WRITEV: u64 = 20;
     pub const GETPID: u64 = 39;
+    pub const GETUID: u64 = 102;
     pub const CLONE: u64 = 56;
     pub const FORK: u64 = 57;
     pub const KILL: u64 = 62;
@@ -1143,6 +1144,11 @@ pub fn getrandom_into(target: Hostile, len: u64) -> i64 {
 /// getpid(2): the PID inside the caller's compartment.
 pub fn getpid() -> i64 {
     call3(nr::GETPID, 0, 0, 0)
+}
+
+/// getuid(2): the caller's real user ID.
+pub fn getuid() -> i64 {
+    call3(nr::GETUID, 0, 0, 0)
 }
 
 pub fn set_tid_address(slot: &mut u32) -> i64 {
