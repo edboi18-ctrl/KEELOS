@@ -907,6 +907,13 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Vec<u8>) -> R
     // The check runs launchprobe inside the compartment: a copy in the
     // base image, as nothing outside the root can be run.
     archive.add_file("apps/wine/test/launchprobe", launchprobe);
+    // P4-T7: a C program built with MinGW-w64 (fixtures/hello-crt), which
+    // Wine reads as a file, so it needs no execute bit.
+    archive.add_file_mode(
+        "apps/wine/test/hello-crt.exe",
+        load_fixture(root, &WINE_HELLO_CRT)?,
+        0o644,
+    );
     archive.add_file(
         WINE_ENV_MANIFEST,
         crate::wine::manifest(
@@ -952,11 +959,39 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Vec<u8>) -> R
         )
         .into_bytes(),
     );
+    // P4-T7: a normal C program (printf, malloc, file I/O, a second
+    // thread), given to Wine by its path in the compartment's root.
+    archive.add_file(
+        WINE_CRT_MANIFEST,
+        crate::wine::manifest(
+            "wine-crt",
+            "/opt/wine/bin/wine",
+            &["/test/hello-crt.exe"],
+            &["null"],
+            "/apps/wine",
+            "/apps/wine-prefix",
+            "ephemeral",
+        )
+        .into_bytes(),
+    );
     Ok(())
 }
 
 /// The manifest that runs `wine cmd /c echo hello` (P4-T6), in the image.
 pub const WINE_HELLO_MANIFEST: &str = "apps/wine-hello.toml";
+
+/// The manifest that runs `wine /test/hello-crt.exe` (P4-T7), in the image.
+pub const WINE_CRT_MANIFEST: &str = "apps/wine-crt.toml";
+
+/// `hello-crt.exe` (P4-T7): built by fixtures/hello-crt's Dockerfile with
+/// the MinGW-w64 packages the Wine build pins.
+const WINE_HELLO_CRT: TestFixture = TestFixture {
+    path: "apps/wine/test/hello-crt.exe",
+    file: "fixtures/hello-crt/hello-crt.exe",
+    hash_file: "fixtures/hello-crt/hello-crt.sha256",
+    stdout: None,
+    host_via: None,
+};
 
 /// `libgcc_s.so.1` for Wine's root (ADR 0056): from Alpine's
 /// libgcc-15.2.0-r5, the package the Wine build pins.

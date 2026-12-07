@@ -5593,33 +5593,56 @@ fn phase4(t: &mut Runner) {
     phase4_wine_env(t);
     phase4_wineserver(t);
     phase4_wine_hello(t);
+    phase4_wine_crt(t);
 }
 
 /// P4-T6: `wine cmd /c echo hello` through keel-launch
 /// (`/apps/wine-hello.toml`, ADR 0056): Wine starts its server, its
 /// services and cmd, cmd prints `hello` (on serial, which xtask checks),
 /// and every Wine process ends, wineserver last, so keel-launch returns
-/// cmd's status, 0, within four minutes (TCG; well under one with KVM),
-/// and removes the ephemeral root. If it does not end, each Wine process
-/// is listed with its arguments and each thread's state and system call
-/// (with the slow-call log on, the scheduler records them), and the
-/// compartment is killed.
+/// cmd's status, 0, and removes the ephemeral root.
 fn phase4_wine_hello(t: &mut Runner) {
+    wine_run(
+        t,
+        "wine.hello",
+        b"/apps/wine-hello.toml",
+        b"wine-hello-",
+        "wine cmd /c echo hello through keel-launch: every Wine process ends and keel-launch returns 0; the ephemeral root removed after",
+    );
+}
+
+/// P4-T7: `wine /test/hello-crt.exe` through keel-launch
+/// (`/apps/wine-crt.toml`, ADR 0057): a C program built with MinGW-w64
+/// checks printf, malloc (1 MiB), a file written, read back and removed in
+/// TEMP, and a second thread joined with its exit code; it prints a line
+/// per check (on serial, which xtask checks) and exits 0 only if all pass.
+fn phase4_wine_crt(t: &mut Runner) {
+    wine_run(
+        t,
+        "wine.crt",
+        b"/apps/wine-crt.toml",
+        b"wine-crt-",
+        "wine hello-crt.exe through keel-launch: printf, malloc, file I/O and a second thread; every Wine process ends and keel-launch returns 0; the ephemeral root removed after",
+    );
+}
+
+/// Runs a Wine manifest through keel-launch and checks that every Wine
+/// process ends within four minutes (TCG; well under one with KVM),
+/// keel-launch returns 0, and the ephemeral root (`/run/keel/<root>...`)
+/// is removed. If it does not end, each Wine process is listed with its
+/// arguments and each thread's state and system call (with the slow-call
+/// log on, the scheduler records them), and the compartment is killed.
+fn wine_run(t: &mut Runner, name: &str, manifest: &[u8], root: &[u8], what: &str) {
     use keel_linux_abi::{fs, process};
     const INIT: &[u8] = b"/sbin/keel-init";
     let launcher = (|| {
         let file = fs::read_file(INIT).ok()?;
-        let loaded = keel_linux_abi::exec::load(
-            &file,
-            INIT,
-            &[INIT, b"--launch", b"/apps/wine-hello.toml"],
-            &[],
-        )
-        .ok()?;
+        let loaded =
+            keel_linux_abi::exec::load(&file, INIT, &[INIT, b"--launch", manifest], &[]).ok()?;
         process::spawn_with_fd3("launch", &loaded, keel_linux_abi::native::root_factory()).ok()
     })();
     let Some(launcher) = launcher else {
-        t.check("wine.hello", false, "starting keel-launch");
+        t.check(name, false, "starting keel-launch");
         return;
     };
     keel_linux_abi::syscall::set_slow_log(true);
@@ -5697,15 +5720,11 @@ fn phase4_wine_hello(t: &mut Runner) {
         let run = f.lookup(keel_core::vfs::ROOT, keel_core::vfs::ROOT, b"/run/keel")?;
         Ok(f.entries(run)?
             .iter()
-            .all(|(name, _)| !name.starts_with(b"wine-hello-")))
+            .all(|(entry, _)| !entry.starts_with(root)))
     })
     .unwrap_or(false);
     let ok = status == Some((0, None)) && gone;
-    t.check(
-        "wine.hello",
-        ok,
-        "wine cmd /c echo hello through keel-launch: every Wine process ends and keel-launch returns 0; the ephemeral root removed after",
-    );
+    t.check(name, ok, what);
     if !ok {
         kprintln!("  ended {ended}, status {status:?}, ephemeral root gone {gone}");
     }

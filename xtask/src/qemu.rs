@@ -90,13 +90,21 @@ pub const PHASES: &[Phase] = &[
     },
     // Phase 4 (Wine console bring-up): the image carries the built Wine
     // (P4-T3); the kernel checks it arrived intact and runs wineserver
-    // (P4-T5), whose debug output (-d1) starts with this line, and
-    // `wine cmd /c echo hello` (P4-T6), whose output is this line.
+    // (P4-T5), whose debug output (-d1) starts with this line,
+    // `wine cmd /c echo hello` (P4-T6), whose output is `hello`, and
+    // hello-crt.exe (P4-T7), which prints a line per check.
     Phase {
         number: 4,
         complete: false,
         scenarios: &[],
-        expect_lines: &["hello"],
+        expect_lines: &[
+            "hello",
+            "hello-crt: printf 42 ok",
+            "hello-crt: malloc ok",
+            "hello-crt: file ok",
+            "hello-crt: thread ok",
+            "hello-crt: all passed",
+        ],
         expect_prefixes: &["wineserver: starting (pid="],
     },
 ];
@@ -384,17 +392,71 @@ pub fn strip_ansi(line: &str) -> String {
     out
 }
 
-/// A serial line as a person reads it, for `expect_lines`: the kernel
-/// shows a user program's ESC as U+FFFD (`hal::console::UserText`), so a
-/// program's own terminal codes reach serial as U+FFFD `[` ... ; those are
-/// dropped as `strip_ansi` drops real ones. Wine's console wraps each write
-/// in `ESC[?25l` and `ESC[?25h` (hide and show the cursor; ECMA-48 CSI,
-/// DEC private mode 25), so `hello` arrives as
-/// `\u{fffd}[?25lhello\u{fffd}[?25h`.
+/// A serial line as a person reads it, for `expect_lines`: the line as a
+/// terminal would show it. The kernel shows a user program's ESC as U+FFFD
+/// (`hal::console::UserText`), so a program's own terminal codes reach
+/// serial as U+FFFD `[` ...; real ones are already gone (`strip_ansi`).
+///
+/// Wine's console host draws its screen buffer on a terminal rather than
+/// passing text through (programs/conhost/conhost.c, Wine 11.0):
+/// - each update is wrapped in `ESC[?25l` and `ESC[?25h` (hide and show
+///   the cursor), so `hello` arrives as `\u{fffd}[?25lhello\u{fffd}[?25h`;
+/// - where the rest of a line is blank it writes `ESC[K` (erase to the end
+///   of the line, `update_output`, line 396) instead of trailing spaces,
+///   and moves over a space to the next character with `ESC[<n>C`,
+///   `ESC[<n>D` or a backspace (`set_tty_cursor`, lines 232-234), so a
+///   space is often never written as one.
+///
+/// So the codes that move the cursor along the line are applied (ECMA-48:
+/// CUF `C` and CUB `D`, default 1; EL `K` with parameter 0, the default,
+/// erases from the cursor to the end of the line; also carriage return and
+/// backspace), the others are dropped, and the cells passed over read as
+/// spaces.
 fn as_shown(line: &str) -> String {
-    strip_ansi(&line.replace("\u{fffd}[", "\u{1b}["))
-        .trim_end()
-        .to_string()
+    let chars: Vec<char> = line.chars().collect();
+    let mut cells: Vec<char> = Vec::new();
+    let mut x = 0usize;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if (c == '\u{1b}' || c == '\u{fffd}') && chars.get(i + 1) == Some(&'[') {
+            // Parameter and intermediate bytes 0x20..=0x3F, then the final
+            // byte; a sequence cut off at the end of the line is dropped.
+            let start = i + 2;
+            let mut end = start;
+            while end < chars.len() && ('\u{20}'..='\u{3f}').contains(&chars[end]) {
+                end += 1;
+            }
+            let Some(&last) = chars.get(end) else { break };
+            let params: String = chars[start..end].iter().collect();
+            let count = params.parse::<usize>().ok().filter(|&n| n > 0).unwrap_or(1);
+            match last {
+                'C' => x += count,
+                'D' => x = x.saturating_sub(count),
+                'K' if params.is_empty() || params == "0" => cells.truncate(x),
+                _ => {}
+            }
+            i = end + 1;
+            continue;
+        }
+        match c {
+            '\r' => x = 0,
+            '\u{8}' => x = x.saturating_sub(1),
+            _ => {
+                if cells.len() < x {
+                    cells.resize(x, ' ');
+                }
+                if x < cells.len() {
+                    cells[x] = c;
+                } else {
+                    cells.push(c);
+                }
+                x += 1;
+            }
+        }
+        i += 1;
+    }
+    cells.into_iter().collect::<String>().trim_end().to_string()
 }
 
 /// Serial output as the reader thread reports it.
@@ -1577,6 +1639,16 @@ mod tests {
         assert_eq!(as_shown("hello  "), "hello");
         // A lone U+FFFD (an invalid byte) stays: only `[` starts a code.
         assert_eq!(as_shown("a\u{fffd}b"), "a\u{fffd}b");
+        // Wine's console drawing a space as erase-to-end and cursor-right
+        // (as hello-crt's lines reached serial, one character per update).
+        let drawn = "\u{fffd}[?25l:\u{fffd}[?25h\u{fffd}[?25l\u{fffd}[K\u{fffd}[1C\u{fffd}[?25h\u{fffd}[?25lm\u{fffd}[?25h";
+        assert_eq!(as_shown(drawn), ": m");
+        assert_eq!(as_shown("ab\u{fffd}[3Cc"), "ab   c");
+        assert_eq!(as_shown("abc\u{8}X"), "abX");
+        assert_eq!(as_shown("abcd\u{fffd}[2DX\u{fffd}[K"), "abX");
+        assert_eq!(as_shown("abc\rX"), "Xbc");
+        // A code cut off at the end of the line is dropped.
+        assert_eq!(as_shown("ok\u{fffd}[1"), "ok");
     }
 
     #[test]
