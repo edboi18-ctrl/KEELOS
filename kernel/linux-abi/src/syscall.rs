@@ -512,10 +512,11 @@ fn handle_untraced(call: &SyscallArgs) -> i64 {
         return dispatch(call);
     }
     sched::enter_call(call.number);
-    let start = time::monotonic_nanos();
+    // Timed by the TSC, not the HPET: see `diag_nanos`.
+    let start = time::diag_nanos();
     let ticks = keel_hal::time::ticks();
     let result = dispatch(call);
-    let took = time::monotonic_nanos() - start;
+    let took = time::diag_nanos().saturating_sub(start);
     sched::leave_call();
     if took > LONG_NS && LONG_LOGGED.fetch_add(1, Ordering::Relaxed) < LONG_LOG_MAX {
         let a = call.args;

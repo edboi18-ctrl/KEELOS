@@ -1374,6 +1374,31 @@ fn regions_vary(layouts: &[&String]) -> Result<()> {
     }
 }
 
+/// The boot time limit for `cargo xtask test`: `--timeout` if given (it
+/// then applies to every boot), otherwise the default, which some boots
+/// raise (`main_timeout`, `scenario_timeout`).
+#[derive(Clone, Copy, Debug)]
+pub struct Timeout {
+    pub default: Duration,
+    pub explicit: Option<Duration>,
+}
+
+/// The main boot of phase 4 runs Wine several times (ADRs 0056-0058).
+/// Under KVM in CI each run took about 67 s (CI run 47758165902, P4-T8:
+/// three runs went over the 180 s default), so phase 4 gets 600 s unless
+/// `--timeout` says otherwise. Each Wine run is also bounded by the
+/// kernel (`wine_run`, 240 s), so a hang still ends with its diagnostics.
+const WINE_PHASE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// A phase's main boot time limit.
+fn main_timeout(phase: u32, timeout: Timeout) -> Duration {
+    match (timeout.explicit, phase) {
+        (Some(explicit), _) => explicit,
+        (None, 4) => timeout.default.max(WINE_PHASE_TIMEOUT),
+        (None, _) => timeout.default,
+    }
+}
+
 /// A scenario's boot timeout: the BusyBox suite runs about a thousand
 /// tests, so it gets at least an hour (it takes minutes with KVM).
 fn scenario_timeout(scenario: &str, timeout: Duration) -> Duration {
@@ -1388,8 +1413,9 @@ pub fn test(
     phase: Option<u32>,
     only_scenario: Option<&str>,
     options: &RunOptions,
-    timeout: Duration,
+    limits: Timeout,
 ) -> Result<()> {
+    let timeout = limits.default;
     let selected: Vec<&Phase> = match phase {
         None => PHASES.iter().collect(),
         Some(n) => match PHASES.iter().find(|p| p.number == n) {
@@ -1406,7 +1432,7 @@ pub fn test(
         test_user_programs_on_host()?;
     }
     if let (Some("main"), [phase]) = (only_scenario, selected.as_slice()) {
-        test_boot(phase, None, options, timeout)?;
+        test_boot(phase, None, options, main_timeout(phase.number, limits))?;
         println!("xtask: phase {} main boot PASSED", phase.number);
         return Ok(());
     }
@@ -1445,7 +1471,12 @@ pub fn test(
     }
     for phase in selected {
         let mut layouts = Vec::new();
-        layouts.push(test_boot(phase, None, options, timeout)?);
+        layouts.push(test_boot(
+            phase,
+            None,
+            options,
+            main_timeout(phase.number, limits),
+        )?);
         for &scenario in phase.scenarios {
             let timeout = scenario_timeout(scenario, timeout);
             layouts.push(test_boot(phase, Some(scenario), options, timeout)?);
@@ -1633,6 +1664,22 @@ mod tests {
         assert_eq!(strip_ansi(raw), "PANIC");
         assert_eq!(strip_ansi("plain [text]"), "plain [text]");
         assert_eq!(strip_ansi("cut off \u{1b}[12"), "cut off ");
+    }
+
+    #[test]
+    fn phase_4_main_boot_gets_wine_time_unless_told_otherwise() {
+        let default = Timeout {
+            default: Duration::from_secs(180),
+            explicit: None,
+        };
+        assert_eq!(main_timeout(4, default), Duration::from_secs(600));
+        assert_eq!(main_timeout(3, default), Duration::from_secs(180));
+        let given = Timeout {
+            default: Duration::from_secs(90),
+            explicit: Some(Duration::from_secs(90)),
+        };
+        assert_eq!(main_timeout(4, given), Duration::from_secs(90));
+        assert_eq!(main_timeout(0, given), Duration::from_secs(90));
     }
 
     #[test]

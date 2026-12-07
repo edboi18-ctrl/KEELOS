@@ -726,6 +726,35 @@ pub fn phase1_interrupts(t: &mut Runner) {
         "the monotonic clock never goes backwards and agrees with the HPET within 5%",
     );
 
+    // The diagnostics clock (the TSC alone): never backwards, and over
+    // 50 ms by the HPET it measures the same span within 5%.
+    let mut previous = time::diag_nanos();
+    let mut forwards = true;
+    for _ in 0..10_000 {
+        let now = time::diag_nanos();
+        forwards &= now >= previous;
+        previous = now;
+    }
+    let (diag_start, hpet_start) = (time::diag_nanos(), time::hpet_nanos());
+    while time::hpet_nanos() - hpet_start < 50_000_000 {
+        core::hint::spin_loop();
+    }
+    let (diag_span, hpet_span) = (
+        time::diag_nanos() - diag_start,
+        time::hpet_nanos() - hpet_start,
+    );
+    let same_span = diag_span.abs_diff(hpet_span) <= hpet_span / 20;
+    t.check(
+        "time.diag_clock",
+        forwards && same_span,
+        "the diagnostics clock (TSC only, ADR 0047) never goes backwards and measures 50 ms of the HPET within 5%",
+    );
+    if !(forwards && same_span) {
+        kprintln!(
+            "  diagnostics clock: forwards {forwards}, {diag_span} ns for {hpet_span} ns of the HPET"
+        );
+    }
+
     t.check(
         "interrupts.no_strays",
         interrupts::unexpected_count() == 0,
