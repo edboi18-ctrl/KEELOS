@@ -5594,6 +5594,8 @@ fn phase4(t: &mut Runner) {
     phase4_wineserver(t);
     phase4_wine_hello(t);
     phase4_wine_crt(t);
+    phase4_wine_console(t);
+    phase4_peldr_retired(t);
 }
 
 /// P4-T6: `wine cmd /c echo hello` through keel-launch
@@ -5624,6 +5626,37 @@ fn phase4_wine_crt(t: &mut Runner) {
         b"wine-crt-",
         "wine hello-crt.exe through keel-launch: printf, malloc, file I/O and a second thread; every Wine process ends and keel-launch returns 0; the ephemeral root removed after",
     );
+}
+
+/// P4-T8: the Phase 2 `hello.exe` (no C runtime: `GetStdHandle`,
+/// `WriteFile`, `ExitProcess`), which peldr ran, under Wine instead
+/// (`/apps/wine-console.toml`, ADR 0058); its line is on serial, which
+/// xtask checks.
+fn phase4_wine_console(t: &mut Runner) {
+    wine_run(
+        t,
+        "wine.console",
+        b"/apps/wine-console.toml",
+        b"wine-console-",
+        "wine hello.exe (the Phase 2 program) through keel-launch: every Wine process ends and keel-launch returns 0; the ephemeral root removed after",
+    );
+}
+
+/// P4-T8: peldr is retired from every image but phase 2's (ADR 0058):
+/// neither it nor the PE program it ran is in this one.
+fn phase4_peldr_retired(t: &mut Runner) {
+    let absent =
+        |path: &[u8]| keel_linux_abi::fs::lookup(path) == Err(keel_core::errno::Errno::ENOENT);
+    let peldr = absent(b"/test/peldr");
+    let hello = absent(b"/winetest/hello.exe");
+    t.check(
+        "peldr.retired",
+        peldr && hello,
+        "neither /test/peldr nor /winetest/hello.exe is in the phase 4 image (peldr only in phase 2's)",
+    );
+    if !(peldr && hello) {
+        kprintln!("  /test/peldr absent {peldr}, /winetest/hello.exe absent {hello}");
+    }
 }
 
 /// Runs a Wine manifest through keel-launch and checks that every Wine

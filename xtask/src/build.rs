@@ -721,7 +721,8 @@ pub const TEST_FIXTURES: &[TestFixture] = &[
 ];
 
 /// Phase 2: Windows executables, run through `peldr` (not natively), with
-/// what they print. In the initramfs of test builds at `path`.
+/// what they print. In the initramfs of the phase 2 test image only, at
+/// `path` (`peldr_only_in_phase_2`); phase 4 runs a copy under Wine.
 pub const PE_FIXTURES: &[TestFixture] = &[TestFixture {
     path: "winetest/hello.exe",
     file: "winetest/hello-console/hello.exe",
@@ -907,6 +908,12 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Vec<u8>) -> R
     // The check runs launchprobe inside the compartment: a copy in the
     // base image, as nothing outside the root can be run.
     archive.add_file("apps/wine/test/launchprobe", launchprobe);
+    // P4-T8: the Phase 2 hello.exe (winetest/hello-console), for Wine.
+    archive.add_file_mode(
+        "apps/wine/test/hello.exe",
+        load_fixture(root, &PE_FIXTURES[0])?,
+        0o644,
+    );
     // P4-T7: a C program built with MinGW-w64 (fixtures/hello-crt), which
     // Wine reads as a file, so it needs no execute bit.
     archive.add_file_mode(
@@ -959,6 +966,20 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Vec<u8>) -> R
         )
         .into_bytes(),
     );
+    // P4-T8: the Phase 2 program, which peldr ran, under Wine instead.
+    archive.add_file(
+        WINE_CONSOLE_MANIFEST,
+        crate::wine::manifest(
+            "wine-console",
+            "/opt/wine/bin/wine",
+            &["/test/hello.exe"],
+            &["null"],
+            "/apps/wine",
+            "/apps/wine-prefix",
+            "ephemeral",
+        )
+        .into_bytes(),
+    );
     // P4-T7: a normal C program (printf, malloc, file I/O, a second
     // thread), given to Wine by its path in the compartment's root.
     archive.add_file(
@@ -979,6 +1000,9 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Vec<u8>) -> R
 
 /// The manifest that runs `wine cmd /c echo hello` (P4-T6), in the image.
 pub const WINE_HELLO_MANIFEST: &str = "apps/wine-hello.toml";
+
+/// The manifest that runs `wine /test/hello.exe` (P4-T8), in the image.
+pub const WINE_CONSOLE_MANIFEST: &str = "apps/wine-console.toml";
 
 /// The manifest that runs `wine /test/hello-crt.exe` (P4-T7), in the image.
 pub const WINE_CRT_MANIFEST: &str = "apps/wine-crt.toml";
@@ -1237,6 +1261,17 @@ pub fn enroll_config(efi: &mut [u8], conf: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Where `peldr`, the Phase 2 toy PE loader, is in a test image.
+const PELDR_PATH: &str = "test/peldr";
+
+/// Whether an image carries `peldr` and the PE fixtures it runs: only the
+/// phase 2 test image, whose acceptance test runs `hello.exe` through it
+/// (spec P4-T8: Wine runs Windows programs from Phase 4 on; owner's
+/// decision of 2026-12-07, ADR 0058). Release images never carry it.
+fn peldr_in_image(mode: BootMode) -> bool {
+    matches!(mode, BootMode::Test(2, _))
+}
+
 /// Builds everything and returns the boot tree in memory.
 pub fn build_tree(mode: BootMode) -> Result<BootTree> {
     let root = util::workspace_root();
@@ -1252,15 +1287,24 @@ pub fn build_tree(mode: BootMode) -> Result<BootTree> {
     // Wine's compartment (`add_wine`).
     let mut launchprobe = None;
     if let BootMode::Test(..) | BootMode::Fuzz { .. } | BootMode::Stress { .. } = mode {
+        let peldr = peldr_in_image(mode);
         for (program, binary) in TEST_PROGRAMS.iter().zip(build_user_tests(&root)?) {
             let data = util::read(&binary)?;
             if program.path == "test/launchprobe" {
                 launchprobe = Some(data.clone());
             }
+            if program.path == PELDR_PATH && !peldr {
+                continue;
+            }
             archive.add_file(program.path, data);
         }
-        for fixture in TEST_FIXTURES.iter().chain(PE_FIXTURES) {
+        for fixture in TEST_FIXTURES {
             archive.add_file(fixture.path, load_fixture(&root, fixture)?);
+        }
+        if peldr {
+            for fixture in PE_FIXTURES {
+                archive.add_file(fixture.path, load_fixture(&root, fixture)?);
+            }
         }
         for (program, binary) in STD_PROGRAMS.iter().zip(build_std_tests(&root)?) {
             archive.add_file(program.path, util::read(&binary)?);
@@ -1321,6 +1365,30 @@ pub fn write_esp(tree: &BootTree) -> Result<PathBuf> {
 mod tests {
     /// Only the named services' Start values change; another service's
     /// and every other line stay as they were.
+    #[test]
+    fn peldr_only_in_phase_2() {
+        assert!(peldr_in_image(BootMode::Test(2, None)));
+        assert!(peldr_in_image(BootMode::Test(2, Some("main"))));
+        for mode in [
+            BootMode::Normal,
+            BootMode::Test(1, None),
+            BootMode::Test(3, None),
+            BootMode::Test(4, None),
+            BootMode::Fuzz {
+                minutes: 1,
+                seed: 1,
+            },
+            BootMode::Stress {
+                minutes: 1,
+                seed: 1,
+            },
+            BootMode::Traced("trace=syscalls"),
+            BootMode::ReleaseWith("test=2"),
+        ] {
+            assert!(!peldr_in_image(mode), "{mode:?}");
+        }
+    }
+
     #[test]
     fn disable_services_sets_only_their_start() {
         let reg = "WINE REGISTRY Version 2\n\n[System\\\\ControlSet001\\\\Services\\\\NDIS] 1\n#time=1\n\"Start\"=dword:00000002\n\"Type\"=dword:00000001\n\n[System\\\\ControlSet001\\\\Services\\\\PlugPlay] 1\n\"Start\"=dword:00000002\n";
