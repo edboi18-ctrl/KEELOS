@@ -88,3 +88,16 @@ dynamic linker's libraries. Keel refused every file mapping with
   prints the library's string and a count from its data segment. That
   needed `open`, `pread64` and `fcntl`'s `F_SETFD` too, and it logs no
   unimplemented call.
+
+## Amended: a private page is the file's page until written (2026-12-07)
+
+ADR 0056 changes decision 2. Wine maps read-only section views
+`MAP_PRIVATE` and relies on them following the file, as they do on
+Linux (dlls/ntdll/unix/virtual.c, `map_file_into_view`, lines
+2354-2355), so a copy made at the first touch left Wine's clients
+reading stale server data. A first read or instruction fetch in a
+private file mapping now maps the file's cached frame (the one shared
+mappings use, ADR 0021) read-only; the first write copies it, and a
+first write to a page not yet present reads the file into a private
+frame as before. The cached frame is charged once, like a shared
+mapping's, and is pinned only while some mapping holds it.

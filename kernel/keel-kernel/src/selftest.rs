@@ -5592,6 +5592,123 @@ fn phase4(t: &mut Runner) {
     phase4_wine_prefix(t);
     phase4_wine_env(t);
     phase4_wineserver(t);
+    phase4_wine_hello(t);
+}
+
+/// P4-T6: `wine cmd /c echo hello` through keel-launch
+/// (`/apps/wine-hello.toml`, ADR 0056): Wine starts its server, its
+/// services and cmd, cmd prints `hello` (on serial, which xtask checks),
+/// and every Wine process ends, wineserver last, so keel-launch returns
+/// cmd's status, 0, within four minutes (TCG; well under one with KVM),
+/// and removes the ephemeral root. If it does not end, each Wine process
+/// is listed with its arguments and each thread's state and system call
+/// (with the slow-call log on, the scheduler records them), and the
+/// compartment is killed.
+fn phase4_wine_hello(t: &mut Runner) {
+    use keel_linux_abi::{fs, process};
+    const INIT: &[u8] = b"/sbin/keel-init";
+    let launcher = (|| {
+        let file = fs::read_file(INIT).ok()?;
+        let loaded = keel_linux_abi::exec::load(
+            &file,
+            INIT,
+            &[INIT, b"--launch", b"/apps/wine-hello.toml"],
+            &[],
+        )
+        .ok()?;
+        process::spawn_with_fd3("launch", &loaded, keel_linux_abi::native::root_factory()).ok()
+    })();
+    let Some(launcher) = launcher else {
+        t.check("wine.hello", false, "starting keel-launch");
+        return;
+    };
+    keel_linux_abi::syscall::set_slow_log(true);
+    let ended = sched::join_timeout(launcher.thread, 240_000);
+    let status = if ended {
+        sched::exit_status(launcher.thread)
+    } else {
+        None
+    };
+    if !ended {
+        // Where every Wine process is: each thread's state and call, and
+        // the compartment's zombies.
+        let snapshot = sched::call_snapshot();
+        if let Some(c) = process::compartment_where(|e| e.starts_with(b"/opt/wine/")) {
+            for p in process::members(&c, |_| true) {
+                let q = p.lock();
+                let pid = q.threads.values().next().map_or(0, |t| t.tid);
+                // Its arguments, NUL-separated as in /proc/<pid>/cmdline.
+                let args: alloc::string::String = q
+                    .cmdline
+                    .iter()
+                    .map(|&b| if b == 0 { ' ' } else { b as char })
+                    .collect();
+                kprintln!(
+                    "  process {pid} {}: {args}",
+                    core::str::from_utf8(&q.exe).unwrap_or("?")
+                );
+                for id in q.threads.keys() {
+                    if let Some(tc) = snapshot.iter().find(|tc| tc.id == *id) {
+                        let call = tc
+                            .call
+                            .map(|(nr, ms)| (keel_linux_abi::syscall::call_name(nr), nr, ms));
+                        kprintln!("    thread {id} {}: {call:?}", tc.state);
+                    }
+                }
+            }
+            // What the busy threads do: sample 100 times, 10 ms apart, and
+            // count the system calls made meanwhile.
+            let watched: alloc::vec::Vec<u64> = snapshot
+                .iter()
+                .filter(|tc| tc.call.is_none() && matches!(tc.state, "ready" | "running"))
+                .map(|tc| tc.id)
+                .collect();
+            let before = keel_linux_abi::syscall::count();
+            let mut tally: alloc::collections::BTreeMap<(u64, Option<u64>), u32> =
+                alloc::collections::BTreeMap::new();
+            for _ in 0..100 {
+                sched::sleep_ms(10);
+                for tc in sched::call_snapshot() {
+                    if watched.contains(&tc.id) {
+                        *tally.entry((tc.id, tc.call.map(|(nr, _)| nr))).or_default() += 1;
+                    }
+                }
+            }
+            kprintln!(
+                "  busy threads {watched:?}: calls seen {tally:?}; {} system calls in 1 s",
+                keel_linux_abi::syscall::count() - before
+            );
+            for z in process::zombies(&c, |_| true) {
+                let q = z.lock();
+                kprintln!("  zombie {}", core::str::from_utf8(&q.exe).unwrap_or("?"));
+            }
+        } else {
+            kprintln!("  no process runs a program under /opt/wine/");
+        }
+        while let Some(c) = process::compartment_where(|e| e.starts_with(b"/opt/wine/")) {
+            process::kill_every(&c, |_| true);
+            sched::sleep_ms(100);
+        }
+        join(launcher.thread);
+    }
+    keel_linux_abi::syscall::set_slow_log(false);
+    sched::sleep_ms(50);
+    let gone = fs::with(|f| {
+        let run = f.lookup(keel_core::vfs::ROOT, keel_core::vfs::ROOT, b"/run/keel")?;
+        Ok(f.entries(run)?
+            .iter()
+            .all(|(name, _)| !name.starts_with(b"wine-hello-")))
+    })
+    .unwrap_or(false);
+    let ok = status == Some((0, None)) && gone;
+    t.check(
+        "wine.hello",
+        ok,
+        "wine cmd /c echo hello through keel-launch: every Wine process ends and keel-launch returns 0; the ephemeral root removed after",
+    );
+    if !ok {
+        kprintln!("  ended {ended}, status {status:?}, ephemeral root gone {gone}");
+    }
 }
 
 /// What wineserver has made in its compartment's root so far: its server
@@ -5777,7 +5894,7 @@ fn phase4_wine_env(t: &mut Runner) {
     t.check(
         "wine.env",
         status == Some((48, None)) && gone,
-        "Wine's compartment through keel-launch: HOME, USER, WINEPREFIX, WINEDEBUG, TMPDIR and PATH exactly; the prefix the caller's and writable; /tmp writable for the server directory; Wine and its libc name in place; the ephemeral root removed after",
+        "Wine's compartment through keel-launch: HOME, USER, WINEPREFIX, WINEDEBUG, TMPDIR, PATH and WINEDLLOVERRIDES exactly; the prefix the caller's and writable; /tmp writable for the server directory; Wine and its libc name in place; the ephemeral root removed after",
     );
     if status != Some((48, None)) || !gone {
         kprintln!("  status {status:?}, ephemeral root gone {gone}");

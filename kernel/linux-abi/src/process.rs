@@ -983,9 +983,15 @@ pub fn zombies(
 /// path in its own root), if any. For the kernel's self-tests, which start
 /// a long-running program through keel-launch and must stop it.
 pub fn compartment_running(exe: &[u8]) -> Option<Arc<Compartment>> {
+    compartment_where(|e| e == exe)
+}
+
+/// The compartment of a running process whose executable path `pick`
+/// chooses, if any (see `compartment_running`).
+pub fn compartment_where(pick: impl Fn(&[u8]) -> bool) -> Option<Arc<Compartment>> {
     PROCESSES.lock().values().find_map(|p| {
         let q = p.lock();
-        (q.exe == exe).then(|| q.member.compartment().clone())
+        pick(&q.exe).then(|| q.member.compartment().clone())
     })
 }
 

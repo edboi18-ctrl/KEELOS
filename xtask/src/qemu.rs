@@ -24,7 +24,8 @@ pub struct Phase {
     /// Extra boots, each testing one behaviour that ends the kernel.
     pub scenarios: &'static [&'static str],
     /// Lines the main boot's serial log must contain (output of user
-    /// programs, which the kernel cannot see itself).
+    /// programs, which the kernel cannot see itself), compared after
+    /// dropping terminal codes (`as_shown`).
     pub expect_lines: &'static [&'static str],
     /// Text some line of the main boot's serial log must start with (the
     /// kernel's own fault log lines end with variable text).
@@ -89,12 +90,13 @@ pub const PHASES: &[Phase] = &[
     },
     // Phase 4 (Wine console bring-up): the image carries the built Wine
     // (P4-T3); the kernel checks it arrived intact and runs wineserver
-    // (P4-T5), whose debug output (-d1) starts with this line.
+    // (P4-T5), whose debug output (-d1) starts with this line, and
+    // `wine cmd /c echo hello` (P4-T6), whose output is this line.
     Phase {
         number: 4,
         complete: false,
         scenarios: &[],
-        expect_lines: &[],
+        expect_lines: &["hello"],
         expect_prefixes: &["wineserver: starting (pid="],
     },
 ];
@@ -168,11 +170,17 @@ fn find_ovmf(qemu: &Path) -> Result<PathBuf> {
 }
 
 /// Options that differ between interactive and test runs.
+#[derive(Clone)]
 pub struct RunOptions {
     /// Hardware accelerator for `-accel` (for example `kvm` or `whpx`).
     pub accel: Option<String>,
     /// Start paused with a GDB stub on TCP port 1234.
     pub gdb: bool,
+    /// Without an accelerator, give the emulated CPU no SMAP (ADR 0056):
+    /// QEMU before 9.1 emulates a user-mode IRETQ's stack reads with
+    /// kernel privilege, which SMAP refuses, and Wine returns to Windows
+    /// code that way. Set for the phase 4 boots only.
+    pub tcg_without_smap: bool,
 }
 
 /// The disk QEMU boots from.
@@ -214,6 +222,15 @@ fn base_command(disk: BootDisk, options: &RunOptions, results: Option<&Path>) ->
     match &options.accel {
         // `-cpu host` needs an accelerator; `max` is the TCG equivalent.
         Some(accel) => command.args(["-accel", accel, "-cpu", "host"]),
+        // QEMU 8.2.2 (Ubuntu 24.04's, here and on CI runners) emulates
+        // IRETQ with the kernel's MMU index whatever the privilege level
+        // (target/i386/tcg/seg_helper.c, `helper_ret_protected`: POPQ_RA is
+        // cpu_ldq_kernel_ra, lines 822 and 1919-1923), so with SMAP a
+        // user-mode IRETQ faults on its own stack (error code: present,
+        // read, supervisor). QEMU 9.1 reads it at the current privilege
+        // level (`x86_mmu_index_pl(env, cpl)`). Hardware, and so KVM, is
+        // not affected, and keeps SMAP.
+        None if options.tcg_without_smap => command.args(["-cpu", "max,smap=off"]),
         None => command.args(["-cpu", "max"]),
     };
     command.arg("-drive").arg(format!(
@@ -365,6 +382,19 @@ pub fn strip_ansi(line: &str) -> String {
         }
     }
     out
+}
+
+/// A serial line as a person reads it, for `expect_lines`: the kernel
+/// shows a user program's ESC as U+FFFD (`hal::console::UserText`), so a
+/// program's own terminal codes reach serial as U+FFFD `[` ... ; those are
+/// dropped as `strip_ansi` drops real ones. Wine's console wraps each write
+/// in `ESC[?25l` and `ESC[?25h` (hide and show the cursor; ECMA-48 CSI,
+/// DEC private mode 25), so `hello` arrives as
+/// `\u{fffd}[?25lhello\u{fffd}[?25h`.
+fn as_shown(line: &str) -> String {
+    strip_ansi(&line.replace("\u{fffd}[", "\u{1b}["))
+        .trim_end()
+        .to_string()
 }
 
 /// Serial output as the reader thread reports it.
@@ -631,6 +661,11 @@ fn test_boot(
         Some(name) => println!("xtask: ---- phase {number}, scenario {name} ----"),
     }
     let tree = build::build_tree(BootMode::Test(number, scenario))?;
+    // Wine's boots (ADR 0056): see `tcg_without_smap`.
+    let options = &RunOptions {
+        tcg_without_smap: number == 4,
+        ..options.clone()
+    };
     let disk_path;
     let disk = if tree_payload(&tree) <= VVFAT_PAYLOAD_MAX {
         disk_path = build::write_esp(&tree)?;
@@ -665,7 +700,7 @@ fn test_boot(
                 .iter()
                 // Only the main boot runs user programs; scenarios end early.
                 .filter(|_| scenario.is_none())
-                .find(|want| !capture.lines.iter().any(|l| l.trim_end() == **want))
+                .find(|want| !capture.lines.iter().any(|l| as_shown(l) == **want))
             {
                 Some(missing) => Err(format!("expected line \"{missing}\" not on serial")),
                 None => match phase
@@ -1534,6 +1569,14 @@ mod tests {
         assert_eq!(strip_ansi(raw), "PANIC");
         assert_eq!(strip_ansi("plain [text]"), "plain [text]");
         assert_eq!(strip_ansi("cut off \u{1b}[12"), "cut off ");
+    }
+
+    #[test]
+    fn shown_lines_drop_neutralised_terminal_codes() {
+        assert_eq!(as_shown("\u{fffd}[?25lhello\u{fffd}[?25h"), "hello");
+        assert_eq!(as_shown("hello  "), "hello");
+        // A lone U+FFFD (an invalid byte) stays: only `[` starts a code.
+        assert_eq!(as_shown("a\u{fffd}b"), "a\u{fffd}b");
     }
 
     #[test]

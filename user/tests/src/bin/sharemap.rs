@@ -195,6 +195,46 @@ fn checks(path: &core::ffi::CStr, fd: i32) -> i32 {
         return 13;
     }
 
+    // 4b. A private page already read keeps showing the file's later
+    //     changes, through a shared mapping or write(2), until this
+    //     process writes it; then its copy is its own. mmap(2) leaves this
+    //     unspecified for MAP_PRIVATE, but Linux maps the file's own page
+    //     until the first write, and Wine relies on it: its read-only
+    //     views of a section are MAP_PRIVATE on Linux ("changes to the
+    //     file are not guaranteed to be visible in read-only MAP_PRIVATE
+    //     mappings, but they are on Linux so we take advantage of it",
+    //     Wine 11.0 dlls/ntdll/unix/virtual.c, map_file_into_view), and
+    //     its processes read wineserver's session objects through one.
+    let Ok(viewer) = Region::map_file_private(PAGE, PROT_READ, fd, 2 * PAGE) else {
+        return 32;
+    };
+    if !holds(&viewer, 8, b"page2") {
+        return 33;
+    }
+    if shared.write(2 * PAGE + 8, b"later").is_none() || !holds(&viewer, 8, b"later") {
+        return 34;
+    }
+    if !write_at(path, 2 * PAGE + 20, b"byfile") || !holds(&viewer, 20, b"byfile") {
+        return 35;
+    }
+    let Ok(cow) = Region::map_file_private(PAGE, PROT_READ | PROT_WRITE, fd, 2 * PAGE) else {
+        return 36;
+    };
+    if !holds(&cow, 8, b"later")
+        || shared.write(2 * PAGE + 8, b"again").is_none()
+        || !holds(&cow, 8, b"again")
+    {
+        return 37;
+    }
+    if cow.write(8, b"owned").is_none()
+        || shared.write(2 * PAGE + 8, b"after").is_none()
+        || !holds(&cow, 8, b"owned")
+        || !holds(&viewer, 8, b"after")
+        || !file_holds(fd, 2 * PAGE + 8, b"after")
+    {
+        return 38;
+    }
+
     // 5. fork: the child's stores through the inherited shared mapping
     //    are seen by the parent, and the child sees the parent's.
     if shared.write(200, b"parent").is_none() {
@@ -287,7 +327,7 @@ fn checks(path: &core::ffi::CStr, fd: i32) -> i32 {
     if !holds(&private, PAGE + 5, b"kept") || !holds(&shared2, PAGE + 5, b"kept") {
         return 31;
     }
-    sys::write(1, b"sharemap: 31 checks passed\n");
+    sys::write(1, b"sharemap: 38 checks passed\n");
     0
 }
 

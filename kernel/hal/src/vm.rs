@@ -773,6 +773,11 @@ impl AddressSpace {
                 object,
                 offset,
             } => self.map_shared(&mut inner, page, prot, object, offset),
+            FaultAction::PrivateCached {
+                prot,
+                object,
+                offset,
+            } => self.map_file_page(&mut inner, page, user_flags(prot, false), object, offset),
             FaultAction::CopyOnWrite(prot) => {
                 let Some(old) = paging::translate(&mut DirectMapTables, self.root, page) else {
                     return false;
@@ -878,6 +883,26 @@ impl AddressSpace {
             cpu::invalidate_page(page);
             return replaced.is_ok();
         }
+        self.map_file_page(inner, page, user_flags(prot, true), object, offset)
+    }
+
+    /// Maps the file's own frame for `offset` (the cache's, made on first
+    /// use) at `page` with `flags`, charged to this address space like any
+    /// page it maps. A shared mapping maps it with its rights; a private
+    /// one read-only (`PrivateCached`), so it shows the file's later
+    /// changes until its first write copies it (`CopyOnWrite`: the cache's
+    /// own reference means the frame is never taken over while cached),
+    /// as Linux maps the page cache's page into a private mapping until
+    /// then. The cache keeps the frame while any address space maps the
+    /// file, shared or private (`object_mapped`).
+    fn map_file_page(
+        &self,
+        inner: &mut Inner,
+        page: u64,
+        flags: Flags,
+        object: u64,
+        offset: u64,
+    ) -> bool {
         // Referenced for this mapping already (`shared_frame`).
         let Some(frame) = shared_frame(object, offset) else {
             return false;
@@ -892,7 +917,7 @@ impl AddressSpace {
             page,
             frame.address(),
             PageSize::Small,
-            user_flags(prot, true),
+            flags,
         );
         if mapped.is_err() {
             let _ = memory::release(frame);

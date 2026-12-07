@@ -120,6 +120,7 @@ fn run_options(args: &mut Vec<String>) -> Result<qemu::RunOptions> {
     Ok(qemu::RunOptions {
         accel,
         gdb: take_flag(args, "--gdb"),
+        tcg_without_smap: false,
     })
 }
 

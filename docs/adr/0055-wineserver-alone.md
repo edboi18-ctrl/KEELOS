@@ -82,3 +82,8 @@ when a Wine client needs them.
 
 - **No client connects** yet: P4-T6 runs `wine cmd /c echo hello`, which
   needs `libgcc_s.so.1` in the root (ADR 0054).
+
+## Amended: a client connects (2026-12-07)
+
+ADR 0056 runs `wine cmd /c echo hello` (P4-T6), whose clients start and
+use this server.
