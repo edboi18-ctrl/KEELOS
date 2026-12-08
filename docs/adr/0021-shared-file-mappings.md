@@ -178,3 +178,11 @@ memory.
   descriptors (P3-T11) and `unlink` exists (P3-T8).
 - Every `read` and `write` of a regular file now also looks up the
   shared page cache: one lock and a range lookup.
+
+## Amended: private pages share the cached frame (2026-12-07)
+
+Decision 2's private-page point changes with ADR 0056: a private
+mapping's page, first read or fetched, now maps the cached frame itself,
+read-only, instead of a copy of its bytes, so it keeps seeing later
+stores through shared mappings and `write(2)` until it is written, as on
+Linux. `sharemap` checks 32-38 test this.

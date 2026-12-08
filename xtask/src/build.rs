@@ -721,7 +721,8 @@ pub const TEST_FIXTURES: &[TestFixture] = &[
 ];
 
 /// Phase 2: Windows executables, run through `peldr` (not natively), with
-/// what they print. In the initramfs of test builds at `path`.
+/// what they print. In the initramfs of the phase 2 test image only, at
+/// `path` (`peldr_only_in_phase_2`); phase 4 runs a copy under Wine.
 pub const PE_FIXTURES: &[TestFixture] = &[TestFixture {
     path: "winetest/hello.exe",
     file: "winetest/hello-console/hello.exe",
@@ -795,6 +796,56 @@ const WINE_PARTS: [(&crate::wine::Asset, &str, &str); 2] = [
     ),
 ];
 
+/// The prefix's record of when it was last brought up to date with
+/// `wine.inf`. wineboot's `update_wineprefix` (programs/wineboot/
+/// wineboot.c, line 1638) reruns the whole wine.inf installation
+/// through rundll32 unless it holds wine.inf's modification time, and
+/// `update_timestamp` (lines 121-160; line 137) skips that for good when it starts
+/// with "disable". The template holds the time of the wine.inf of the
+/// build that made it (1796587119, 2026-12-06), which is not the pinned
+/// tree's (2026-12-02), and Keel's image files carry the time they were
+/// unpacked anyway; so every launch would reinstall. The template was
+/// made by this same Wine and is pinned with it (ADR 0053), so it is
+/// complete: it says "disable" in the image (ADR 0056).
+const PREFIX_TIMESTAMP: &str = ".update-timestamp";
+
+/// Wine's network drivers, disabled in the prefix (ADR 0056). services.exe
+/// starts every service whose Start is boot, system or automatic
+/// (programs/services/services.c, `scmdatabase_autostart_services`,
+/// lines 429-432), and these two are automatic (2) in the template. With
+/// no network before Phase 7 (spec section 3, never implemented:
+/// "Sockets other than AF_UNIX ... No network before Phase 7"), their
+/// interface enumeration fails (musl's if_nameindex and getifaddrs use
+/// AF_NETLINK, EAFNOSUPPORT on Keel), and winedevice.exe hosting them
+/// then crashed in RtlAllocateHeap with a null heap, which started
+/// winedbg and kept the session alive. Disabled (SERVICE_DISABLED, 4:
+/// include/winnt.h, line 6135), they are not started.
+const NO_NETWORK_SERVICES: &[&str] = &["NDIS", "nsiproxy"];
+
+/// Sets `"Start"=dword:00000004` in each named service's key of a Wine
+/// registry file (`[System\\ControlSet001\\Services\\<name>]`, one
+/// value a line, the key's block ending at a blank line). A key or a
+/// Start value that is not there is an error, so a changed template
+/// cannot pass unnoticed.
+fn disable_services(reg: &[u8], names: &[&str]) -> Result<Vec<u8>> {
+    let text = std::str::from_utf8(reg).map_err(|_| "system.reg is not UTF-8")?;
+    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+    for name in names {
+        let header = format!("[System\\\\ControlSet001\\\\Services\\\\{name}] ");
+        let start = lines
+            .iter()
+            .position(|l| l.starts_with(&header))
+            .ok_or_else(|| format!("system.reg: no key for service {name}"))?;
+        let value = lines[start + 1..]
+            .iter()
+            .take_while(|l| !l.is_empty())
+            .position(|l| l.starts_with("\"Start\"=dword:"))
+            .ok_or_else(|| format!("system.reg: service {name} has no Start value"))?;
+        lines[start + 1 + value] = "\"Start\"=dword:00000004".to_string();
+    }
+    Ok(lines.join("\n").into_bytes())
+}
+
 /// The manifest of the phase 4 Wine environment check, in the image.
 pub const WINE_ENV_MANIFEST: &str = "apps/wine-env.toml";
 
@@ -817,6 +868,13 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Vec<u8>) -> R
                 format!("{dest}/{rest}")
             };
             match entry.kind {
+                crate::tar::Kind::File(_) if rest == PREFIX_TIMESTAMP && top == "prefix" => {
+                    archive.add_file_mode(&path, b"disable\n".to_vec(), entry.mode);
+                }
+                crate::tar::Kind::File(data) if rest == "system.reg" && top == "prefix" => {
+                    let edited = disable_services(&data, NO_NETWORK_SERVICES)?;
+                    archive.add_file_mode(&path, edited, entry.mode);
+                }
                 crate::tar::Kind::File(data) => archive.add_file_mode(&path, data, entry.mode),
                 crate::tar::Kind::Directory => archive.add_dir(&path),
                 crate::tar::Kind::Symlink(target) => archive.add_symlink(&path, &target),
@@ -837,17 +895,100 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Vec<u8>) -> R
         load_fixture(root, loader)?,
     );
     archive.add_symlink("apps/wine/lib/libc.musl-x86_64.so.1", "ld-musl-x86_64.so.1");
+    // libgcc_s.so.1, which ntdll.so needs (P4-T6): Alpine's own, from the
+    // libgcc package the Wine build pins (fixtures/libgcc), where Alpine
+    // installs it and with its mode, on musl's default library path.
+    archive.add_file_mode(
+        "apps/wine/usr/lib/libgcc_s.so.1",
+        load_fixture(root, &WINE_LIBGCC)?,
+        0o644,
+    );
     archive.add_dir("apps/wine/tmp");
     archive.add_dir("apps/wine/dev");
     // The check runs launchprobe inside the compartment: a copy in the
     // base image, as nothing outside the root can be run.
     archive.add_file("apps/wine/test/launchprobe", launchprobe);
+    // P4-T8: the Phase 2 hello.exe (winetest/hello-console), for Wine.
+    archive.add_file_mode(
+        "apps/wine/test/hello.exe",
+        load_fixture(root, &PE_FIXTURES[0])?,
+        0o644,
+    );
+    // P4-T7: a C program built with MinGW-w64 (fixtures/hello-crt), which
+    // Wine reads as a file, so it needs no execute bit.
+    archive.add_file_mode(
+        "apps/wine/test/hello-crt.exe",
+        load_fixture(root, &WINE_HELLO_CRT)?,
+        0o644,
+    );
     archive.add_file(
         WINE_ENV_MANIFEST,
         crate::wine::manifest(
             "wine-env",
             "/test/launchprobe",
             &["child", "wineenv"],
+            &[],
+            "/apps/wine",
+            "/apps/wine-prefix",
+            "ephemeral",
+        )
+        .into_bytes(),
+    );
+    // P4-T5: wineserver alone, in the foreground (-f), persistent (-p:
+    // with no client it would never time out anyway, server/process.c
+    // arms the exit timer only when the last client ends) and with its
+    // debug output on (-d1). It opens /dev/null first
+    // (server/request.c, open_master_socket).
+    archive.add_file(
+        WINE_SERVER_MANIFEST,
+        crate::wine::manifest(
+            "wine-server",
+            "/opt/wine/bin/wineserver",
+            &["-f", "-p", "-d1"],
+            &["null"],
+            "/apps/wine",
+            "/apps/wine-prefix",
+            "ephemeral",
+        )
+        .into_bytes(),
+    );
+    // P4-T6: Wine's first client, the spec's first program.
+    archive.add_file(
+        WINE_HELLO_MANIFEST,
+        crate::wine::manifest(
+            "wine-hello",
+            "/opt/wine/bin/wine",
+            &["cmd", "/c", "echo", "hello"],
+            &["null"],
+            "/apps/wine",
+            "/apps/wine-prefix",
+            "ephemeral",
+        )
+        .into_bytes(),
+    );
+    // P4-T8: the Phase 2 program, which peldr ran, under Wine instead.
+    archive.add_file(
+        WINE_CONSOLE_MANIFEST,
+        crate::wine::manifest(
+            "wine-console",
+            "/opt/wine/bin/wine",
+            &["/test/hello.exe"],
+            &["null"],
+            "/apps/wine",
+            "/apps/wine-prefix",
+            "ephemeral",
+        )
+        .into_bytes(),
+    );
+    // P4-T7: a normal C program (printf, malloc, file I/O, a second
+    // thread), given to Wine by its path in the compartment's root.
+    archive.add_file(
+        WINE_CRT_MANIFEST,
+        crate::wine::manifest(
+            "wine-crt",
+            "/opt/wine/bin/wine",
+            &["/test/hello-crt.exe"],
+            &["null"],
             "/apps/wine",
             "/apps/wine-prefix",
             "ephemeral",
@@ -856,6 +997,38 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Vec<u8>) -> R
     );
     Ok(())
 }
+
+/// The manifest that runs `wine cmd /c echo hello` (P4-T6), in the image.
+pub const WINE_HELLO_MANIFEST: &str = "apps/wine-hello.toml";
+
+/// The manifest that runs `wine /test/hello.exe` (P4-T8), in the image.
+pub const WINE_CONSOLE_MANIFEST: &str = "apps/wine-console.toml";
+
+/// The manifest that runs `wine /test/hello-crt.exe` (P4-T7), in the image.
+pub const WINE_CRT_MANIFEST: &str = "apps/wine-crt.toml";
+
+/// `hello-crt.exe` (P4-T7): built by fixtures/hello-crt's Dockerfile with
+/// the MinGW-w64 packages the Wine build pins.
+const WINE_HELLO_CRT: TestFixture = TestFixture {
+    path: "apps/wine/test/hello-crt.exe",
+    file: "fixtures/hello-crt/hello-crt.exe",
+    hash_file: "fixtures/hello-crt/hello-crt.sha256",
+    stdout: None,
+    host_via: None,
+};
+
+/// `libgcc_s.so.1` for Wine's root (ADR 0056): from Alpine's
+/// libgcc-15.2.0-r5, the package the Wine build pins.
+const WINE_LIBGCC: TestFixture = TestFixture {
+    path: "apps/wine/usr/lib/libgcc_s.so.1",
+    file: "fixtures/libgcc/libgcc_s.so.1",
+    hash_file: "fixtures/libgcc/libgcc_s.sha256",
+    stdout: None,
+    host_via: None,
+};
+
+/// The manifest that runs wineserver alone (P4-T5), in the image.
+pub const WINE_SERVER_MANIFEST: &str = "apps/wine-server.toml";
 
 /// Reads a fixture and checks it against its recorded SHA-256 (SR-29: every
 /// input is verified); a mismatch stops the build.
@@ -1088,6 +1261,17 @@ pub fn enroll_config(efi: &mut [u8], conf: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Where `peldr`, the Phase 2 toy PE loader, is in a test image.
+const PELDR_PATH: &str = "test/peldr";
+
+/// Whether an image carries `peldr` and the PE fixtures it runs: only the
+/// phase 2 test image, whose acceptance test runs `hello.exe` through it
+/// (spec P4-T8: Wine runs Windows programs from Phase 4 on; owner's
+/// decision of 2026-12-07, ADR 0058). Release images never carry it.
+fn peldr_in_image(mode: BootMode) -> bool {
+    matches!(mode, BootMode::Test(2, _))
+}
+
 /// Builds everything and returns the boot tree in memory.
 pub fn build_tree(mode: BootMode) -> Result<BootTree> {
     let root = util::workspace_root();
@@ -1103,15 +1287,24 @@ pub fn build_tree(mode: BootMode) -> Result<BootTree> {
     // Wine's compartment (`add_wine`).
     let mut launchprobe = None;
     if let BootMode::Test(..) | BootMode::Fuzz { .. } | BootMode::Stress { .. } = mode {
+        let peldr = peldr_in_image(mode);
         for (program, binary) in TEST_PROGRAMS.iter().zip(build_user_tests(&root)?) {
             let data = util::read(&binary)?;
             if program.path == "test/launchprobe" {
                 launchprobe = Some(data.clone());
             }
+            if program.path == PELDR_PATH && !peldr {
+                continue;
+            }
             archive.add_file(program.path, data);
         }
-        for fixture in TEST_FIXTURES.iter().chain(PE_FIXTURES) {
+        for fixture in TEST_FIXTURES {
             archive.add_file(fixture.path, load_fixture(&root, fixture)?);
+        }
+        if peldr {
+            for fixture in PE_FIXTURES {
+                archive.add_file(fixture.path, load_fixture(&root, fixture)?);
+            }
         }
         for (program, binary) in STD_PROGRAMS.iter().zip(build_std_tests(&root)?) {
             archive.add_file(program.path, util::read(&binary)?);
@@ -1170,6 +1363,47 @@ pub fn write_esp(tree: &BootTree) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// Only the named services' Start values change; another service's
+    /// and every other line stay as they were.
+    #[test]
+    fn peldr_only_in_phase_2() {
+        assert!(peldr_in_image(BootMode::Test(2, None)));
+        assert!(peldr_in_image(BootMode::Test(2, Some("main"))));
+        for mode in [
+            BootMode::Normal,
+            BootMode::Test(1, None),
+            BootMode::Test(3, None),
+            BootMode::Test(4, None),
+            BootMode::Fuzz {
+                minutes: 1,
+                seed: 1,
+            },
+            BootMode::Stress {
+                minutes: 1,
+                seed: 1,
+            },
+            BootMode::Traced("trace=syscalls"),
+            BootMode::ReleaseWith("test=2"),
+        ] {
+            assert!(!peldr_in_image(mode), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn disable_services_sets_only_their_start() {
+        let reg = "WINE REGISTRY Version 2\n\n[System\\\\ControlSet001\\\\Services\\\\NDIS] 1\n#time=1\n\"Start\"=dword:00000002\n\"Type\"=dword:00000001\n\n[System\\\\ControlSet001\\\\Services\\\\PlugPlay] 1\n\"Start\"=dword:00000002\n";
+        let out =
+            String::from_utf8(super::disable_services(reg.as_bytes(), &["NDIS"]).unwrap()).unwrap();
+        assert_eq!(
+            out,
+            reg.replacen("\"Start\"=dword:00000002", "\"Start\"=dword:00000004", 1)
+        );
+        // A missing key, or a key without Start, is an error.
+        assert!(super::disable_services(reg.as_bytes(), &["nsiproxy"]).is_err());
+        let no_start = "[System\\\\ControlSet001\\\\Services\\\\NDIS] 1\n\"Type\"=dword:00000001\n\n\"Start\"=dword:00000002\n";
+        assert!(super::disable_services(no_start.as_bytes(), &["NDIS"]).is_err());
+    }
+
     fn efi_with(slot: &[u8]) -> Vec<u8> {
         let mut efi = b"MZ...code...".to_vec();
         efi.extend_from_slice(CONFIG_B2SUM_SIGNATURE);

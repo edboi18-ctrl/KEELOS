@@ -89,3 +89,11 @@ P4-T4). Builds on ADR 0053 (Wine in the phase 4 image), ADR 0046
   from Alpine's `libgcc` 15.2.0-r5, pinned in `wine/build/packages.lock`.
 - **The manifest that runs Wine** (P4-T5 on) uses the same root and
   `ENV`; only the environment check exists so far.
+
+## Amended: P4-T6 (2026-12-07)
+
+ADR 0056 adds `/usr/lib/libgcc_s.so.1` to `/apps/wine` (Alpine's, a
+fixture) and a seventh entry to `ENV`,
+`WINEDLLOVERRIDES=winebus.sys,winehid.sys,winebth.sys,wineusb.sys=d`,
+which turns off the driver host's drivers (their pool needs W+X memory).
+`wine.env` checks the seven entries.

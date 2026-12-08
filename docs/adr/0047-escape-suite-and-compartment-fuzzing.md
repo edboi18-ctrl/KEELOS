@@ -385,3 +385,37 @@ waits now stop on `signal::should_stop`, which includes an exit request.
   call, with interrupts off. Few ticks and no thread in a call: the host.
 - **Checked** with the thresholds lowered to 0 ms and 1 s for a 2-minute
   session: the lines appear as above, about 1,000 ticks a second.
+
+## Amended: the diagnostics time calls by the TSC (2026-12-07)
+
+- **The failure.** CI run 47758165902 (P4-T8, 50a4d5e) failed phase 4
+  under KVM: the boot hit `cargo xtask test`'s 180 s limit during the
+  third Wine run, with every test so far passing. Each Wine run took
+  about 67 s under KVM in CI (`wait4` 66,834 and 67,523 ms) against
+  about 15 s under TCG locally; phase 4 had taken 95 s with one run
+  (P4-T6) and 170 s with two (P4-T7).
+- **Why (strongly indicated; the CI run of this change is its
+  test):** the CI machine's TSC is not reported invariant, so
+  `monotonic_nanos` reads the HPET, three 32-bit registers a read since
+  F-0029. With the slow-call log on, as in every Wine test, each system
+  call read the clock three times (its start and end, and the per-thread
+  call record): nine HPET reads, and under KVM each is an exit to QEMU,
+  which emulates the HPET in user space. `spin_ns` already avoids the
+  HPET for the same reason.
+- **Change:**
+  - the slow-call log and the per-thread call record are timed by
+    `time::diag_nanos`, the TSC at its calibrated frequency, which never
+    leaves the virtual machine. A TSC that is not invariant may drift
+    with power states; for a duration in a log line that is acceptable.
+    The system clock is unchanged;
+  - phase 4's main boot gets 600 s by default (`qemu::main_timeout`); an
+    explicit `--timeout` still sets every boot's limit. Each Wine run is
+    also bounded in the kernel (240 s, `wine_run`).
+- **Checked:**
+  - boot test `time.diag_clock` (phase 1): the diagnostics clock never
+    goes backwards and measures 50 ms of the HPET within 5%; with it
+    returning 0 it fails ("0 ns for 50027960 ns of the HPET");
+  - host test `qemu::tests::phase_4_main_boot_gets_wine_time_unless_told_otherwise`;
+    with phase 4 given only the default it fails;
+  - locally (TCG) each Wine run went from about 15.5 s to about 14 s;
+    the change's own CI run under KVM gives the before and after there.

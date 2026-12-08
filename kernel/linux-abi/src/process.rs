@@ -979,6 +979,22 @@ pub fn zombies(
     found
 }
 
+/// The compartment of a running process whose executable is `exe` (its
+/// path in its own root), if any. For the kernel's self-tests, which start
+/// a long-running program through keel-launch and must stop it.
+pub fn compartment_running(exe: &[u8]) -> Option<Arc<Compartment>> {
+    compartment_where(|e| e == exe)
+}
+
+/// The compartment of a running process whose executable path `pick`
+/// chooses, if any (see `compartment_running`).
+pub fn compartment_where(pick: impl Fn(&[u8]) -> bool) -> Option<Arc<Compartment>> {
+    PROCESSES.lock().values().find_map(|p| {
+        let q = p.lock();
+        pick(&q.exe).then(|| q.member.compartment().clone())
+    })
+}
+
 /// The running process in the caller's compartment with PID `pid`, if any
 /// (kill(2) and tgkill(2) name processes this way).
 pub fn find_in(compartment: &Arc<Compartment>, pid: u32) -> Option<Arc<IrqMutex<Process>>> {

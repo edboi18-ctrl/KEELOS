@@ -24,7 +24,8 @@ pub struct Phase {
     /// Extra boots, each testing one behaviour that ends the kernel.
     pub scenarios: &'static [&'static str],
     /// Lines the main boot's serial log must contain (output of user
-    /// programs, which the kernel cannot see itself).
+    /// programs, which the kernel cannot see itself), compared after
+    /// dropping terminal codes (`as_shown`).
     pub expect_lines: &'static [&'static str],
     /// Text some line of the main boot's serial log must start with (the
     /// kernel's own fault log lines end with variable text).
@@ -88,13 +89,25 @@ pub const PHASES: &[Phase] = &[
         expect_prefixes: &[],
     },
     // Phase 4 (Wine console bring-up): the image carries the built Wine
-    // (P4-T3); the kernel checks it arrived intact.
+    // (P4-T3); the kernel checks it arrived intact and runs wineserver
+    // (P4-T5), whose debug output (-d1) starts with this line,
+    // `wine cmd /c echo hello` (P4-T6), whose output is `hello`, and
+    // hello-crt.exe (P4-T7), which prints a line per check, and the
+    // Phase 2 hello.exe under Wine (P4-T8).
     Phase {
         number: 4,
         complete: false,
         scenarios: &[],
-        expect_lines: &[],
-        expect_prefixes: &[],
+        expect_lines: &[
+            "hello",
+            "hello-crt: printf 42 ok",
+            "hello-crt: malloc ok",
+            "hello-crt: file ok",
+            "hello-crt: thread ok",
+            "hello-crt: all passed",
+            "Hello from a Windows executable on Keel",
+        ],
+        expect_prefixes: &["wineserver: starting (pid="],
     },
 ];
 
@@ -167,11 +180,17 @@ fn find_ovmf(qemu: &Path) -> Result<PathBuf> {
 }
 
 /// Options that differ between interactive and test runs.
+#[derive(Clone)]
 pub struct RunOptions {
     /// Hardware accelerator for `-accel` (for example `kvm` or `whpx`).
     pub accel: Option<String>,
     /// Start paused with a GDB stub on TCP port 1234.
     pub gdb: bool,
+    /// Without an accelerator, give the emulated CPU no SMAP (ADR 0056):
+    /// QEMU before 9.1 emulates a user-mode IRETQ's stack reads with
+    /// kernel privilege, which SMAP refuses, and Wine returns to Windows
+    /// code that way. Set for the phase 4 boots only.
+    pub tcg_without_smap: bool,
 }
 
 /// The disk QEMU boots from.
@@ -213,6 +232,15 @@ fn base_command(disk: BootDisk, options: &RunOptions, results: Option<&Path>) ->
     match &options.accel {
         // `-cpu host` needs an accelerator; `max` is the TCG equivalent.
         Some(accel) => command.args(["-accel", accel, "-cpu", "host"]),
+        // QEMU 8.2.2 (Ubuntu 24.04's, here and on CI runners) emulates
+        // IRETQ with the kernel's MMU index whatever the privilege level
+        // (target/i386/tcg/seg_helper.c, `helper_ret_protected`: POPQ_RA is
+        // cpu_ldq_kernel_ra, lines 822 and 1919-1923), so with SMAP a
+        // user-mode IRETQ faults on its own stack (error code: present,
+        // read, supervisor). QEMU 9.1 reads it at the current privilege
+        // level (`x86_mmu_index_pl(env, cpl)`). Hardware, and so KVM, is
+        // not affected, and keeps SMAP.
+        None if options.tcg_without_smap => command.args(["-cpu", "max,smap=off"]),
         None => command.args(["-cpu", "max"]),
     };
     command.arg("-drive").arg(format!(
@@ -364,6 +392,73 @@ pub fn strip_ansi(line: &str) -> String {
         }
     }
     out
+}
+
+/// A serial line as a person reads it, for `expect_lines`: the line as a
+/// terminal would show it. The kernel shows a user program's ESC as U+FFFD
+/// (`hal::console::UserText`), so a program's own terminal codes reach
+/// serial as U+FFFD `[` ...; real ones are already gone (`strip_ansi`).
+///
+/// Wine's console host draws its screen buffer on a terminal rather than
+/// passing text through (programs/conhost/conhost.c, Wine 11.0):
+/// - each update is wrapped in `ESC[?25l` and `ESC[?25h` (hide and show
+///   the cursor), so `hello` arrives as `\u{fffd}[?25lhello\u{fffd}[?25h`;
+/// - where the rest of a line is blank it writes `ESC[K` (erase to the end
+///   of the line, `update_output`, line 396) instead of trailing spaces,
+///   and moves over a space to the next character with `ESC[<n>C`,
+///   `ESC[<n>D` or a backspace (`set_tty_cursor`, lines 232-234), so a
+///   space is often never written as one.
+///
+/// So the codes that move the cursor along the line are applied (ECMA-48:
+/// CUF `C` and CUB `D`, default 1; EL `K` with parameter 0, the default,
+/// erases from the cursor to the end of the line; also carriage return and
+/// backspace), the others are dropped, and the cells passed over read as
+/// spaces.
+fn as_shown(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut cells: Vec<char> = Vec::new();
+    let mut x = 0usize;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if (c == '\u{1b}' || c == '\u{fffd}') && chars.get(i + 1) == Some(&'[') {
+            // Parameter and intermediate bytes 0x20..=0x3F, then the final
+            // byte; a sequence cut off at the end of the line is dropped.
+            let start = i + 2;
+            let mut end = start;
+            while end < chars.len() && ('\u{20}'..='\u{3f}').contains(&chars[end]) {
+                end += 1;
+            }
+            let Some(&last) = chars.get(end) else { break };
+            let params: String = chars[start..end].iter().collect();
+            let count = params.parse::<usize>().ok().filter(|&n| n > 0).unwrap_or(1);
+            match last {
+                'C' => x += count,
+                'D' => x = x.saturating_sub(count),
+                'K' if params.is_empty() || params == "0" => cells.truncate(x),
+                _ => {}
+            }
+            i = end + 1;
+            continue;
+        }
+        match c {
+            '\r' => x = 0,
+            '\u{8}' => x = x.saturating_sub(1),
+            _ => {
+                if cells.len() < x {
+                    cells.resize(x, ' ');
+                }
+                if x < cells.len() {
+                    cells[x] = c;
+                } else {
+                    cells.push(c);
+                }
+                x += 1;
+            }
+        }
+        i += 1;
+    }
+    cells.into_iter().collect::<String>().trim_end().to_string()
 }
 
 /// Serial output as the reader thread reports it.
@@ -630,6 +725,11 @@ fn test_boot(
         Some(name) => println!("xtask: ---- phase {number}, scenario {name} ----"),
     }
     let tree = build::build_tree(BootMode::Test(number, scenario))?;
+    // Wine's boots (ADR 0056): see `tcg_without_smap`.
+    let options = &RunOptions {
+        tcg_without_smap: number == 4,
+        ..options.clone()
+    };
     let disk_path;
     let disk = if tree_payload(&tree) <= VVFAT_PAYLOAD_MAX {
         disk_path = build::write_esp(&tree)?;
@@ -664,7 +764,7 @@ fn test_boot(
                 .iter()
                 // Only the main boot runs user programs; scenarios end early.
                 .filter(|_| scenario.is_none())
-                .find(|want| !capture.lines.iter().any(|l| l.trim_end() == **want))
+                .find(|want| !capture.lines.iter().any(|l| as_shown(l) == **want))
             {
                 Some(missing) => Err(format!("expected line \"{missing}\" not on serial")),
                 None => match phase
@@ -1274,6 +1374,31 @@ fn regions_vary(layouts: &[&String]) -> Result<()> {
     }
 }
 
+/// The boot time limit for `cargo xtask test`: `--timeout` if given (it
+/// then applies to every boot), otherwise the default, which some boots
+/// raise (`main_timeout`, `scenario_timeout`).
+#[derive(Clone, Copy, Debug)]
+pub struct Timeout {
+    pub default: Duration,
+    pub explicit: Option<Duration>,
+}
+
+/// The main boot of phase 4 runs Wine several times (ADRs 0056-0058).
+/// Under KVM in CI each run took about 67 s (CI run 47758165902, P4-T8:
+/// three runs went over the 180 s default), so phase 4 gets 600 s unless
+/// `--timeout` says otherwise. Each Wine run is also bounded by the
+/// kernel (`wine_run`, 240 s), so a hang still ends with its diagnostics.
+const WINE_PHASE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// A phase's main boot time limit.
+fn main_timeout(phase: u32, timeout: Timeout) -> Duration {
+    match (timeout.explicit, phase) {
+        (Some(explicit), _) => explicit,
+        (None, 4) => timeout.default.max(WINE_PHASE_TIMEOUT),
+        (None, _) => timeout.default,
+    }
+}
+
 /// A scenario's boot timeout: the BusyBox suite runs about a thousand
 /// tests, so it gets at least an hour (it takes minutes with KVM).
 fn scenario_timeout(scenario: &str, timeout: Duration) -> Duration {
@@ -1288,8 +1413,9 @@ pub fn test(
     phase: Option<u32>,
     only_scenario: Option<&str>,
     options: &RunOptions,
-    timeout: Duration,
+    limits: Timeout,
 ) -> Result<()> {
+    let timeout = limits.default;
     let selected: Vec<&Phase> = match phase {
         None => PHASES.iter().collect(),
         Some(n) => match PHASES.iter().find(|p| p.number == n) {
@@ -1306,7 +1432,7 @@ pub fn test(
         test_user_programs_on_host()?;
     }
     if let (Some("main"), [phase]) = (only_scenario, selected.as_slice()) {
-        test_boot(phase, None, options, timeout)?;
+        test_boot(phase, None, options, main_timeout(phase.number, limits))?;
         println!("xtask: phase {} main boot PASSED", phase.number);
         return Ok(());
     }
@@ -1345,7 +1471,12 @@ pub fn test(
     }
     for phase in selected {
         let mut layouts = Vec::new();
-        layouts.push(test_boot(phase, None, options, timeout)?);
+        layouts.push(test_boot(
+            phase,
+            None,
+            options,
+            main_timeout(phase.number, limits),
+        )?);
         for &scenario in phase.scenarios {
             let timeout = scenario_timeout(scenario, timeout);
             layouts.push(test_boot(phase, Some(scenario), options, timeout)?);
@@ -1533,6 +1664,40 @@ mod tests {
         assert_eq!(strip_ansi(raw), "PANIC");
         assert_eq!(strip_ansi("plain [text]"), "plain [text]");
         assert_eq!(strip_ansi("cut off \u{1b}[12"), "cut off ");
+    }
+
+    #[test]
+    fn phase_4_main_boot_gets_wine_time_unless_told_otherwise() {
+        let default = Timeout {
+            default: Duration::from_secs(180),
+            explicit: None,
+        };
+        assert_eq!(main_timeout(4, default), Duration::from_secs(600));
+        assert_eq!(main_timeout(3, default), Duration::from_secs(180));
+        let given = Timeout {
+            default: Duration::from_secs(90),
+            explicit: Some(Duration::from_secs(90)),
+        };
+        assert_eq!(main_timeout(4, given), Duration::from_secs(90));
+        assert_eq!(main_timeout(0, given), Duration::from_secs(90));
+    }
+
+    #[test]
+    fn shown_lines_drop_neutralised_terminal_codes() {
+        assert_eq!(as_shown("\u{fffd}[?25lhello\u{fffd}[?25h"), "hello");
+        assert_eq!(as_shown("hello  "), "hello");
+        // A lone U+FFFD (an invalid byte) stays: only `[` starts a code.
+        assert_eq!(as_shown("a\u{fffd}b"), "a\u{fffd}b");
+        // Wine's console drawing a space as erase-to-end and cursor-right
+        // (as hello-crt's lines reached serial, one character per update).
+        let drawn = "\u{fffd}[?25l:\u{fffd}[?25h\u{fffd}[?25l\u{fffd}[K\u{fffd}[1C\u{fffd}[?25h\u{fffd}[?25lm\u{fffd}[?25h";
+        assert_eq!(as_shown(drawn), ": m");
+        assert_eq!(as_shown("ab\u{fffd}[3Cc"), "ab   c");
+        assert_eq!(as_shown("abc\u{8}X"), "abX");
+        assert_eq!(as_shown("abcd\u{fffd}[2DX\u{fffd}[K"), "abX");
+        assert_eq!(as_shown("abc\rX"), "Xbc");
+        // A code cut off at the end of the line is dropped.
+        assert_eq!(as_shown("ok\u{fffd}[1"), "ok");
     }
 
     #[test]

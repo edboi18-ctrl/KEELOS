@@ -120,6 +120,23 @@ pub fn spin_ns(nanos: u64) {
     }
 }
 
+/// Nanoseconds since `init` by the TSC, at the frequency calibrated in
+/// `init` (0 before then), for diagnostics only: the slow-call log and the
+/// per-thread call record (ADR 0047). Unlike `monotonic_nanos`, it never
+/// reads the HPET. When the TSC is not invariant its rate may drift with
+/// power states, which a duration in a log line can bear; but each HPET
+/// read is an exit to the hypervisor under KVM, and timing every system
+/// call that way (nine HPET register reads a call) made Wine about four
+/// times slower under KVM in CI than under TCG (CI run 47758165902).
+pub fn diag_nanos() -> u64 {
+    let hz = TSC_HZ.load(Ordering::Relaxed);
+    if hz == 0 {
+        return 0;
+    }
+    let cycles = cpu::read_tsc().wrapping_sub(TSC_START.load(Ordering::Relaxed));
+    (u128::from(cycles) * 1_000_000_000 / u128::from(hz)) as u64
+}
+
 /// Timer interrupts since the timer started.
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)

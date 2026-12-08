@@ -38,7 +38,9 @@ Commands:
                             (--scenario: only that boot of the phase, or
                             `main` for the phase's main boot alone, or
                             `release` with phase 3 for SR-21's checks of
-                            the release kernel)
+                            the release kernel; --timeout: every boot's
+                            limit, default 180 s, 600 s for phase 4's main
+                            boot, which runs Wine)
   fuzz  [--minutes N] [--seed S] [--kvm] [--accel NAME]
                             Boot the in-guest system-call fuzzer for N
                             minutes (default 60); fails on a kernel panic
@@ -120,6 +122,7 @@ fn run_options(args: &mut Vec<String>) -> Result<qemu::RunOptions> {
     Ok(qemu::RunOptions {
         accel,
         gdb: take_flag(args, "--gdb"),
+        tcg_without_smap: false,
     })
 }
 
@@ -170,10 +173,14 @@ fn dispatch(mut args: Vec<String>) -> Result<()> {
             if scenario.is_some() && phase.is_none() {
                 return Err("--scenario needs --phase".into());
             }
-            let timeout = take_value(&mut args, "--timeout")?
+            let explicit = take_value(&mut args, "--timeout")?
                 .map(|v| v.parse::<u64>().map_err(|_| "--timeout needs seconds"))
                 .transpose()?
-                .map_or(DEFAULT_TIMEOUT, Duration::from_secs);
+                .map(Duration::from_secs);
+            let timeout = qemu::Timeout {
+                default: explicit.unwrap_or(DEFAULT_TIMEOUT),
+                explicit,
+            };
             no_extra_args(&args)?;
             if options.gdb {
                 return Err("--gdb is only for `cargo xtask run`".into());

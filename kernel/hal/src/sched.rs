@@ -104,7 +104,7 @@ static CALL_SINCE_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Records that the running thread entered system call `nr`.
 pub fn enter_call(nr: u64) {
-    CALL_SINCE_NS.store(time::monotonic_nanos(), Ordering::Relaxed);
+    CALL_SINCE_NS.store(time::diag_nanos(), Ordering::Relaxed);
     CALL_NR.store(nr, Ordering::Relaxed);
 }
 
@@ -130,7 +130,7 @@ pub fn call_snapshot() -> Vec<ThreadCall> {
     let Some(sched) = guard.as_ref() else {
         return Vec::new();
     };
-    let now = time::monotonic_nanos();
+    let now = time::diag_nanos();
     sched
         .threads
         .iter()

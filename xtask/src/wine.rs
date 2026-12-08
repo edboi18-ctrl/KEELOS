@@ -71,13 +71,26 @@ fn url(asset: &Asset) -> String {
 ///   1311, server/request.c line 647), so `/tmp` must be writable: it is
 ///   a directory of the compartment's private tree.
 /// - `PATH=/opt/wine/bin`: Wine's programs, and nothing else in the root.
-pub const ENV: [&str; 6] = [
+/// - `WINEDLLOVERRIDES`: Wine's device drivers for the root devices its
+///   prefix defines (HID bus, Bluetooth, USB) and the HID class driver are
+///   not loaded (`=d`, LO_DISABLED; Wine 11.0 dlls/ntdll/unix/loadorder.c,
+///   `parse_load_order`, and `get_load_order` matching a driver's base
+///   name). services.exe starts a root device's driver whatever its Start
+///   value (programs/services/services.c, `scmdatabase_autostart_services`
+///   and `service_start`), and the driver host's ntoskrnl.exe takes every
+///   driver allocation from a heap made with HEAP_CREATE_ENABLE_EXECUTE
+///   (dlls/ntoskrnl.exe/ntoskrnl.c, lines 2220 and 4698), writable and
+///   executable memory, which W^X refuses (SR-12): its heap is null and
+///   the first allocation crashed the host. Console programs need none of
+///   these drivers (ADR 0056; owner, 2026-12-07).
+pub const ENV: [&str; 7] = [
     "HOME=/home/wine",
     "USER=wine",
     "WINEPREFIX=/home/wine/.wine",
     "WINEDEBUG=-all",
     "TMPDIR=/tmp",
     "PATH=/opt/wine/bin",
+    "WINEDLLOVERRIDES=winebus.sys,winehid.sys,winebth.sys,wineusb.sys=d",
 ];
 
 /// A manifest (ADR 0040) running `exec` with `args` in a Wine compartment:
@@ -87,6 +100,7 @@ pub fn manifest(
     name: &str,
     exec: &str,
     args: &[&str],
+    devices: &[&str],
     base: &str,
     prefix: &str,
     writable: &str,
@@ -99,9 +113,10 @@ pub fn manifest(
             .join(", ")
     };
     format!(
-        "name = \"{name}\"\nexec = \"{exec}\"\nargs = [{}]\nenv = [{}]\n[root]\nbase = \"{base}\"\nprefix = \"{prefix}\"\nwritable = \"{writable}\"\n",
+        "name = \"{name}\"\nexec = \"{exec}\"\nargs = [{}]\nenv = [{}]\ndevices = [{}]\n[root]\nbase = \"{base}\"\nprefix = \"{prefix}\"\nwritable = \"{writable}\"\n",
         list(args),
-        list(&ENV)
+        list(&ENV),
+        list(devices)
     )
 }
 
@@ -206,6 +221,7 @@ mod tests {
             "wine-env",
             "/test/launchprobe",
             &["child", "wineenv"],
+            &["null"],
             "/apps/wine",
             "/apps/wine-prefix",
             "ephemeral",
@@ -215,6 +231,10 @@ mod tests {
         let want: Vec<&[u8]> = ENV.iter().map(|e| e.as_bytes()).collect();
         assert_eq!(env, want);
         assert_eq!(parsed.root(), b"/apps/wine");
+        assert_eq!(
+            parsed.devices().collect::<Vec<_>>(),
+            [keel_manifest::Device::Null]
+        );
         let probe = std::fs::read_to_string(
             crate::util::workspace_root().join("user/tests/src/bin/launchprobe.rs"),
         )

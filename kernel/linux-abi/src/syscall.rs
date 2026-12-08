@@ -453,6 +453,35 @@ pub fn call_name(nr: u64) -> &'static str {
     names::name(nr).unwrap_or("unknown")
 }
 
+/// Signals delivered to handlers that `note_signal` has logged.
+static SIGNALS_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+/// Stall diagnostics (ADR 0047), on while the slow-call log is: the
+/// first 12 signals delivered to a handler, each with its code, fault
+/// address, where it struck and the handler it runs. Wine handles its own
+/// faults (ADR 0056), so a crash shows here before Wine reports it.
+pub fn note_signal(
+    signal: i32,
+    code: i32,
+    fields: &[u8; 16],
+    frame: &keel_hal::arch::x86_64::idt::TrapFrame,
+    action: [u64; 3],
+) {
+    if SLOW_LOG.load(Ordering::Relaxed) && SIGNALS_LOGGED.fetch_add(1, Ordering::Relaxed) < 12 {
+        let addr = u64::from_le_bytes(fields[..8].try_into().unwrap_or([0; 8]));
+        kprintln!(
+            "signal: {signal} code {code} addr {addr:#x} at rip {:#x} (vector {:#x}, error {:#x}) rsp {:#x}; handler {:#x} flags {:#x} restorer {:#x}",
+            frame.rip,
+            frame.vector,
+            frame.error_code,
+            frame.rsp,
+            action[0],
+            action[1],
+            action[2]
+        );
+    }
+}
+
 pub fn set_slow_log(on: bool) {
     SLOW_LOG.store(on, Ordering::Relaxed);
 }
@@ -483,10 +512,11 @@ fn handle_untraced(call: &SyscallArgs) -> i64 {
         return dispatch(call);
     }
     sched::enter_call(call.number);
-    let start = time::monotonic_nanos();
+    // Timed by the TSC, not the HPET: see `diag_nanos`.
+    let start = time::diag_nanos();
     let ticks = keel_hal::time::ticks();
     let result = dispatch(call);
-    let took = time::monotonic_nanos() - start;
+    let took = time::diag_nanos().saturating_sub(start);
     sched::leave_call();
     if took > LONG_NS && LONG_LOGGED.fetch_add(1, Ordering::Relaxed) < LONG_LOG_MAX {
         let a = call.args;

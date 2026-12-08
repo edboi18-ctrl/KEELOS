@@ -541,9 +541,20 @@ impl Layout {
 pub enum FaultAction {
     /// No page yet: map a fresh zeroed page with these rights.
     DemandZero(Prot),
-    /// No page yet in a private file mapping: map a fresh page holding the
-    /// file's bytes from `offset` (zero past the end of the file).
+    /// No page yet in a private file mapping, and a write: map a fresh
+    /// page holding the file's bytes from `offset` (zero past the end of
+    /// the file).
     FromFile {
+        prot: Prot,
+        object: u64,
+        offset: u64,
+    },
+    /// No page yet in a private file mapping, and a read or an
+    /// instruction fetch: map the file's own frame for `offset`, the one
+    /// shared mappings use, read-only whatever `prot` says, so the page
+    /// keeps showing the file's later changes until the first write
+    /// copies it (`CopyOnWrite`), as Linux does (ADR 0016, amended).
+    PrivateCached {
         prot: Prot,
         object: u64,
         offset: u64,
@@ -596,7 +607,12 @@ pub fn classify_fault(
     match (allowed, present) {
         (false, _) => FaultAction::Violation,
         (true, false) => match (vma.backing, vma.file_offset(address)) {
-            (Some(b), Some(offset)) => FaultAction::FromFile {
+            (Some(b), Some(offset)) if write => FaultAction::FromFile {
+                prot: vma.prot,
+                object: b.object,
+                offset,
+            },
+            (Some(b), Some(offset)) => FaultAction::PrivateCached {
                 prot: vma.prot,
                 object: b.object,
                 offset,
@@ -988,6 +1004,40 @@ mod tests {
         assert_eq!(l.find(0x40_1000).unwrap().start, 0x40_1000);
     }
 
+    /// A private file page maps the file's own frame until written (ADR
+    /// 0016, amended): a read or a fetch maps it, a first write copies
+    /// the file instead, and a write to the mapped page copies it then.
+    #[test]
+    fn private_file_pages_map_the_files_page_until_written() {
+        let mut l = Layout::new();
+        let base = 0x40_0000;
+        l.map_backed(Placement::Fixed(base), 2 * PAGE, RW, file(7, 0, false))
+            .unwrap();
+        let cached = FaultAction::PrivateCached {
+            prot: RW,
+            object: 7,
+            offset: PAGE,
+        };
+        assert_eq!(classify_fault(&l, base + PAGE, false, false, false), cached);
+        assert_eq!(
+            classify_fault(&l, base + PAGE, true, false, false),
+            FaultAction::FromFile {
+                prot: RW,
+                object: 7,
+                offset: PAGE
+            }
+        );
+        assert_eq!(
+            classify_fault(&l, base + PAGE, true, false, true),
+            FaultAction::CopyOnWrite(RW)
+        );
+        // Not executable: a fetch is refused, mapped page or not.
+        assert_eq!(
+            classify_fault(&l, base, false, true, false),
+            FaultAction::Violation
+        );
+    }
+
     #[test]
     fn file_mappings_keep_their_offsets_through_splits_and_merges() {
         let mut l = Layout::new();
@@ -998,7 +1048,7 @@ mod tests {
         let fault = |l: &Layout, at| classify_fault(l, at, false, false, false);
         assert_eq!(
             fault(&l, base + 2 * PAGE + 5),
-            FaultAction::FromFile {
+            FaultAction::PrivateCached {
                 prot: RO,
                 object: 7,
                 offset: 0x4000

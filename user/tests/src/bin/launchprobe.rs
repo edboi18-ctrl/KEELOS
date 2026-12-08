@@ -797,13 +797,14 @@ fn wine_env() -> i32 {
 
 /// The Wine manifest's environment (`xtask/src/wine.rs`, `ENV`), and how
 /// many of its entries this process was given.
-const WINE_ENV: [&[u8]; 6] = [
+const WINE_ENV: [&[u8]; 7] = [
     b"HOME=/home/wine",
     b"USER=wine",
     b"WINEPREFIX=/home/wine/.wine",
     b"WINEDEBUG=-all",
     b"TMPDIR=/tmp",
     b"PATH=/opt/wine/bin",
+    b"WINEDLLOVERRIDES=winebus.sys,winehid.sys,winebth.sys,wineusb.sys=d",
 ];
 static WINE_ENV_SEEN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 

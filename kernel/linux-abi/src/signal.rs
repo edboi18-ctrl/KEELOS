@@ -589,6 +589,13 @@ fn on_return(frame: &mut TrapFrame) {
                 // The first handler decides an interrupted call's restart,
                 // before its frame saves the registers.
                 restart(frame, Some(d.action.flags));
+                crate::syscall::note_signal(
+                    d.signal,
+                    d.info.code,
+                    &d.info.fields,
+                    frame,
+                    [d.action.handler, d.action.flags, d.action.restorer],
+                );
                 if setup_frame(&p, frame, &d).is_err() {
                     // signal_setup_done -> force_sigsegv: a SIGSEGV that
                     // cannot be delivered either ends the process.
