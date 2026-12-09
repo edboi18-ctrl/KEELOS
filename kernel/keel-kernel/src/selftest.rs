@@ -5625,6 +5625,7 @@ fn phase4(t: &mut Runner) {
     phase4_wine_crt(t);
     phase4_wine_console(t);
     phase4_peldr_retired(t);
+    phase4_wine_seh(t);
 }
 
 /// P4-T6: `wine cmd /c echo hello` through keel-launch
@@ -5668,6 +5669,24 @@ fn phase4_wine_console(t: &mut Runner) {
         b"/apps/wine-console.toml",
         b"wine-console-",
         "wine hello.exe (the Phase 2 program) through keel-launch: every Wine process ends and keel-launch returns 0; the ephemeral root removed after",
+    );
+}
+
+/// P4-T9: Windows exception handling end to end (`/apps/wine-seh.toml`,
+/// ADR 0059). `seh.exe` faults on purpose: a write to 0x10 and a read
+/// from 0x20 (page faults, delivered as SIGSEGV), a fault unwinding past a
+/// `__finally`, and an integer division by zero (#DE, SIGFPE); Wine turns
+/// each signal and its saved context into a Windows exception record, and
+/// the program checks the code, whether it was a read or a write, and the
+/// address. It also throws and catches a C++ exception. It exits 0 only if
+/// every check passes; its lines are on serial, which xtask checks.
+fn phase4_wine_seh(t: &mut Runner) {
+    wine_run(
+        t,
+        "wine.seh",
+        b"/apps/wine-seh.toml",
+        b"wine-seh-",
+        "wine seh.exe through keel-launch: access violations (read and write, with their address), a __finally run while unwinding, a division by zero and a C++ exception, each caught; every Wine process ends and keel-launch returns 0; the ephemeral root removed after",
     );
 }
 

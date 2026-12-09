@@ -92,8 +92,8 @@ pub const PHASES: &[Phase] = &[
     // (P4-T3); the kernel checks it arrived intact and runs wineserver
     // (P4-T5), whose debug output (-d1) starts with this line,
     // `wine cmd /c echo hello` (P4-T6), whose output is `hello`, and
-    // hello-crt.exe (P4-T7), which prints a line per check, and the
-    // Phase 2 hello.exe under Wine (P4-T8).
+    // hello-crt.exe (P4-T7), which prints a line per check, the Phase 2
+    // hello.exe under Wine (P4-T8), and seh.exe's checks (P4-T9).
     Phase {
         number: 4,
         complete: false,
@@ -106,6 +106,12 @@ pub const PHASES: &[Phase] = &[
             "hello-crt: thread ok",
             "hello-crt: all passed",
             "Hello from a Windows executable on Keel",
+            "seh: write fault caught 1 code 0xc0000005 kind 1 address 0x10",
+            "seh: read fault caught 1 code 0xc0000005 kind 0 address 0x20",
+            "seh: finally ran 1, caught 1",
+            "seh: divide by zero caught 1 code 0xc0000094",
+            "cxx: caught 1, destructor ran 1",
+            "seh: all passed",
         ],
         expect_prefixes: &["wineserver: starting (pid="],
     },

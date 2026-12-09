@@ -914,6 +914,12 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Vec<u8>) -> R
         load_fixture(root, &PE_FIXTURES[0])?,
         0o644,
     );
+    // P4-T9: Windows exception handling (fixtures/seh, built with Clang).
+    archive.add_file_mode(
+        "apps/wine/test/seh.exe",
+        load_fixture(root, &WINE_SEH)?,
+        0o644,
+    );
     // P4-T7: a C program built with MinGW-w64 (fixtures/hello-crt), which
     // Wine reads as a file, so it needs no execute bit.
     archive.add_file_mode(
@@ -966,6 +972,21 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Vec<u8>) -> R
         )
         .into_bytes(),
     );
+    // P4-T9: access violations, a __finally, a division by zero and a C++
+    // exception, caught by the program's own handlers.
+    archive.add_file(
+        WINE_SEH_MANIFEST,
+        crate::wine::manifest(
+            "wine-seh",
+            "/opt/wine/bin/wine",
+            &["/test/seh.exe"],
+            &["null"],
+            "/apps/wine",
+            "/apps/wine-prefix",
+            "ephemeral",
+        )
+        .into_bytes(),
+    );
     // P4-T8: the Phase 2 program, which peldr ran, under Wine instead.
     archive.add_file(
         WINE_CONSOLE_MANIFEST,
@@ -1000,6 +1021,19 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Vec<u8>) -> R
 
 /// The manifest that runs `wine cmd /c echo hello` (P4-T6), in the image.
 pub const WINE_HELLO_MANIFEST: &str = "apps/wine-hello.toml";
+
+/// The manifest that runs `wine /test/seh.exe` (P4-T9), in the image.
+pub const WINE_SEH_MANIFEST: &str = "apps/wine-seh.toml";
+
+/// `seh.exe` (P4-T9): built by fixtures/seh's Dockerfile with Clang for the
+/// MinGW-w64 target, as GCC has no `__try`.
+const WINE_SEH: TestFixture = TestFixture {
+    path: "apps/wine/test/seh.exe",
+    file: "fixtures/seh/seh.exe",
+    hash_file: "fixtures/seh/seh.sha256",
+    stdout: None,
+    host_via: None,
+};
 
 /// The manifest that runs `wine /test/hello.exe` (P4-T8), in the image.
 pub const WINE_CONSOLE_MANIFEST: &str = "apps/wine-console.toml";
