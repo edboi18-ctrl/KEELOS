@@ -77,6 +77,8 @@ pub enum Scenario {
     /// Phase 3: the escape suite alone (ADR 0047), which the main boot
     /// also runs.
     Escape = 9,
+    /// Phase 4: `cargo xtask perf`'s Keel runs (ADR 0060).
+    Perf = 10,
     Unknown = 255,
 }
 
@@ -103,6 +105,7 @@ pub fn requested_scenario(cmdline: &str) -> Scenario {
         Some("busybox_testsuite") => Scenario::BusyboxSuite,
         Some("conformance") => Scenario::Conformance,
         Some("escape") => Scenario::Escape,
+        Some("perf") => Scenario::Perf,
         Some(_) => Scenario::Unknown,
     }
 }
@@ -223,6 +226,7 @@ pub fn run(phase: u32, scenario: Scenario) -> bool {
         (3, Scenario::BusyboxSuite) => phase3_busybox_suite(&mut runner),
         (3, Scenario::Conformance) => phase3_conformance(&mut runner),
         (4, Scenario::None) => phase4(&mut runner),
+        (4, Scenario::Perf) => phase4_perf(&mut runner),
         (3, Scenario::Escape) => {
             // The main boot's tests made `/comp` before; here it is first.
             let _ =
@@ -5707,6 +5711,45 @@ fn phase4_peldr_retired(t: &mut Runner) {
     }
 }
 
+/// Starts `keel-init --launch <manifest>` (keel-launch, P3-S2) with the
+/// launch service's root factory, as the init compartment would.
+fn launch(manifest: &[u8]) -> Option<keel_linux_abi::process::Spawned> {
+    use keel_linux_abi::{fs, process};
+    const INIT: &[u8] = b"/sbin/keel-init";
+    let file = fs::read_file(INIT).ok()?;
+    let loaded =
+        keel_linux_abi::exec::load(&file, INIT, &[INIT, b"--launch", manifest], &[]).ok()?;
+    process::spawn_with_fd3("launch", &loaded, keel_linux_abi::native::root_factory()).ok()
+}
+
+/// P4-T10: `cargo xtask perf`'s Keel half (docs/perf.md, ADR 0060). Runs
+/// `wine cmd /c echo hello` (`/apps/wine-hello.toml`) `PERF_RUNS` times,
+/// one after another, each in a fresh ephemeral root over the prefix
+/// template, and prints how long keel-launch took for each: from its start
+/// until every Wine process, wineserver last, has ended and the root is
+/// removed. The slow-call diagnostics stay off, as in normal use. xtask
+/// reads the `perf:` lines and compares them with a Linux guest's.
+fn phase4_perf(t: &mut Runner) {
+    const PERF_RUNS: u32 = 3;
+    let mut all_ok = true;
+    for run in 1..=PERF_RUNS {
+        let start = time::monotonic_nanos();
+        let status = launch(b"/apps/wine-hello.toml").and_then(|launcher| {
+            sched::join_timeout(launcher.thread, 240_000)
+                .then(|| sched::exit_status(launcher.thread))
+                .flatten()
+        });
+        let ms = (time::monotonic_nanos() - start) / 1_000_000;
+        kprintln!("perf: keel run {run}: every Wine process ended {ms} ms, status {status:?}");
+        all_ok &= status == Some((0, None));
+    }
+    t.check(
+        "perf.wine_hello",
+        all_ok,
+        "wine cmd /c echo hello through keel-launch, three times, each to exit status 0 (times on the perf: lines)",
+    );
+}
+
 /// Runs a Wine manifest through keel-launch and checks that every Wine
 /// process ends within four minutes (TCG; well under one with KVM),
 /// keel-launch returns 0, and the ephemeral root (`/run/keel/<root>...`)
@@ -5715,14 +5758,7 @@ fn phase4_peldr_retired(t: &mut Runner) {
 /// log on, the scheduler records them), and the compartment is killed.
 fn wine_run(t: &mut Runner, name: &str, manifest: &[u8], root: &[u8], what: &str) {
     use keel_linux_abi::{fs, process};
-    const INIT: &[u8] = b"/sbin/keel-init";
-    let launcher = (|| {
-        let file = fs::read_file(INIT).ok()?;
-        let loaded =
-            keel_linux_abi::exec::load(&file, INIT, &[INIT, b"--launch", manifest], &[]).ok()?;
-        process::spawn_with_fd3("launch", &loaded, keel_linux_abi::native::root_factory()).ok()
-    })();
-    let Some(launcher) = launcher else {
+    let Some(launcher) = launch(manifest) else {
         t.check(name, false, "starting keel-launch");
         return;
     };

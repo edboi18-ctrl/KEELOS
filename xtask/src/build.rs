@@ -852,7 +852,7 @@ pub const WINE_ENV_MANIFEST: &str = "apps/wine-env.toml";
 /// Adds the built Wine and its prefix template (`xtask/src/wine.rs`, each
 /// verified by SHA-256) to the image as Wine's compartment root, with the
 /// manifest that checks its environment.
-fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Vec<u8>) -> Result<()> {
+fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Option<Vec<u8>>) -> Result<()> {
     for (asset, top, dest) in WINE_PARTS {
         for entry in crate::wine::members(asset)? {
             let rest = if entry.path == top {
@@ -907,7 +907,9 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Vec<u8>) -> R
     archive.add_dir("apps/wine/dev");
     // The check runs launchprobe inside the compartment: a copy in the
     // base image, as nothing outside the root can be run.
-    archive.add_file("apps/wine/test/launchprobe", launchprobe);
+    if let Some(launchprobe) = launchprobe {
+        archive.add_file("apps/wine/test/launchprobe", launchprobe);
+    }
     // P4-T8: the Phase 2 hello.exe (winetest/hello-console), for Wine.
     archive.add_file_mode(
         "apps/wine/test/hello.exe",
@@ -1017,6 +1019,27 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Vec<u8>) -> R
         .into_bytes(),
     );
     Ok(())
+}
+
+/// Wine's compartment exactly as the phase 4 image carries it (`add_wine`:
+/// `apps/wine`, the base, and `apps/wine-prefix`, the prefix template, with
+/// the test programs and manifests), less the launchprobe check program,
+/// which only the Keel image needs. `cargo xtask perf` lays it at a Linux
+/// guest's root (P4-T10).
+pub fn wine_compartment() -> Result<cpio::Archive> {
+    let mut archive = cpio::Archive::default();
+    add_wine(&util::workspace_root(), &mut archive, None)?;
+    Ok(archive)
+}
+
+/// The static BusyBox fixture (`fixtures/busybox`), checked against its
+/// recorded SHA-256: the Linux guest's shell for `cargo xtask perf`.
+pub fn busybox() -> Result<Vec<u8>> {
+    let fixture = TEST_FIXTURES
+        .iter()
+        .find(|f| f.path == "bin/busybox")
+        .ok_or("the BusyBox fixture is not among the test fixtures")?;
+    load_fixture(&util::workspace_root(), fixture)
 }
 
 /// The manifest that runs `wine cmd /c echo hello` (P4-T6), in the image.
@@ -1356,7 +1379,7 @@ pub fn build_tree(mode: BootMode) -> Result<BootTree> {
     }
     if let BootMode::Test(4, _) = mode {
         let launchprobe = launchprobe.ok_or("the launchprobe test program was not built")?;
-        add_wine(&root, &mut archive, launchprobe)?;
+        add_wine(&root, &mut archive, Some(launchprobe))?;
     }
     let initramfs = archive.to_bytes()?;
 

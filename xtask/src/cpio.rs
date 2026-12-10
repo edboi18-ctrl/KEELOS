@@ -68,6 +68,41 @@ impl Archive {
         self.modes.insert(path.to_string(), mode & 0o777);
     }
 
+    /// Copies every member of `other` under `from` (a directory path,
+    /// without a trailing slash) to the same place under `to` here (`""`
+    /// for the archive's root), keeping file contents, explicit modes and
+    /// symbolic links. `from` itself becomes `to` (when `to` is not the
+    /// root). For `cargo xtask perf`, which lays Wine's compartment, as the
+    /// phase 4 image has it, at a Linux guest's root.
+    pub fn graft(&mut self, other: &Archive, from: &str, to: &str) {
+        let inside = format!("{from}/");
+        for (path, contents) in &other.members {
+            let rest = if path == from {
+                ""
+            } else if let Some(rest) = path.strip_prefix(&inside) {
+                rest
+            } else {
+                continue;
+            };
+            let dest = match (to, rest) {
+                ("", "") => continue,
+                ("", rest) => rest.to_string(),
+                (to, "") => to.to_string(),
+                (to, rest) => format!("{to}/{rest}"),
+            };
+            match contents {
+                None => self.add_dir(&dest),
+                Some(data) if other.links.contains(path) => {
+                    self.add_symlink(&dest, &String::from_utf8_lossy(data))
+                }
+                Some(data) => match other.modes.get(path) {
+                    Some(&mode) => self.add_file_mode(&dest, data.clone(), mode),
+                    None => self.add_file(&dest, data.clone()),
+                },
+            }
+        }
+    }
+
     /// Adds a directory (and its parents).
     pub fn add_dir(&mut self, path: &str) {
         for (slash, _) in path.match_indices('/') {
@@ -192,6 +227,48 @@ mod tests {
         );
         assert_eq!(entries[0].kind, keel_core::cpio::Kind::Directory);
         assert_eq!(entries[2].permissions, 0o644);
+    }
+
+    /// `graft` copies one subtree to another place, with modes and links,
+    /// and nothing outside it.
+    #[test]
+    fn graft_moves_a_subtree_with_modes_and_links() {
+        let mut from = Archive::default();
+        // Not an ELF file, and a mode `to_bytes` would not choose itself,
+        // so only the copied mode can give it.
+        from.add_file_mode("apps/wine/opt/wine/bin/wine", b"script".to_vec(), 0o750);
+        from.add_symlink("apps/wine/lib/libc.so", "ld.so");
+        from.add_dir("apps/wine/tmp");
+        from.add_file("apps/wine-prefix/home/x", b"p".to_vec());
+        from.add_file("apps/winehq", b"not under apps/wine/".to_vec());
+        let mut to = Archive::default();
+        to.graft(&from, "apps/wine", "");
+        to.graft(&from, "apps/wine-prefix", "");
+        let entries_bytes = to.to_bytes().unwrap();
+        let entries = keel_core::cpio::parse(&entries_bytes).unwrap();
+        let names: Vec<&[u8]> = entries.iter().map(|e| e.name).collect();
+        assert_eq!(
+            names,
+            [
+                &b"home"[..],
+                b"home/x",
+                b"lib",
+                b"lib/libc.so",
+                b"opt",
+                b"opt/wine",
+                b"opt/wine/bin",
+                b"opt/wine/bin/wine",
+                b"tmp"
+            ]
+        );
+        let find = |n: &[u8]| entries.iter().find(|e| e.name == n).unwrap();
+        assert_eq!(find(b"opt/wine/bin/wine").permissions, 0o750);
+        assert_eq!(find(b"lib/libc.so").kind, keel_core::cpio::Kind::Symlink);
+        assert_eq!(find(b"lib/libc.so").data, b"ld.so");
+        // To a named place, `from` itself becomes that directory.
+        let mut named = Archive::default();
+        named.graft(&from, "apps/wine/tmp", "scratch");
+        assert_eq!(named.members.keys().collect::<Vec<_>>(), ["scratch"]);
     }
 
     /// A symbolic link reaches the kernel's reader as one, its target as
