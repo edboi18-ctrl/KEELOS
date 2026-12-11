@@ -5633,12 +5633,102 @@ fn phase4(t: &mut Runner) {
     phase4_wine_env(t);
     phase4_wine_sealed(t);
     phase4_no_wine_in_init(t);
+    // What Wine asks of the kernel across every Wine run below (P4-S3).
+    keel_linux_abi::observe::set(true);
     phase4_wineserver(t);
     phase4_wine_hello(t);
     phase4_wine_crt(t);
     phase4_wine_console(t);
     phase4_peldr_retired(t);
     phase4_wine_seh(t);
+    keel_linux_abi::observe::set(false);
+    phase4_wine_observed(t);
+    phase4_wine_console_record(t);
+}
+
+/// P4-S3 (ADR 0063): `docs/wine-console.md` marks the observed calls Keel
+/// has no handler for (`WINE_CONSOLE_ENOSYS`, held to the document by a
+/// host test); this holds that mark to the kernel, so a handler for one
+/// fails here until its threat note is revisited.
+fn phase4_wine_console_record(t: &mut Runner) {
+    use keel_core::profile::{WINE_CONSOLE_ENOSYS, WINE_CONSOLE_OBSERVED};
+    let wrong: alloc::vec::Vec<u64> = WINE_CONSOLE_OBSERVED
+        .iter()
+        .map(|(n, _)| *n)
+        .filter(|n| keel_linux_abi::syscall::implemented(*n) == WINE_CONSOLE_ENOSYS.contains(n))
+        .collect();
+    if !wrong.is_empty() {
+        kprintln!("wine-console: the record is wrong about whether Keel implements {wrong:?}");
+    }
+    t.check(
+        "wine.console_record",
+        wrong.is_empty(),
+        "the wine-console record's not-implemented calls are exactly the observed calls Keel has no handler for",
+    );
+}
+
+/// P4-S3 (ADR 0063): what Wine's processes asked of the kernel in this
+/// phase's Wine runs (wineserver alone, `cmd /c echo hello`,
+/// `hello-crt.exe`, `hello.exe`, `seh.exe`), printed, and held to the
+/// `wine-console` profile those runs had: every call, operation and ioctl
+/// request in it, and nothing refused but never-implemented calls
+/// (`docs/wine-console.md`).
+fn phase4_wine_observed(t: &mut Runner) {
+    use keel_core::profile::{Ioctls, Ops, WINE_CONSOLE};
+    let seen = keel_linux_abi::observe::seen();
+    let names: alloc::vec::Vec<alloc::string::String> = seen
+        .calls
+        .iter()
+        .map(|&n| alloc::format!("{}({n})", keel_linux_abi::syscall::call_name(n)))
+        .collect();
+    kprintln!("observed: {} calls: {}", names.len(), names.join(" "));
+    kprintln!(
+        "observed: clone {:x?} fcntl {:?} prctl {:x?} madvise {:?}",
+        seen.clone,
+        seen.fcntl,
+        seen.prctl,
+        seen.madvise
+    );
+    kprintln!("observed: ioctl (class, request) {:x?}", seen.ioctl);
+    kprintln!("observed: denied {:x?}", seen.denied);
+    let w = &WINE_CONSOLE;
+    let never = keel_core::profile::is_never;
+    let mut outside: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+    for &n in &seen.calls {
+        if !never(n) && !w.calls.contains(n) {
+            outside.push(alloc::format!("call {n}"));
+        }
+    }
+    let ops: [(&str, &alloc::collections::BTreeSet<u64>, Ops); 4] = [
+        ("clone", &seen.clone, w.clone),
+        ("fcntl", &seen.fcntl, w.fcntl),
+        ("prctl", &seen.prctl, w.prctl),
+        ("madvise", &seen.madvise, w.madvise),
+    ];
+    for (call, values, allowed) in ops {
+        for &v in values {
+            if !allowed.allows(v) {
+                outside.push(alloc::format!("{call} {v:#x}"));
+            }
+        }
+    }
+    for &(index, request) in &seen.ioctl {
+        let class = keel_linux_abi::observe::CLASSES[usize::from(index)];
+        if !matches!(w.ioctl, Ioctls::Any) && !w.allows_ioctl(class, request) {
+            outside.push(alloc::format!("ioctl {class:?} {request:#x}"));
+        }
+    }
+    for &(n, op) in &seen.denied {
+        if !never(n) {
+            outside.push(alloc::format!("refused {n} {op:x?}"));
+        }
+    }
+    kprintln!("observed: outside wine-console {:?}", outside);
+    t.check(
+        "wine.observed",
+        !seen.calls.is_empty() && outside.is_empty(),
+        "Wine's runs asked for nothing outside the wine-console profile and were refused only never-implemented calls (the observed: lines; docs/wine-console.md)",
+    );
 }
 
 /// P4-T6: `wine cmd /c echo hello` through keel-launch

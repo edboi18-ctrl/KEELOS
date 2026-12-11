@@ -304,10 +304,16 @@ fn checks(base: &Buf<128>, me: &CStr) -> i32 {
         processes: 0,
         ..limits
     };
-    // ADR 0041: an unknown profile EINVAL; beneath a ceiling with the
-    // default profile, a full one EPERM.
+    // ADR 0041: an unknown profile EINVAL (3, the first past
+    // wine-console's, ADR 0063); beneath a ceiling with the default
+    // profile, a full one EPERM, and so is wine-console, which has calls
+    // and ioctl requests the default does not.
     let unknown = Limits {
-        profile: 2,
+        profile: sys::PROFILE_WINE_CONSOLE + 1,
+        ..limits
+    };
+    let wine = Limits {
+        profile: sys::PROFILE_WINE_CONSOLE,
         ..limits
     };
     let narrow = Limits {
@@ -325,6 +331,7 @@ fn checks(base: &Buf<128>, me: &CStr) -> i32 {
     if narrow_factory < 0
         || sys::factory_derive(narrow_factory as i32, &limits.bytes()) != EPERM
         || sys::compartment_create(narrow_factory as i32, -1, &limits.bytes()) != EPERM
+        || sys::factory_derive(narrow_factory as i32, &wine.bytes()) != EPERM
     {
         return 3;
     }

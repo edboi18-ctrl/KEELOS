@@ -2050,6 +2050,9 @@ pub const NATIVE_BASE: u64 = 0x1000_0000;
 pub const PROFILE_DEFAULT: u32 = 0;
 /// The full profile's: every call Keel implements.
 pub const PROFILE_FULL: u32 = 1;
+/// The `wine-console` profile's (ADR 0063): what Wine's console
+/// programs were observed to ask for on Keel.
+pub const PROFILE_WINE_CONSOLE: u32 = 2;
 
 /// A compartment's or factory's limits (ADR 0040): `u32::MAX` and
 /// `u64::MAX` are no limit.

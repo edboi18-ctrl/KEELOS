@@ -417,8 +417,137 @@ pub static DEFAULT: Profile = Profile {
     ]),
 };
 
+/// The system calls Wine's processes were observed to make on Keel
+/// (P4-S3, ADR 0063): every number that reached the profile check from a
+/// program under `/opt/wine/` in phase 4's Wine runs (wineserver alone,
+/// `cmd /c echo hello`, `hello-crt.exe`, `hello.exe` and `seh.exe`), less
+/// `userfaultfd` (never implemented). `docs/wine-console.md` records the
+/// observation and gives each its threat note; the tests below hold this
+/// list to that record.
+pub const WINE_CONSOLE_OBSERVED: &[(u64, &str)] = &[
+    (0, "read"),
+    (1, "write"),
+    (2, "open"),
+    (3, "close"),
+    (4, "stat"),
+    (5, "fstat"),
+    (6, "lstat"),
+    (7, "poll"),
+    (8, "lseek"),
+    (9, "mmap"),
+    (10, "mprotect"),
+    (11, "munmap"),
+    (12, "brk"),
+    (13, "rt_sigaction"),
+    (14, "rt_sigprocmask"),
+    (15, "rt_sigreturn"),
+    (16, "ioctl"),
+    (17, "pread64"),
+    (20, "writev"),
+    (21, "access"),
+    (22, "pipe"),
+    (24, "sched_yield"),
+    (32, "dup"),
+    (33, "dup2"),
+    (39, "getpid"),
+    (41, "socket"),
+    (42, "connect"),
+    (43, "accept"),
+    (46, "sendmsg"),
+    (47, "recvmsg"),
+    (48, "shutdown"),
+    (49, "bind"),
+    (50, "listen"),
+    (53, "socketpair"),
+    (54, "setsockopt"),
+    (56, "clone"),
+    (57, "fork"),
+    (59, "execve"),
+    (60, "exit"),
+    (61, "wait4"),
+    (62, "kill"),
+    (63, "uname"),
+    (72, "fcntl"),
+    (77, "ftruncate"),
+    (79, "getcwd"),
+    (80, "chdir"),
+    (81, "fchdir"),
+    (82, "rename"),
+    (83, "mkdir"),
+    (87, "unlink"),
+    (89, "readlink"),
+    (90, "chmod"),
+    (95, "umask"),
+    (97, "getrlimit"),
+    (98, "getrusage"),
+    (99, "sysinfo"),
+    (102, "getuid"),
+    (112, "setsid"),
+    (131, "sigaltstack"),
+    (138, "fstatfs"),
+    (141, "setpriority"),
+    (157, "prctl"),
+    (158, "arch_prctl"),
+    (186, "gettid"),
+    (191, "getxattr"),
+    (193, "fgetxattr"),
+    (202, "futex"),
+    (203, "sched_setaffinity"),
+    (204, "sched_getaffinity"),
+    (217, "getdents64"),
+    (218, "set_tid_address"),
+    (228, "clock_gettime"),
+    (229, "clock_getres"),
+    (231, "exit_group"),
+    (233, "epoll_ctl"),
+    (234, "tgkill"),
+    (257, "openat"),
+    (281, "epoll_pwait"),
+    (291, "epoll_create1"),
+    (293, "pipe2"),
+    (302, "prlimit64"),
+    (318, "getrandom"),
+    (324, "membarrier"),
+    (328, "pwritev2"),
+];
+
+/// The calls of [`WINE_CONSOLE_OBSERVED`] Keel has no handler for: each
+/// answers ENOSYS whether the profile allows it or not. A handler for one
+/// changes what Wine can reach, so the phase 4 check
+/// `wine.console_record` fails until this list and the call's threat note
+/// in `docs/wine-console.md` are revisited.
+pub const WINE_CONSOLE_ENOSYS: &[u64] = &[24, 63, 97, 98, 99, 141, 203, 204, 229, 302, 324];
+
+/// The `wine-console` profile (P4-S3, ADR 0063; SR-7): only what Wine's
+/// console programs were observed to ask for on Keel, calls, operations
+/// and ioctl requests alike, each with its threat note in
+/// `docs/wine-console.md`. Wine's manifests name it.
+pub static WINE_CONSOLE: Profile = Profile {
+    name: "wine-console",
+    id: 2,
+    calls: Calls::of(WINE_CONSOLE_OBSERVED),
+    // musl's pthread_create and posix_spawn flags, as in the default.
+    clone: Ops::Only(&[0x007d_0f00, 0x4111]),
+    // F_SETFD, F_GETFL, F_SETFL, F_SETLK.
+    fcntl: Ops::Only(&[2, 3, 4, 6]),
+    // PR_SET_NAME and PR_SET_PTRACER (answered EINVAL).
+    prctl: Ops::Only(&[15, 0x5961_6d61]),
+    // madvise was not observed, nor is the call in the set.
+    madvise: Ops::Only(&[]),
+    // TIOCGWINSZ on a terminal, a file and another object (the last two
+    // answered ENOTTY); FS_IOC_GETFLAGS and VFAT_IOCTL_READDIR_BOTH on
+    // directories (answered ENOTTY).
+    ioctl: Ioctls::Only(&[
+        (Class::Terminal, 0x5413),
+        (Class::File, 0x5413),
+        (Class::Other, 0x5413),
+        (Class::Directory, 0x8008_6601),
+        (Class::Directory, 0x8230_7201),
+    ]),
+};
+
 /// Every profile, by id.
-pub static PROFILES: [&Profile; 2] = [&DEFAULT, &FULL];
+pub static PROFILES: [&Profile; 3] = [&DEFAULT, &FULL, &WINE_CONSOLE];
 
 /// The profile with this id, if there is one.
 pub fn by_id(id: u32) -> Option<&'static Profile> {
@@ -552,6 +681,135 @@ mod tests {
         assert!(!d.allows_ioctl(Class::File, 0x5413));
     }
 
+    /// The `wine-console` profile is exactly the record in
+    /// `docs/wine-console.md`: every call in it was observed (or is one
+    /// of the mechanism calls), every observed call is in it, and each
+    /// has a threat note.
+    #[test]
+    fn wine_console_is_the_observation() {
+        let observed =
+            |n: u64| WINE_CONSOLE_OBSERVED.iter().any(|(m, _)| *m == n) || ALWAYS.contains(&n);
+        for n in 0..CALLS as u64 {
+            assert_eq!(WINE_CONSOLE.calls.contains(n), observed(n), "{n}");
+        }
+        for (i, (n, _)) in WINE_CONSOLE_OBSERVED.iter().enumerate() {
+            assert!(WINE_CONSOLE_OBSERVED[..i].iter().all(|(m, _)| m != n));
+            assert!(!is_never(*n));
+        }
+        let doc = include_str!("../../../docs/wine-console.md");
+        let table = &doc[doc.find("## System calls").unwrap()..doc.find("## Operations").unwrap()];
+        let rows: alloc::vec::Vec<(u64, &str, &str)> = table
+            .lines()
+            .filter(|l| l.starts_with("| ") && l[2..].starts_with(|c: char| c.is_ascii_digit()))
+            .map(|l| {
+                let cells: alloc::vec::Vec<&str> = l.split('|').map(str::trim).collect();
+                (
+                    cells[1].parse().unwrap(),
+                    cells[2].trim_matches('`'),
+                    cells[4],
+                )
+            })
+            .collect();
+        assert_eq!(rows.len(), WINE_CONSOLE_OBSERVED.len());
+        for ((n, name), (row_n, row_name, note)) in WINE_CONSOLE_OBSERVED.iter().zip(&rows) {
+            assert_eq!((n, name), (row_n, row_name), "the record's order");
+            assert!(note.len() > 10, "{name} has no threat note");
+        }
+        // "On Keel": not implemented exactly for WINE_CONSOLE_ENOSYS.
+        let on_keel: alloc::vec::Vec<(u64, &str)> = table
+            .lines()
+            .filter(|l| l.starts_with("| ") && l[2..].starts_with(|c: char| c.is_ascii_digit()))
+            .map(|l| {
+                let cells: alloc::vec::Vec<&str> = l.split('|').map(str::trim).collect();
+                (cells[1].parse().unwrap(), cells[3])
+            })
+            .collect();
+        for (n, on) in on_keel {
+            let enosys = WINE_CONSOLE_ENOSYS.contains(&n);
+            assert_eq!(
+                on,
+                if enosys {
+                    "not implemented: ENOSYS"
+                } else {
+                    "implemented"
+                },
+                "{n}"
+            );
+        }
+        for n in WINE_CONSOLE_ENOSYS {
+            assert!(WINE_CONSOLE_OBSERVED.iter().any(|(m, _)| m == n), "{n}");
+        }
+        // The operations and requests, each with its row.
+        let ops = &doc[doc.find("## Operations").unwrap()..];
+        for (call, set) in [
+            ("clone", WINE_CONSOLE.clone),
+            ("fcntl", WINE_CONSOLE.fcntl),
+            ("prctl", WINE_CONSOLE.prctl),
+        ] {
+            let Ops::Only(values) = set else {
+                panic!("{call}")
+            };
+            for v in values {
+                assert!(
+                    ops.contains(&alloc::format!("| `{call}` | {v:#x} |")),
+                    "{call} {v:#x}"
+                );
+            }
+        }
+        assert_eq!(WINE_CONSOLE.madvise, Ops::Only(&[]));
+        // And no row the profile lacks: one row per operation and request.
+        let rows = |head: &str| {
+            ops.lines()
+                .filter(|l| l.starts_with(head) && l.contains(" | 0x"))
+                .count()
+        };
+        let count = |o: Ops| match o {
+            Ops::Only(v) => v.len(),
+            Ops::Any => usize::MAX,
+        };
+        assert_eq!(rows("| `clone` |"), count(WINE_CONSOLE.clone));
+        assert_eq!(rows("| `fcntl` |"), count(WINE_CONSOLE.fcntl));
+        assert_eq!(rows("| `prctl` |"), count(WINE_CONSOLE.prctl));
+        let classes = [
+            "| Terminal |",
+            "| File |",
+            "| Directory |",
+            "| Pipe |",
+            "| Socket |",
+            "| Other |",
+        ];
+        let ioctl_rows: usize = classes.iter().map(|c| rows(c)).sum();
+        let Ioctls::Only(pairs) = WINE_CONSOLE.ioctl else {
+            panic!("ioctl")
+        };
+        assert_eq!(ioctl_rows, pairs.len(), "one row per ioctl pair");
+        for (class, request) in pairs {
+            let row = alloc::format!("| {class:?} | {request:#x} |");
+            assert!(ops.contains(&row), "{row}");
+        }
+    }
+
+    #[test]
+    fn wine_console_operations() {
+        let w = &WINE_CONSOLE;
+        assert_eq!(w.check(56, &[0x007d_0f00, 0, 0, 0, 0, 0]), Ok(()));
+        assert_eq!(w.check(56, &[17, 0, 0, 0, 0, 0]), Err(Denied::Operation));
+        assert_eq!(w.check(72, &[0, 1, 0, 0, 0, 0]), Err(Denied::Operation));
+        assert_eq!(w.check(157, &[16, 0, 0, 0, 0, 0]), Err(Denied::Operation));
+        // In the default (traced on Linux) but not observed on Keel.
+        for n in [19, 23, 44, 45] {
+            assert!(DEFAULT.calls.contains(n));
+            assert_eq!(w.check(n, &[0; 6]), Err(Denied::Call), "{n}");
+        }
+        assert_eq!(w.check(97, &[0; 6]), Ok(()));
+        assert_eq!(w.check(323, &[0; 6]), Err(Denied::Call));
+        assert_eq!(w.check(28, &[0, 0, 4, 0, 0, 0]), Err(Denied::Call));
+        assert!(w.allows_ioctl(Class::Terminal, 0x5413));
+        assert!(!w.allows_ioctl(Class::Terminal, 0x5401));
+        assert!(!w.allows_ioctl(Class::File, 0x8008_6601));
+        assert!(!w.allows_ioctl(Class::Pipe, 0x5413));
+    }
+
     #[test]
     fn full_allows_what_is_not_never() {
         let f = &FULL;
@@ -569,6 +827,10 @@ mod tests {
         assert!(DEFAULT.within(&DEFAULT));
         assert!(FULL.within(&FULL));
         assert!(!FULL.within(&DEFAULT));
+        assert!(WINE_CONSOLE.within(&FULL));
+        assert!(!FULL.within(&WINE_CONSOLE));
+        // getrlimit and TIOCGWINSZ on a file are not in the default.
+        assert!(!WINE_CONSOLE.within(&DEFAULT));
         assert!(Ops::Only(&[1]).within(Ops::Only(&[1, 2])));
         assert!(!Ops::Only(&[3]).within(Ops::Only(&[1, 2])));
         assert!(!Ops::Any.within(Ops::Only(&[1])));
@@ -579,9 +841,21 @@ mod tests {
     fn lookups() {
         assert_eq!(by_id(0), Some(&DEFAULT));
         assert_eq!(by_id(1), Some(&FULL));
-        assert_eq!(by_id(2), None);
+        assert_eq!(by_id(2), Some(&WINE_CONSOLE));
+        assert_eq!(by_id(3), None);
         assert_eq!(by_name(b"default"), Some(&DEFAULT));
         assert_eq!(by_name(b"full"), Some(&FULL));
+        assert_eq!(by_name(b"wine-console"), Some(&WINE_CONSOLE));
+        // keel-rt's numbers for them are the same.
+        let rt = include_str!("../../../user/keel-rt/src/sys.rs");
+        for (name, p) in [
+            ("PROFILE_DEFAULT", &DEFAULT),
+            ("PROFILE_FULL", &FULL),
+            ("PROFILE_WINE_CONSOLE", &WINE_CONSOLE),
+        ] {
+            let line = alloc::format!("pub const {name}: u32 = {};", p.id);
+            assert!(rt.contains(&line), "{line}");
+        }
         assert_eq!(by_name(b"wine-gui"), None);
     }
 }
