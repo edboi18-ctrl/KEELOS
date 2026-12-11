@@ -647,7 +647,12 @@ pub fn linkat(
         flags & AT_EMPTY_PATH != 0,
     )?;
     let parent = parent_of(p, newdirfd, &new)?;
+    let root = p.lock().root;
     fs::with(|fs| {
+        // A file of an application image gets no name outside it from
+        // the system root (ADR 0062): the image is frozen, but linking
+        // adds a name in a directory that is not.
+        fs.check_launch_only(root, source)?;
         let name = new_name(fs, &parent)?;
         fs.link(source, parent.dir, name)
     })?;

@@ -26,6 +26,7 @@ const ENOTDIR: i64 = -20;
 const EINVAL: i64 = -22;
 const EBUSY: i64 = -16;
 const EROFS: i64 = -30;
+const EACCES: i64 = -13;
 const ENOSYS: i64 = -38;
 const O_DIRECTORY: u64 = 0o200000;
 const SIGKILL: i32 = 9;
@@ -128,6 +129,9 @@ fn child(mode: &[u8]) -> i32 {
         // `winesealed` (P4-S1): Wine's base image cannot be changed or
         // removed from inside its compartment (49).
         b"winesealed" => wine_sealed(),
+        // `initapps` (P4-S2): from the init compartment, no application
+        // image's file can be run, opened or linked (51).
+        b"initapps" => init_apps(),
         b"manifest" | b"manifest-full" => {
             let full = mode == b"manifest-full";
             if (sys::getppid() == ENOSYS) == full {
@@ -729,6 +733,45 @@ fn layered(again: bool) -> i32 {
         return 76;
     }
     46
+}
+
+/// The `initapps` child mode (P4-S2, ADR 0062), run in the init
+/// compartment (the system root): the application images under `/apps`
+/// are launch-only, so none of their files can be executed (Wine, or
+/// launchprobe's own copy in Wine's image), opened in any mode (so not
+/// read, copied or mapped), or hard-linked out of the image (EACCES),
+/// while their directories can
+/// still be opened, listed and stat'ed, as keel-launch needs.
+fn init_apps() -> i32 {
+    let none: [&CStr; 0] = [];
+    if sys::execve(c"/apps/wine/opt/wine/bin/wine", None, &none) != EACCES
+        || sys::execve(c"/apps/wine/test/launchprobe", None, &none) != EACCES
+    {
+        return 100;
+    }
+    for path in [
+        c"/apps/wine/opt/wine/bin/wine",
+        c"/apps/wine/lib/ld-musl-x86_64.so.1",
+        c"/apps/wine/opt/wine/lib/wine/x86_64-unix/ntdll.so",
+        c"/apps/wine-prefix/home/wine/.wine/system.reg",
+    ] {
+        if sys::open(path, sys::O_RDONLY, 0) != EACCES {
+            return 101;
+        }
+    }
+    if sys::link(c"/apps/wine/opt/wine/bin/wine", c"/tmp/wine") != EACCES {
+        return 102;
+    }
+    if contents(c"/tmp/wine").is_some() {
+        return 103;
+    }
+    let mut st = [0u8; 144];
+    let dir = sys::open(c"/apps/wine", sys::O_RDONLY | O_DIRECTORY, 0);
+    if dir < 0 || sys::stat(c"/apps/wine/opt/wine/bin/wine", &mut st) != 0 {
+        return 104;
+    }
+    sys::close(dir as i32);
+    51
 }
 
 /// The `winesealed` child mode (P4-S1, ADR 0061), under the Wine

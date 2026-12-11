@@ -40,7 +40,14 @@ pub struct Report {
     pub members: usize,
     /// Members that were neither files nor directories (not supported).
     pub skipped: usize,
+    /// Application images under [`APPS`] made launch-only (ADR 0062).
+    pub images: usize,
 }
+
+/// Where application images live (ADR 0054): each directory directly
+/// beneath it is one, which only keel-launch runs, in a compartment of its
+/// own (C5, P4-S2, ADR 0062); the manifests are the files beside them.
+pub const APPS: &[u8] = b"/apps";
 
 /// Why the root filesystem could not be built.
 #[derive(Clone, Copy, Debug)]
@@ -111,11 +118,24 @@ pub fn init() -> Result<Report, InitError> {
         fs.create_dir(ROOT, b"tmp", 0o1777)
             .map_err(InitError::Unpack)?;
     }
+    // Every application image, before any user program runs: frozen,
+    // and its files usable only from a compartment's private tree, so no
+    // application (Wine) runs in the init compartment (C5, ADR 0062).
+    let mut images = 0;
+    if let Ok(apps) = fs.lookup(ROOT, ROOT, APPS) {
+        for (_, image) in fs.entries(apps).map_err(InitError::Unpack)? {
+            if fs.kind(image).map_err(InitError::Unpack)? == keel_core::vfs::Kind::Directory {
+                fs.mark_launch_only(image).map_err(InitError::Unpack)?;
+                images += 1;
+            }
+        }
+    }
     *FS.lock() = Some(fs);
     Ok(Report {
         archive_bytes: module.data.len(),
         members: entries.len(),
         skipped,
+        images,
     })
 }
 

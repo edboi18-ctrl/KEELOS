@@ -189,10 +189,11 @@ extern "C" fn kmain_on_boot_stack() -> ! {
     keel_linux_abi::syscall::init();
     match keel_linux_abi::fs::init() {
         Ok(r) => kprintln!(
-            "fs: initramfs {} bytes, {} members unpacked into tmpfs ({} unsupported skipped); /dev has console, null, zero, urandom",
+            "fs: initramfs {} bytes, {} members unpacked into tmpfs ({} unsupported skipped); /dev has console, null, zero, urandom; {} application image(s) launch-only",
             r.archive_bytes,
             r.members - r.skipped,
-            r.skipped
+            r.skipped,
+            r.images
         ),
         // Without a root filesystem no program can start; the kernel keeps
         // running so the console shows why.

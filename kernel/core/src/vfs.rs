@@ -176,6 +176,12 @@ struct Node {
     /// unlinked or replaced by a rename. Layering itself is exempt, so a
     /// later layer (a template prefix) can still override a name.
     sealed: bool,
+    /// Part of an application image that runs only through keel-launch
+    /// (P4-S2, ADR 0062): a file, link or device of it can be opened or
+    /// executed only by a process whose root is not the system root, that
+    /// is from a compartment's private tree; from the system root (the
+    /// init compartment) it is EACCES ([`Fs::check_launch_only`]).
+    launch_only: bool,
     /// Its link count when it was frozen, which `stat` reports: `links`
     /// also counts the private trees that name it.
     image_links: u32,
@@ -387,6 +393,7 @@ impl Node {
             seals: F_SEAL_SEAL,
             frozen: false,
             sealed: false,
+            launch_only: false,
             image_links: 0,
             kernel: None,
         }
@@ -1608,6 +1615,42 @@ impl Fs {
         Ok(all.len())
     }
 
+    /// Makes the tree under directory `top` an application image that runs
+    /// only through keel-launch (P4-S2, ADR 0062): freezes it
+    /// ([`Fs::freeze`]) and marks every node in it that is not a directory
+    /// launch-only. Returns how many it marked.
+    pub fn mark_launch_only(&mut self, top: Ino) -> Result<usize, Errno> {
+        self.freeze(top)?;
+        let mut marked = 0;
+        let mut todo = alloc::vec![top];
+        while let Some(dir) = todo.pop() {
+            for (_, child) in self.entries(dir)? {
+                if self.kind(child)? == Kind::Directory {
+                    todo.push(child);
+                } else {
+                    let node = self.node_mut(child)?;
+                    if !node.launch_only {
+                        node.launch_only = true;
+                        marked += 1;
+                    }
+                }
+            }
+        }
+        Ok(marked)
+    }
+
+    /// Whether a process rooted at `root` may open or execute `ino`: EACCES
+    /// if `ino` is part of a launch-only image ([`Fs::mark_launch_only`])
+    /// and `root` is the system root, so that such an image runs only in a
+    /// compartment keel-launch laid it for, never in the init compartment
+    /// (C5, P4-S2, ADR 0062).
+    pub fn check_launch_only(&self, root: Ino, ino: Ino) -> Result<(), Errno> {
+        if root == ROOT && self.node(ino)?.launch_only {
+            return Err(Errno::EACCES);
+        }
+        Ok(())
+    }
+
     /// Lays the image under frozen directory `from` over directory `into`
     /// (ADR 0046), for a compartment's private tree:
     /// - each of `from`'s directories becomes a directory of `into`'s own,
@@ -2343,6 +2386,38 @@ mod tests {
         fs.rmdir(ROOT, b"priv").unwrap();
         assert_eq!(fs.discard_contents(img).err(), ro);
         assert_eq!(text(&fs, fs.child(img, b"a").unwrap()), b"image a");
+    }
+
+    /// A launch-only image (ADR 0062): its files cannot be used from the
+    /// system root, but can from a private tree it is laid in; its
+    /// directories stay usable from both.
+    #[test]
+    fn a_launch_only_image_is_refused_from_the_system_root() {
+        let (mut fs, img, private) = imaged();
+        let other = fs.create_file(ROOT, b"other", 0o644).unwrap();
+        // a (also named `hard`), sub/b and link: three nodes.
+        assert_eq!(fs.mark_launch_only(img), Ok(3));
+        let a = fs.child(img, b"a").unwrap();
+        let b = fs.lookup(ROOT, ROOT, b"/img/sub/b").unwrap();
+        let link = fs.resolve(ROOT, ROOT, b"/img/link", false).unwrap();
+        for ino in [a, b, link] {
+            assert_eq!(fs.check_launch_only(ROOT, ino), Err(Errno::EACCES));
+        }
+        // Directories, and files outside the image, are not refused.
+        assert_eq!(fs.check_launch_only(ROOT, img), Ok(()));
+        assert_eq!(
+            fs.check_launch_only(ROOT, fs.child(img, b"sub").unwrap()),
+            Ok(())
+        );
+        assert_eq!(fs.check_launch_only(ROOT, other), Ok(()));
+        // Laid in a private tree: the same nodes, used from that root.
+        fs.layer(private, img, None, true).unwrap();
+        let pa = fs.lookup(private, private, b"/a").unwrap();
+        assert_eq!(pa, a);
+        assert_eq!(fs.check_launch_only(private, pa), Ok(()));
+        assert_eq!(fs.check_launch_only(ROOT, pa), Err(Errno::EACCES));
+        // And it is frozen: nothing in it changes.
+        assert!(fs.is_frozen(a).unwrap());
     }
 
     #[test]

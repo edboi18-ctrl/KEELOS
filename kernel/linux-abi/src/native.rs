@@ -397,6 +397,9 @@ fn spawn(p: &ProcessRef, fd: i32, path: u64, argv: u64, envp: u64, stdio: u64) -
         if fs.kind(ino)? != Kind::File {
             return Err(Errno::EACCES);
         }
+        // Into a compartment rooted at the system root, no application
+        // image's program (ADR 0062).
+        fs.check_launch_only(root, ino)?;
         fs.contents(ino)
     })?;
     let mut argv: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();

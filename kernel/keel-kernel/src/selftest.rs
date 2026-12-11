@@ -5632,6 +5632,7 @@ fn phase4(t: &mut Runner) {
     phase4_wine_prefix(t);
     phase4_wine_env(t);
     phase4_wine_sealed(t);
+    phase4_no_wine_in_init(t);
     phase4_wineserver(t);
     phase4_wine_hello(t);
     phase4_wine_crt(t);
@@ -6074,6 +6075,25 @@ fn phase4_wine_sealed(t: &mut Runner) {
     );
     if !ok {
         kprintln!("  status {status:?}, wine's size before {before:?} after {after:?}");
+    }
+}
+
+/// P4-S2 (ADR 0062): no application image runs in the init compartment.
+/// launchprobe's `initapps` mode, an ordinary program rooted at the
+/// system root, finds every file of `/apps/wine` and `/apps/wine-prefix`
+/// refused: not executed, opened or linked out; their directories still
+/// opened and stat'ed (51). Wine's own runs, through keel-launch, are the
+/// other Wine tests.
+fn phase4_no_wine_in_init(t: &mut Runner) {
+    const PROBE: &[u8] = b"/test/launchprobe";
+    let status = run_test_program(PROBE, &[PROBE, b"child", b"initapps"]);
+    t.check(
+        "wine.not_in_init",
+        status == Some((51, None)),
+        "from the init compartment no file of an application image under /apps can be executed, opened or linked out (EACCES); its directories can be opened and stat'ed",
+    );
+    if status != Some((51, None)) {
+        kprintln!("  initapps: status {status:?}");
     }
 }
 

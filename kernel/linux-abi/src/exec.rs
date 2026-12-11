@@ -165,6 +165,9 @@ fn read_interpreter(root: Ino, path: &[u8]) -> Result<Arc<Vec<u8>>, LoadError> {
         if fs.kind(ino)? != keel_core::vfs::Kind::File {
             return Err(Errno::EACCES);
         }
+        // An application image's dynamic linker is no more usable from
+        // the system root than its programs (ADR 0062).
+        fs.check_launch_only(root, ino)?;
         fs.contents(ino)
     })
     .map_err(LoadError::Interpreter)
