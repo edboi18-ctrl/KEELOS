@@ -2178,16 +2178,35 @@ pub fn audit_open(factory: i32) -> i64 {
     call3(NATIVE_BASE + 7, factory as u32 as u64, 0, 0)
 }
 
-/// `layer(factory, into, from)` (ADR 0046): makes the tree under the
-/// directory `from` a read-only image and lays it over the directory
-/// `into`, a compartment's private tree.
-pub fn native_layer(factory: i32, into: i32, from: i32) -> i64 {
-    call3(
+/// `layer(factory, into, from, flags)` (ADR 0046, ADR 0061): makes the
+/// tree under the directory `from` a read-only image and lays it over the
+/// directory `into`, a compartment's private tree. With [`LAYER_SEAL`] the
+/// compartment can neither change nor remove what this layer lays.
+pub fn native_layer(factory: i32, into: i32, from: i32, flags: u64) -> i64 {
+    call6(
         NATIVE_BASE + 8,
-        factory as u32 as u64,
-        into as u32 as u64,
-        from as u32 as u64,
+        [
+            factory as u32 as u64,
+            into as u32 as u64,
+            from as u32 as u64,
+            flags,
+            0,
+            0,
+        ],
     )
+}
+
+/// `layer`'s flag: seal what is laid (the manifest's `base`, ADR 0061).
+pub const LAYER_SEAL: u64 = 1;
+
+/// `layer`'s flag: instead of laying anything, empty `into`, sealed
+/// layers included (ADR 0061).
+pub const LAYER_DISCARD: u64 = 2;
+
+/// Empties the directory `dir`, a private tree, sealed layers included:
+/// `layer(factory, dir, -1, LAYER_DISCARD)` (ADR 0061).
+pub fn native_discard(factory: i32, dir: i32) -> i64 {
+    native_layer(factory, dir, -1, LAYER_DISCARD)
 }
 
 /// `compartment_wait(c, usage*, flags)`: flags 1 is WNOHANG.

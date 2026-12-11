@@ -1,0 +1,11 @@
+#!/bin/sh
+# Fails unless the loopback is this step's only network interface, as in a
+# Dockerfile RUN --network=none step (wine/build/Dockerfile, P4-S1,
+# ADR 0061). BusyBox ip(8): `ip -o link` prints one line per interface,
+# "<index>: <name>: <flags> ...".
+set -eu
+others=$(ip -o link | cut -d: -f2 | tr -d ' ' | grep -vx lo || true)
+if [ -n "$others" ]; then
+    echo "require-offline: this step has network interfaces besides lo: $others" >&2
+    exit 1
+fi

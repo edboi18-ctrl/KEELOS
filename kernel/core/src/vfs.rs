@@ -167,6 +167,15 @@ struct Node {
     /// until they change it, when they get their own copy
     /// ([`Fs::copy_up`]).
     frozen: bool,
+    /// Part of what a sealed layer laid (ADR 0046, amended for P4-S1,
+    /// ADR 0061): a compartment can neither change it nor take it away.
+    /// An image's node so marked is never copied up (EROFS), so its data
+    /// and metadata stay the image's; a private directory so marked (laid
+    /// from a sealed image's directory) cannot be removed, renamed or
+    /// chmodded, though names can be added to it. Neither can be renamed,
+    /// unlinked or replaced by a rename. Layering itself is exempt, so a
+    /// later layer (a template prefix) can still override a name.
+    sealed: bool,
     /// Its link count when it was frozen, which `stat` reports: `links`
     /// also counts the private trees that name it.
     image_links: u32,
@@ -377,6 +386,7 @@ impl Node {
             ctime: now,
             seals: F_SEAL_SEAL,
             frozen: false,
+            sealed: false,
             image_links: 0,
             kernel: None,
         }
@@ -1001,6 +1011,15 @@ impl Fs {
     /// once nothing else names or holds it. Stamps the directory and the
     /// node.
     fn detach(&mut self, dir: Ino, name: &[u8]) -> Result<Ino, Errno> {
+        if self.node(self.child(dir, name)?)?.sealed {
+            return Err(Errno::EROFS);
+        }
+        self.detach_any(dir, name)
+    }
+
+    /// [`Fs::detach`] without the sealed check: for layering, which may
+    /// replace what an earlier layer laid.
+    fn detach_any(&mut self, dir: Ino, name: &[u8]) -> Result<Ino, Errno> {
         let now = self.now();
         let ino = {
             let d = self.node_mut_writable(dir)?;
@@ -1110,6 +1129,15 @@ impl Fs {
         }
         // Nothing moves into, out of or within an image (ADR 0046).
         if self.node(old_dir)?.frozen || self.node(new_dir)?.frozen {
+            return Err(Errno::EROFS);
+        }
+        // Nor is what a sealed layer laid moved, or replaced (ADR 0061).
+        if self.node(source)?.sealed {
+            return Err(Errno::EROFS);
+        }
+        if let Some(t) = target
+            && self.node(t)?.sealed
+        {
             return Err(Errno::EROFS);
         }
         let now = self.now();
@@ -1225,6 +1253,9 @@ impl Fs {
     pub fn set_permissions(&mut self, ino: Ino, permissions: u32) -> Result<(), Errno> {
         let now = self.now();
         let node = self.node_mut_writable(ino)?;
+        if node.sealed {
+            return Err(Errno::EROFS);
+        }
         node.permissions = permissions & 0o7777;
         node.ctime = now;
         Ok(())
@@ -1241,6 +1272,9 @@ impl Fs {
     ) -> Result<(), Errno> {
         let now = self.now();
         let node = self.node_mut_writable(ino)?;
+        if node.sealed {
+            return Err(Errno::EROFS);
+        }
         if let Some(t) = atime {
             node.atime = t;
         }
@@ -1585,7 +1619,13 @@ impl Fs {
     ///
     /// EINVAL if `from` is not frozen; EROFS if `into` is; ENOSPC past the
     /// quota, with what was laid so far kept.
-    pub fn layer(&mut self, into: Ino, from: Ino, quota: Option<&Arc<Quota>>) -> Result<(), Errno> {
+    pub fn layer(
+        &mut self,
+        into: Ino,
+        from: Ino,
+        quota: Option<&Arc<Quota>>,
+        seal: bool,
+    ) -> Result<(), Errno> {
         if !self.node(from)?.frozen || self.kind(from)? != Kind::Directory {
             return Err(Errno::EINVAL);
         }
@@ -1602,6 +1642,9 @@ impl Fs {
                 let child_is_dir = self.kind(child)? == Kind::Directory;
                 match existing {
                     Some(e) if child_is_dir && self.kind(e)? == Kind::Directory => {
+                        if seal {
+                            self.node_mut(e)?.sealed = true;
+                        }
                         todo.push((e, child));
                         continue;
                     }
@@ -1616,11 +1659,33 @@ impl Fs {
                     let dir = self.create_dir_as(into, &name, permissions, quota)?;
                     let node = self.node_mut(dir)?;
                     (node.atime, node.mtime) = (atime, mtime);
+                    node.sealed = seal;
                     todo.push((dir, child));
                 } else {
+                    if seal {
+                        self.node_mut(child)?.sealed = true;
+                    }
                     self.link(child, into, &name)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Empties directory `dir`: removes every entry and everything beneath
+    /// it, whatever a sealed layer laid there (ADR 0061). For the manager
+    /// of a private tree (keel-launch), which discards an ephemeral root
+    /// after its compartment has ended. EROFS if `dir` is part of an image;
+    /// ENOTDIR if it is not a directory.
+    pub fn discard_contents(&mut self, dir: Ino) -> Result<(), Errno> {
+        if self.kind(dir)? != Kind::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        if self.node(dir)?.frozen {
+            return Err(Errno::EROFS);
+        }
+        for (name, _) in self.entries(dir)? {
+            self.remove_tree(dir, &name)?;
         }
         Ok(())
     }
@@ -1633,10 +1698,9 @@ impl Fs {
             for (child, _) in self.entries(ino)? {
                 self.remove_tree(ino, &child)?;
             }
-            self.rmdir(dir, name)
-        } else {
-            self.unlink(dir, name)
         }
+        // Layering may replace what an earlier, sealed layer laid.
+        self.detach_any(dir, name).map(|_| ())
     }
 
     /// Gives `dir`'s entry `name` a node of its own if it names a node of
@@ -1658,6 +1722,10 @@ impl Fs {
         let source = self.node(old)?;
         if !source.frozen {
             return Ok(old);
+        }
+        // A sealed image's node is never copied (ADR 0061).
+        if source.sealed {
+            return Err(Errno::EROFS);
         }
         if self.node(dir)?.frozen {
             return Err(Errno::EROFS);
@@ -2076,8 +2144,8 @@ mod tests {
     #[test]
     fn a_layer_shares_files_and_copies_directories() {
         let (mut fs, img, private) = imaged();
-        assert_eq!(fs.layer(private, ROOT, None), Err(Errno::EINVAL));
-        fs.layer(private, img, None).unwrap();
+        assert_eq!(fs.layer(private, ROOT, None, false), Err(Errno::EINVAL));
+        fs.layer(private, img, None, false).unwrap();
         let a = fs.child(img, b"a").unwrap();
         // Files are the image's; directories are the private tree's own.
         assert_eq!(fs.child(private, b"a"), Ok(a));
@@ -2102,13 +2170,13 @@ mod tests {
             fs.lookup(ROOT, ROOT, b"/priv/sub/moved"),
             Err(Errno::ENOENT)
         );
-        assert_eq!(fs.layer(img, img, None), Err(Errno::EROFS));
+        assert_eq!(fs.layer(img, img, None, false), Err(Errno::EROFS));
     }
 
     #[test]
     fn writing_copies_up_and_the_image_keeps_its_own() {
         let (mut fs, img, private) = imaged();
-        fs.layer(private, img, None).unwrap();
+        fs.layer(private, img, None, false).unwrap();
         let a = fs.child(img, b"a").unwrap();
         let mine = fs
             .resolve_for_write(ROOT, ROOT, b"/priv/a", true, None)
@@ -2151,7 +2219,7 @@ mod tests {
             bytes: crate::compartment::Budget::new(1 << 20),
             nodes: crate::compartment::Budget::new(100),
         });
-        fs.layer(private, img, Some(&quota)).unwrap();
+        fs.layer(private, img, Some(&quota), false).unwrap();
         // One private directory (sub).
         assert_eq!(quota.nodes.used(), 1);
         let mine = fs
@@ -2169,7 +2237,7 @@ mod tests {
             nodes: crate::compartment::Budget::new(100),
         });
         let other = fs.create_dir(ROOT, b"other", 0o755).unwrap();
-        fs.layer(other, img, Some(&full)).unwrap();
+        fs.layer(other, img, Some(&full), false).unwrap();
         let a = fs.child(img, b"a").unwrap();
         assert_eq!(
             fs.resolve_for_write(ROOT, ROOT, b"/other/a", true, Some(&full)),
@@ -2189,13 +2257,92 @@ mod tests {
         // A file where the base has a directory, and the reverse.
         fs.create_file(prefix, b"link", 0o644).unwrap();
         fs.freeze(prefix).unwrap();
-        fs.layer(private, img, None).unwrap();
-        fs.layer(private, prefix, None).unwrap();
+        fs.layer(private, img, None, false).unwrap();
+        fs.layer(private, prefix, None, false).unwrap();
         assert_eq!(fs.child(private, b"a"), Ok(pa));
         let sub = fs.child(private, b"sub").unwrap();
         // The directories merge.
         assert!(fs.child(sub, b"b").is_ok() && fs.child(sub, b"c").is_ok());
         assert_eq!(fs.kind(fs.child(private, b"link").unwrap()), Ok(Kind::File));
+    }
+
+    /// A sealed layer (ADR 0061): nothing it laid can be changed, removed,
+    /// renamed or replaced from the private tree, but names can be added
+    /// to its directories, and an unsealed layer over it still works as
+    /// before.
+    #[test]
+    fn a_sealed_layer_cannot_be_changed_or_removed() {
+        let (mut fs, img, private) = imaged();
+        let prefix = fs.create_dir(ROOT, b"prefix", 0o755).unwrap();
+        let p = fs.create_file(prefix, b"p", 0o644).unwrap();
+        fs.write(p, 0, b"template").unwrap();
+        // The prefix replaces a name the sealed base laid.
+        fs.create_file(prefix, b"hard", 0o644).unwrap();
+        fs.freeze(prefix).unwrap();
+        fs.layer(private, img, None, true).unwrap();
+        fs.layer(private, prefix, None, false).unwrap();
+        let sub = fs.child(private, b"sub").unwrap();
+        let ro = Some(Errno::EROFS);
+        // No copy-up, so no write, truncate or chmod through a path.
+        assert_eq!(
+            (fs.resolve_for_write(ROOT, ROOT, b"/priv/a", true, None)).err(),
+            ro
+        );
+        assert_eq!(
+            (fs.resolve_for_write(ROOT, ROOT, b"/priv/sub/b", true, None)).err(),
+            ro
+        );
+        assert_eq!((fs.copy_up(private, b"a", None)).err(), ro);
+        // Not removed, renamed, or replaced by a rename.
+        assert_eq!((fs.unlink(private, b"a")).err(), ro);
+        assert_eq!((fs.unlink(private, b"link")).err(), ro);
+        assert_eq!((fs.rename(private, b"a", private, b"moved", 0)).err(), ro);
+        let mine = fs.create_file(private, b"mine", 0o644).unwrap();
+        assert_eq!((fs.rename(private, b"mine", private, b"a", 0)).err(), ro);
+        assert_eq!(
+            (fs.rename(private, b"mine", private, b"a", RENAME_EXCHANGE)).err(),
+            ro
+        );
+        // Its directories: not removed, renamed or chmodded.
+        assert_eq!((fs.rename(private, b"sub", private, b"sub2", 0)).err(), ro);
+        assert_eq!((fs.set_permissions(sub, 0o777)).err(), ro);
+        assert_eq!((fs.set_times(sub, None, None)).err(), ro);
+        let empty = fs.create_dir(ROOT, b"img2", 0o755).unwrap();
+        fs.create_dir(empty, b"tmp", 0o755).unwrap();
+        fs.freeze(empty).unwrap();
+        let other = fs.create_dir(ROOT, b"priv2", 0o755).unwrap();
+        fs.layer(other, empty, None, true).unwrap();
+        assert_eq!((fs.rmdir(other, b"tmp")).err(), ro);
+        // But names can be added to them, and those are the tree's own.
+        let tmp = fs.child(other, b"tmp").unwrap();
+        let made = fs.create_file(tmp, b"x", 0o600).unwrap();
+        fs.write(made, 0, b"scratch").unwrap();
+        fs.rename(tmp, b"x", tmp, b"y", 0).unwrap();
+        fs.unlink(tmp, b"y").unwrap();
+        fs.create_file(sub, b"new", 0o644).unwrap();
+        fs.unlink(sub, b"new").unwrap();
+        // The unsealed prefix: its file is copied up when written, and its
+        // name over the base's took the base's place.
+        let copy = fs
+            .resolve_for_write(ROOT, ROOT, b"/priv/p", true, None)
+            .unwrap();
+        assert_ne!(copy, p);
+        fs.write(copy, 0, b"mine").unwrap();
+        assert_eq!(text(&fs, p), b"template");
+        assert_ne!(fs.child(private, b"hard"), fs.child(private, b"a"));
+        fs.unlink(private, b"hard").unwrap();
+        // A file of the tree's own can go too.
+        fs.unlink(private, b"mine").unwrap();
+        let _ = mine;
+        // The image itself is as it was.
+        assert_eq!(text(&fs, fs.child(img, b"a").unwrap()), b"image a");
+        // Its manager can discard the whole tree, sealed or not, but not
+        // an image.
+        fs.discard_contents(private).unwrap();
+        assert!(fs.entries(private).unwrap().is_empty());
+        fs.rmdir(ROOT, b"priv").unwrap();
+        assert_eq!(fs.discard_contents(img).err(), ro);
+        assert_eq!(text(&fs, fs.child(img, b"a").unwrap()), b"image a");
     }
 
     #[test]

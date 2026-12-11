@@ -127,6 +127,11 @@ fn compartment(p: &ProcessRef, fd: i32, rights: Rights) -> Result<Arc<Compartmen
     }
 }
 
+/// `layer`'s flag: seal what is laid (ADR 0061).
+pub const LAYER_SEAL: u64 = 1;
+/// `layer`'s flag: instead of laying `from`, empty `into` (ADR 0061).
+pub const LAYER_DISCARD: u64 = 2;
+
 /// Dispatches native call `BASE + n`.
 pub fn dispatch(p: &ProcessRef, n: u64, a: &[u64; 6]) -> SysResult {
     let fd = |i: usize| a[i] as u32 as i32;
@@ -139,7 +144,7 @@ pub fn dispatch(p: &ProcessRef, n: u64, a: &[u64; 6]) -> SysResult {
         5 => kill(p, fd(0), a[1]),
         6 => wait(p, fd(0), a[1], a[2]),
         7 => audit_open(p, fd(0)),
-        8 => layer(p, fd(0), fd(1), fd(2)),
+        8 => layer(p, fd(0), fd(1), fd(2), a[3]),
         _ => Err(Errno::ENOSYS),
     }
 }
@@ -278,7 +283,7 @@ fn directory_node(p: &ProcessRef, fd: i32, rights: Rights) -> Result<keel_core::
     Ok(node)
 }
 
-/// `layer(factory, into, from)` (ADR 0046): makes the tree under
+/// `layer(factory, into, from, flags)` (ADR 0046, ADR 0061): makes the tree under
 /// directory `from` a read-only image for good (EBUSY if a node in it is
 /// open or mapped), then lays it over directory `into`: `into` gets its
 /// own copies of the image's directories, and names the image's other
@@ -288,10 +293,31 @@ fn directory_node(p: &ProcessRef, fd: i32, rights: Rights) -> Result<keel_core::
 /// `from`, and CREATE on `into`, which must not be part of an image
 /// (EROFS). The private directories and copies are charged to the
 /// caller's compartment.
-fn layer(p: &ProcessRef, factory_fd: i32, into: i32, from: i32) -> SysResult {
+///
+/// `flags` (ADR 0061, P4-S1):
+/// - [`LAYER_SEAL`] seals what is laid: the compartment can then neither
+///   change it (no copy-up) nor remove, rename or replace it, nor chmod
+///   the directories laid. keel-launch seals the manifest's `base`, not
+///   its `prefix`.
+/// - [`LAYER_DISCARD`], alone, does not lay `from` (which is not looked
+///   at): it empties `into`, whatever a sealed layer laid there, so the
+///   manager that laid it (keel-launch) can remove an ephemeral root after
+///   its compartment has ended. A compartment has no factory, so cannot.
+///   EROFS if `into` is part of an image. (A flag, not a call of its own,
+///   keeps the native interface under ten calls, spec section 3.)
+/// - Other bits, or both together: EINVAL.
+fn layer(p: &ProcessRef, factory_fd: i32, into: i32, from: i32, flags: u64) -> SysResult {
     factory(p, factory_fd, Rights::CREATE)?;
     let into = directory_node(p, into, Rights::CREATE)?;
+    if flags == LAYER_DISCARD {
+        crate::fs::with(|fs| fs.discard_contents(into))?;
+        return Ok(0);
+    }
     let from = directory_node(p, from, Rights::ENUMERATE)?;
+    // After the handles, so a bad handle is EBADF whatever the flags.
+    if flags & !LAYER_SEAL != 0 {
+        return Err(Errno::EINVAL);
+    }
     if into == from {
         return Err(Errno::EINVAL);
     }
@@ -306,7 +332,7 @@ fn layer(p: &ProcessRef, factory_fd: i32, into: i32, from: i32) -> SysResult {
             return Err(Errno::EINVAL);
         }
         fs.freeze(from)?;
-        fs.layer(into, from, quota.as_ref())
+        fs.layer(into, from, quota.as_ref(), flags & LAYER_SEAL != 0)
     })?;
     Ok(0)
 }

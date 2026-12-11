@@ -942,6 +942,20 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Option<Vec<u8
         )
         .into_bytes(),
     );
+    // P4-S1: Wine's base image is sealed in its compartment (ADR 0061).
+    archive.add_file(
+        WINE_SEALED_MANIFEST,
+        crate::wine::manifest(
+            "wine-sealed",
+            "/test/launchprobe",
+            &["child", "winesealed"],
+            &[],
+            "/apps/wine",
+            "/apps/wine-prefix",
+            "ephemeral",
+        )
+        .into_bytes(),
+    );
     // P4-T5: wineserver alone, in the foreground (-f), persistent (-p:
     // with no client it would never time out anyway, server/process.c
     // arms the exit timer only when the last client ends) and with its
@@ -1044,6 +1058,10 @@ pub fn busybox() -> Result<Vec<u8>> {
 
 /// The manifest that runs `wine cmd /c echo hello` (P4-T6), in the image.
 pub const WINE_HELLO_MANIFEST: &str = "apps/wine-hello.toml";
+
+/// The manifest that runs launchprobe's `winesealed` check in Wine's
+/// compartment (P4-S1), in the image.
+pub const WINE_SEALED_MANIFEST: &str = "apps/wine-sealed.toml";
 
 /// The manifest that runs `wine /test/seh.exe` (P4-T9), in the image.
 pub const WINE_SEH_MANIFEST: &str = "apps/wine-seh.toml";

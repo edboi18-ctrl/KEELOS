@@ -2666,7 +2666,7 @@ fn phase3_image_locks(t: &mut Runner) {
         let comp = f.lookup(ROOT, ROOT, b"/comp")?;
         for name in [&b"lock-a"[..], b"lock-b"] {
             let tree = f.create_dir(comp, name, 0o755)?;
-            f.layer(tree, image, None)?;
+            f.layer(tree, image, None, false)?;
         }
         Ok(())
     });
@@ -2736,7 +2736,7 @@ fn phase3_fifo_per_compartment(t: &mut Runner) {
         let comp = f.lookup(ROOT, ROOT, b"/comp")?;
         for name in [&b"fifo-a"[..], b"fifo-b"] {
             let tree = f.create_dir(comp, name, 0o755)?;
-            f.layer(tree, image, None)?;
+            f.layer(tree, image, None, false)?;
         }
         Ok(())
     });
@@ -4817,8 +4817,10 @@ fn phase3_manifest_launch(t: &mut Runner) {
 /// `/layer-test/prefix` are laid as read-only images under a private tree
 /// by keel-launch, through `keel-init --launch`:
 /// - `private.toml` runs launchprobe's `layered` mode (46): the prefix
-///   overrides the base; it writes, creates, removes, renames and chmods
-///   in its private tree;
+///   overrides the base; the base is sealed (ADR 0061), so its files and
+///   directories cannot be written, chmodded, removed, renamed or
+///   replaced (EROFS); it creates, removes, renames and chmods what is its
+///   own or the prefix's in its private tree;
 /// - `again.toml`, the same private tree, finds those changes (47);
 /// - `ephemeral.toml` gets a fresh tree, sees none of them (46), and its
 ///   tree is gone afterwards.
@@ -4900,7 +4902,12 @@ fn phase3_layered_roots(t: &mut Runner) {
                 && f.write(keep, 0, b"k") == Err(Errno::EROFS)
                 && f.is_frozen(keep)?)
         }) == Ok(true);
-    let private_kept = read(b"/var/keel/layered/etc/keep").as_deref() == Some(&b"mine"[..]);
+    // The private tree kept what the compartment made, and the sealed
+    // base's files are still the base's (ADR 0061).
+    let private_kept = read(b"/var/keel/layered/etc/keep").as_deref() == Some(&b"keep"[..])
+        && read(b"/var/keel/layered/lib/x").as_deref() == Some(&b"x"[..])
+        && read(b"/var/keel/layered/etc/new").is_some()
+        && read(b"/var/keel/layered/etc/extra2").as_deref() == Some(&b"extra"[..]);
     let ephemeral_gone = fs::with(|f| {
         let run = f.lookup(ROOT, ROOT, b"/run/keel")?;
         Ok(f.entries(run)?
@@ -5624,6 +5631,7 @@ fn phase4(t: &mut Runner) {
     phase4_wine_image(t);
     phase4_wine_prefix(t);
     phase4_wine_env(t);
+    phase4_wine_sealed(t);
     phase4_wineserver(t);
     phase4_wine_hello(t);
     phase4_wine_crt(t);
@@ -6034,6 +6042,38 @@ fn phase4_wine_env(t: &mut Runner) {
     );
     if status != Some((48, None)) || !gone {
         kprintln!("  status {status:?}, ephemeral root gone {gone}");
+    }
+}
+
+/// P4-S1 (ADR 0061): in Wine's compartment, Wine's base image is sealed.
+/// launchprobe's `winesealed` mode, through `/apps/wine-sealed.toml`
+/// (Wine's root, environment and allowlist), finds that Wine's files
+/// cannot be written, chmodded, removed, renamed or replaced, nor
+/// `/opt/wine` renamed (EROFS), while its own file in `/tmp` can be
+/// removed and the prefix written (49). Afterwards the image is as it was.
+fn phase4_wine_sealed(t: &mut Runner) {
+    use keel_linux_abi::fs;
+    let image_size = |path: &[u8]| {
+        fs::with(|f| {
+            let ino = f.lookup(keel_core::vfs::ROOT, keel_core::vfs::ROOT, path)?;
+            Ok(f.stat(ino)?.size)
+        })
+        .ok()
+    };
+    let before = image_size(b"/apps/wine/opt/wine/bin/wine");
+    let status = launch(b"/apps/wine-sealed.toml").and_then(|launcher| {
+        join(launcher.thread);
+        sched::exit_status(launcher.thread)
+    });
+    let after = image_size(b"/apps/wine/opt/wine/bin/wine");
+    let ok = status == Some((49, None)) && before.is_some() && before == after;
+    t.check(
+        "wine.sealed",
+        ok,
+        "in Wine's compartment Wine's base image cannot be written, chmodded, removed, renamed or replaced (EROFS); its own /tmp files and the prefix can; the image unchanged",
+    );
+    if !ok {
+        kprintln!("  status {status:?}, wine's size before {before:?} after {after:?}");
     }
 }
 
