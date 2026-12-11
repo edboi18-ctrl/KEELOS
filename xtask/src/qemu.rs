@@ -92,8 +92,8 @@ pub const PHASES: &[Phase] = &[
     // (P4-T3); the kernel checks it arrived intact and runs wineserver
     // (P4-T5), whose debug output (-d1) starts with this line,
     // `wine cmd /c echo hello` (P4-T6), whose output is `hello`, and
-    // hello-crt.exe (P4-T7), which prints a line per check, and the
-    // Phase 2 hello.exe under Wine (P4-T8).
+    // hello-crt.exe (P4-T7), which prints a line per check, the Phase 2
+    // hello.exe under Wine (P4-T8), and seh.exe's checks (P4-T9).
     Phase {
         number: 4,
         complete: false,
@@ -106,6 +106,12 @@ pub const PHASES: &[Phase] = &[
             "hello-crt: thread ok",
             "hello-crt: all passed",
             "Hello from a Windows executable on Keel",
+            "seh: write fault caught 1 code 0xc0000005 kind 1 address 0x10",
+            "seh: read fault caught 1 code 0xc0000005 kind 0 address 0x20",
+            "seh: finally ran 1, caught 1",
+            "seh: divide by zero caught 1 code 0xc0000094",
+            "cxx: caught 1, destructor ran 1",
+            "seh: all passed",
         ],
         expect_prefixes: &["wineserver: starting (pid="],
     },
@@ -200,6 +206,14 @@ enum BootDisk<'a> {
     /// A raw disk image file. Opened with `snapshot=on`, so it is never
     /// modified.
     Image(&'a Path),
+    /// A Linux kernel and initramfs, booted directly (`-kernel`,
+    /// `-initrd`, `-append`; OVMF loads them through fw_cfg), with no disk:
+    /// `cargo xtask perf`'s Linux guest (P4-T10).
+    Kernel {
+        kernel: &'a Path,
+        initrd: &'a Path,
+        append: &'a str,
+    },
 }
 
 /// The QEMU command line from spec section 4, "QEMU baseline invocation".
@@ -224,6 +238,7 @@ fn base_command(disk: BootDisk, options: &RunOptions, results: Option<&Path>) ->
             )
         }
         BootDisk::Image(image) => format!("format=raw,snapshot=on,file={}", image.display()),
+        BootDisk::Kernel { .. } => String::new(),
     };
 
     let mut command = Command::new(qemu);
@@ -247,7 +262,20 @@ fn base_command(disk: BootDisk, options: &RunOptions, results: Option<&Path>) ->
         "if=pflash,format=raw,readonly=on,file={}",
         ovmf.display()
     ));
-    command.arg("-drive").arg(drive);
+    match disk {
+        BootDisk::Kernel {
+            kernel,
+            initrd,
+            append,
+        } => {
+            command.arg("-kernel").arg(kernel);
+            command.arg("-initrd").arg(initrd);
+            command.args(["-append", append]);
+        }
+        _ => {
+            command.arg("-drive").arg(drive);
+        }
+    }
     command.args(["-serial", "stdio"]);
     // The second -serial is COM2 (0x2F8): result lines only the kernel can
     // write (Phase 2 audit, item 3).
@@ -713,7 +741,41 @@ fn write_test_disk(tree: &build::BootTree) -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
-fn test_boot(
+/// Boots a Linux kernel and initramfs headless with the options test
+/// boots use (`base_command`), until QEMU exits or `timeout`, and returns
+/// the serial lines (P4-T10).
+pub fn boot_linux(
+    kernel: &Path,
+    initrd: &Path,
+    append: &str,
+    options: &RunOptions,
+    timeout: Duration,
+) -> Result<Vec<String>> {
+    let capture = boot_headless(
+        BootDisk::Kernel {
+            kernel,
+            initrd,
+            append,
+        },
+        options,
+        timeout,
+        |_| false,
+    )?;
+    if capture.timed_out {
+        return Err(format!("the Linux guest timed out after {} s", timeout.as_secs()).into());
+    }
+    Ok(capture.lines)
+}
+
+/// The phase that has this number.
+pub fn phase(number: u32) -> Result<&'static Phase> {
+    PHASES
+        .iter()
+        .find(|p| p.number == number)
+        .ok_or_else(|| format!("no phase {number}").into())
+}
+
+pub fn test_boot(
     phase: &Phase,
     scenario: Option<&'static str>,
     options: &RunOptions,

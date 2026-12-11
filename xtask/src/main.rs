@@ -12,6 +12,7 @@ mod fetch;
 mod fuzzmanifest;
 mod fuzzpe;
 mod limine;
+mod perf;
 mod qemu;
 mod syscalls;
 mod tar;
@@ -61,6 +62,11 @@ Commands:
                             (default 30); fails on a parser panic
   dist  [--version V] [--allow-dirty]
                             Build release artifacts into target/dist
+  perf  [--kvm] [--accel NAME]
+                            Time `wine cmd /c echo hello` from the prefix
+                            template on Keel and on a Linux guest built from
+                            the same Wine compartment, same QEMU settings
+                            (P4-T10, docs/perf.md)
   boot-check <image> [--kvm] [--accel NAME]
                             Boot a raw disk image headless; pass when the
                             kernel finishes a normal boot
@@ -266,6 +272,11 @@ fn dispatch(mut args: Vec<String>) -> Result<()> {
             no_extra_args(&args)?;
             dist::dist(version, allow_dirty)?;
             Ok(())
+        }
+        "perf" => {
+            let options = run_options(&mut args)?;
+            no_extra_args(&args)?;
+            perf::perf(&options)
         }
         "boot-check" => {
             let options = run_options(&mut args)?;
