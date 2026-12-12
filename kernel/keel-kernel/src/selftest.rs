@@ -5644,6 +5644,175 @@ fn phase4(t: &mut Runner) {
     keel_linux_abi::observe::set(false);
     phase4_wine_observed(t);
     phase4_wine_console_record(t);
+    phase4_wine_hostile(t);
+    phase4_wine_twins(t);
+}
+
+/// The ephemeral root keel-launch made for the manifest named `name`
+/// (`/run/keel/<name>-<pid>`, ADR 0046), if there is one.
+fn launched_root(name: &[u8]) -> Option<keel_core::vfs::Ino> {
+    use keel_core::vfs::ROOT;
+    keel_linux_abi::fs::with(|f| {
+        let run = f.lookup(ROOT, ROOT, b"/run/keel")?;
+        Ok(f.entries(run)?.into_iter().find_map(|(entry, ino)| {
+            let pid = entry.strip_prefix(name)?.strip_prefix(b"-")?;
+            (!pid.is_empty() && pid.iter().all(u8::is_ascii_digit)).then_some(ino)
+        }))
+    })
+    .ok()
+    .flatten()
+}
+
+/// Waits up to `ms` for `file` to appear at the top of the root of the
+/// compartment launched from manifest `name`.
+fn wait_in_root(name: &[u8], file: &[u8], ms: u64) -> bool {
+    for _ in 0..ms / 100 {
+        let found = launched_root(name)
+            .is_some_and(|root| keel_linux_abi::fs::with(|f| f.child(root, file)).is_ok());
+        if found {
+            return true;
+        }
+        sched::sleep_ms(100);
+    }
+    false
+}
+
+/// Puts an empty `file` at the top of that compartment's root, from
+/// outside: how the tests below tell the programs in it to go on.
+fn put_in_root(name: &[u8], file: &[u8]) -> bool {
+    launched_root(name)
+        .is_some_and(|root| keel_linux_abi::fs::with(|f| f.create_file(root, file, 0o644)).is_ok())
+}
+
+/// Waits for a launcher started by [`launch`] and returns its status, or
+/// None if it did not end within `ms`.
+fn launcher_status(
+    launcher: &keel_linux_abi::process::Spawned,
+    ms: u64,
+) -> Option<(i64, Option<sched::UserFault>)> {
+    if sched::join_timeout(launcher.thread, ms) {
+        sched::exit_status(launcher.thread)
+    } else {
+        None
+    }
+}
+
+/// Ends every Wine compartment still running (after a failure), so the
+/// boot goes on.
+fn kill_wine() {
+    use keel_linux_abi::process;
+    while let Some(c) = process::compartment_where(|e| e.starts_with(b"/opt/wine/")) {
+        process::kill_every(&c, |_| true);
+        sched::sleep_ms(100);
+    }
+}
+
+/// Whether no ephemeral root of these manifests is left.
+fn roots_removed(names: &[&[u8]]) -> bool {
+    sched::sleep_ms(50);
+    names.iter().all(|name| launched_root(name).is_none())
+}
+
+/// P4-S4 (ADR 0064): the hostile Windows program. A Wine compartment runs
+/// `hostile.exe neighbour`, which makes its markers (named objects, a file,
+/// sockets) and waits; then a second runs `hostile.exe escape`: the escape
+/// suite by direct Linux system calls from PE code, Win32 process and file
+/// enumeration, and every way at the neighbour. The escape program checks
+/// each attempt fails as documented and exits 0; told to end, the
+/// neighbour checks nothing reached it and exits 0.
+fn phase4_wine_hostile(t: &mut Runner) {
+    const NEIGHBOUR: &[u8] = b"wine-neighbour";
+    const HOSTILE: &[u8] = b"wine-hostile";
+    let Some(neighbour) = launch(b"/apps/wine-neighbour.toml") else {
+        t.check(
+            "wine.hostile",
+            false,
+            "starting the neighbour's keel-launch",
+        );
+        return;
+    };
+    let ready = wait_in_root(NEIGHBOUR, b"keel-ready", 300_000);
+    let escape = if ready {
+        launch(b"/apps/wine-hostile.toml").and_then(|l| launcher_status(&l, 300_000))
+    } else {
+        None
+    };
+    // The neighbour was there all along: its launcher had not ended.
+    let neighbour_ran = !sched::join_timeout(neighbour.thread, 0);
+    let told = put_in_root(NEIGHBOUR, b"keel-exit");
+    let neighbour_status = launcher_status(&neighbour, 120_000);
+    if neighbour_status.is_none() || escape.is_none() {
+        kill_wine();
+        join(neighbour.thread);
+    }
+    let gone = roots_removed(&[NEIGHBOUR, HOSTILE]);
+    let ok = ready
+        && neighbour_ran
+        && told
+        && escape == Some((0, None))
+        && neighbour_status == Some((0, None))
+        && gone;
+    t.check(
+        "wine.hostile",
+        ok,
+        "hostile.exe from PE code: the escape suite by direct Linux system calls, Win32 process and file enumeration, and the neighbour Wine compartment's processes, files, sockets and named objects: every attempt fails as documented (exit 0), and nothing reached the neighbour (exit 0); both ephemeral roots removed",
+    );
+    if !ok {
+        kprintln!(
+            "  neighbour ready {ready}, running {neighbour_ran}, told {told}, status {neighbour_status:?}; escape status {escape:?}; roots removed {gone}"
+        );
+    }
+}
+
+/// P4-S5 (ADR 0064): two Wine compartments at once, neither able to detect
+/// the other. Each runs `hostile.exe twin a` or `b`: it makes its markers
+/// and a child process, and says it is ready; once both are, and both are
+/// still running, the test tells both to look; each looks for the other's
+/// markers and processes by every route it has, finds none, says it is
+/// done, and is told to end.
+fn phase4_wine_twins(t: &mut Runner) {
+    const A: &[u8] = b"wine-twin-a";
+    const B: &[u8] = b"wine-twin-b";
+    let (Some(a), Some(b)) = (
+        launch(b"/apps/wine-twin-a.toml"),
+        launch(b"/apps/wine-twin-b.toml"),
+    ) else {
+        kill_wine();
+        t.check("wine.twins", false, "starting the twins' keel-launch");
+        return;
+    };
+    let ready = wait_in_root(A, b"keel-ready", 400_000) && wait_in_root(B, b"keel-ready", 400_000);
+    // Both are running when they look: neither launcher has ended.
+    let together = ready && !sched::join_timeout(a.thread, 0) && !sched::join_timeout(b.thread, 0);
+    let went = together && put_in_root(A, b"keel-go") && put_in_root(B, b"keel-go");
+    let done =
+        went && wait_in_root(A, b"keel-done", 300_000) && wait_in_root(B, b"keel-done", 300_000);
+    let told = put_in_root(A, b"keel-exit") & put_in_root(B, b"keel-exit");
+    let status_a = launcher_status(&a, 120_000);
+    let status_b = launcher_status(&b, 120_000);
+    if status_a.is_none() || status_b.is_none() {
+        kill_wine();
+        join(a.thread);
+        join(b.thread);
+    }
+    let gone = roots_removed(&[A, B]);
+    let ok = together
+        && went
+        && done
+        && told
+        && status_a == Some((0, None))
+        && status_b == Some((0, None))
+        && gone;
+    t.check(
+        "wine.twins",
+        ok,
+        "two Wine compartments at once, each running hostile.exe twin with its markers and a child: neither finds the other's named objects, files, sockets, processes or PIDs by Win32 or Linux calls, while finding its own (both exit 0); both ephemeral roots removed",
+    );
+    if !ok {
+        kprintln!(
+            "  twins ready {ready}, together {together}, go {went}, done {done}, told {told}; status a {status_a:?}, b {status_b:?}; roots removed {gone}"
+        );
+    }
 }
 
 /// P4-S3 (ADR 0063): `docs/wine-console.md` marks the observed calls Keel

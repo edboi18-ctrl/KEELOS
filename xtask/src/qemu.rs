@@ -93,7 +93,8 @@ pub const PHASES: &[Phase] = &[
     // (P4-T5), whose debug output (-d1) starts with this line,
     // `wine cmd /c echo hello` (P4-T6), whose output is `hello`, and
     // hello-crt.exe (P4-T7), which prints a line per check, the Phase 2
-    // hello.exe under Wine (P4-T8), and seh.exe's checks (P4-T9).
+    // hello.exe under Wine (P4-T8), seh.exe's checks (P4-T9), and the
+    // hostile program's (P4-S4, P4-S5).
     Phase {
         number: 4,
         complete: false,
@@ -112,6 +113,11 @@ pub const PHASES: &[Phase] = &[
             "seh: divide by zero caught 1 code 0xc0000094",
             "cxx: caught 1, destructor ran 1",
             "seh: all passed",
+            // P4-S4 and P4-S5: hostile.exe writes these with a direct
+            // write(2) to the console, past Wine's console.
+            "hostile: neighbour: all checks passed",
+            "hostile: escape: all checks passed",
+            "hostile: twin: all checks passed",
         ],
         expect_prefixes: &["wineserver: starting (pid="],
     },

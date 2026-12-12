@@ -922,6 +922,12 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Option<Vec<u8
         load_fixture(root, &WINE_SEH)?,
         0o644,
     );
+    // P4-S4 and P4-S5: the hostile Windows program (fixtures/hostile).
+    archive.add_file_mode(
+        "apps/wine/test/hostile.exe",
+        load_fixture(root, &WINE_HOSTILE)?,
+        0o644,
+    );
     // P4-T7: a C program built with MinGW-w64 (fixtures/hello-crt), which
     // Wine reads as a file, so it needs no execute bit.
     archive.add_file_mode(
@@ -1032,6 +1038,26 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Option<Vec<u8
         )
         .into_bytes(),
     );
+    // P4-S4: the hostile program's escape attempts, and the neighbour they
+    // aim at; P4-S5: the two twins run at once. Each in a Wine
+    // compartment of its own, as any Windows program is run.
+    for (manifest, name, args) in WINE_HOSTILE_MANIFESTS {
+        let mut argv = vec!["/test/hostile.exe"];
+        argv.extend_from_slice(args);
+        archive.add_file(
+            manifest,
+            crate::wine::manifest(
+                name,
+                "/opt/wine/bin/wine",
+                &argv,
+                &["null"],
+                "/apps/wine",
+                "/apps/wine-prefix",
+                "ephemeral",
+            )
+            .into_bytes(),
+        );
+    }
     Ok(())
 }
 
@@ -1075,6 +1101,26 @@ const WINE_SEH: TestFixture = TestFixture {
     stdout: None,
     host_via: None,
 };
+
+/// `hostile.exe` (P4-S4, P4-S5): built by fixtures/hostile's Dockerfile
+/// with the MinGW-w64 packages the Wine build pins.
+const WINE_HOSTILE: TestFixture = TestFixture {
+    path: "apps/wine/test/hostile.exe",
+    file: "fixtures/hostile/hostile.exe",
+    hash_file: "fixtures/hostile/hostile.sha256",
+    stdout: None,
+    host_via: None,
+};
+
+/// The hostile program's manifests (P4-S4, P4-S5): the path in the image,
+/// the manifest's name (its ephemeral root is `/run/keel/<name>-<pid>`,
+/// which the kernel's tests find by name) and `hostile.exe`'s arguments.
+pub const WINE_HOSTILE_MANIFESTS: [(&str, &str, &[&str]); 4] = [
+    ("apps/wine-neighbour.toml", "wine-neighbour", &["neighbour"]),
+    ("apps/wine-hostile.toml", "wine-hostile", &["escape"]),
+    ("apps/wine-twin-a.toml", "wine-twin-a", &["twin", "a"]),
+    ("apps/wine-twin-b.toml", "wine-twin-b", &["twin", "b"]),
+];
 
 /// The manifest that runs `wine /test/hello.exe` (P4-T8), in the image.
 pub const WINE_CONSOLE_MANIFEST: &str = "apps/wine-console.toml";

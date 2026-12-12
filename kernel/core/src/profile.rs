@@ -590,6 +590,24 @@ mod tests {
         assert_eq!(theirs, ours);
     }
 
+    /// The hostile Windows program's copy (fixtures/hostile/hostile.c,
+    /// P4-S4), which it makes from PE code.
+    #[test]
+    fn hostile_exe_has_the_same_never_list() {
+        let c = include_str!("../../../fixtures/hostile/hostile.c");
+        let head = "static const int64_t NEVER[] = {";
+        let body = &c[c.find(head).unwrap() + head.len()..];
+        let body = &body[..body.find("};").unwrap()];
+        let theirs: alloc::vec::Vec<u64> = body
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let ours: alloc::vec::Vec<u64> = NEVER.iter().map(|(n, _)| *n).collect();
+        assert_eq!(theirs, ours);
+    }
+
     #[test]
     fn never_list_is_unique_and_in_range() {
         for (i, (n, name)) in NEVER.iter().enumerate() {
