@@ -25,7 +25,10 @@ runs:
   (`wine.crt`);
 - `wine hello.exe`, the Phase 2 program (`wine.console`);
 - `wine seh.exe`: access violations, `__finally`, a division by zero and
-  a C++ exception (`wine.seh`).
+  a C++ exception (`wine.seh`);
+- `wine pipes.exe`: a child Windows process read through a pipe
+  (`wine.pipes`, added 2026-12-12, ADR 0065; the observation with it was
+  the same 85 calls, operations and requests as below).
 
 The record below is from that run under the `default` profile (the
 Linux trace's calls, ADR 0041), with the `observed:` lines printed by

@@ -5641,6 +5641,7 @@ fn phase4(t: &mut Runner) {
     phase4_wine_console(t);
     phase4_peldr_retired(t);
     phase4_wine_seh(t);
+    phase4_wine_pipes(t);
     keel_linux_abi::observe::set(false);
     phase4_wine_observed(t);
     phase4_wine_console_record(t);
@@ -5838,7 +5839,7 @@ fn phase4_wine_console_record(t: &mut Runner) {
 
 /// P4-S3 (ADR 0063): what Wine's processes asked of the kernel in this
 /// phase's Wine runs (wineserver alone, `cmd /c echo hello`,
-/// `hello-crt.exe`, `hello.exe`, `seh.exe`), printed, and held to the
+/// `hello-crt.exe`, `hello.exe`, `seh.exe`, `pipes.exe`), printed, and held to the
 /// `wine-console` profile those runs had: every call, operation and ioctl
 /// request in it, and nothing refused but never-implemented calls
 /// (`docs/wine-console.md`).
@@ -5941,6 +5942,26 @@ fn phase4_wine_console(t: &mut Runner) {
         b"/apps/wine-console.toml",
         b"wine-console-",
         "wine hello.exe (the Phase 2 program) through keel-launch: every Wine process ends and keel-launch returns 0; the ephemeral root removed after",
+    );
+}
+
+/// Phase 4 acceptance: "a test that spawns a child Windows process and
+/// reads its output through a pipe" (`/apps/wine-pipes.toml`, ADR 0065).
+/// `pipes.exe` makes two anonymous pipes, starts itself as a child with
+/// them as its standard handles, writes to the child's input, and reads
+/// its output to the end: three lines, its input echoed, and a 100,000-byte
+/// block, more than a pipe holds. It checks every byte and the child's
+/// exit code (7), and exits 0; its lines are on serial, which xtask checks
+/// against what Wine on Linux prints. The run is in the observed window
+/// of P4-S3, so a call it needs outside `wine-console` fails
+/// `wine.observed`.
+fn phase4_wine_pipes(t: &mut Runner) {
+    wine_run(
+        t,
+        "wine.pipes",
+        b"/apps/wine-pipes.toml",
+        b"wine-pipes-",
+        "wine pipes.exe through keel-launch: a child Windows process started with pipes as its standard handles, its input written and its output read to the end (three lines, the input echoed, a 100,000-byte block, every byte as sent) and its exit code 7; every Wine process ends and keel-launch returns 0; the ephemeral root removed after",
     );
 }
 

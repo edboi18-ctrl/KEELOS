@@ -922,6 +922,13 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Option<Vec<u8
         load_fixture(root, &WINE_SEH)?,
         0o644,
     );
+    // Phase 4 acceptance: a child Windows process read through a pipe
+    // (fixtures/pipes).
+    archive.add_file_mode(
+        "apps/wine/test/pipes.exe",
+        load_fixture(root, &WINE_PIPES)?,
+        0o644,
+    );
     // P4-S4 and P4-S5: the hostile Windows program (fixtures/hostile).
     archive.add_file_mode(
         "apps/wine/test/hostile.exe",
@@ -1038,6 +1045,21 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Option<Vec<u8
         )
         .into_bytes(),
     );
+    // Phase 4 acceptance: pipes.exe starts itself as a child and reads its
+    // output through a pipe.
+    archive.add_file(
+        WINE_PIPES_MANIFEST,
+        crate::wine::manifest(
+            "wine-pipes",
+            "/opt/wine/bin/wine",
+            &["/test/pipes.exe"],
+            &["null"],
+            "/apps/wine",
+            "/apps/wine-prefix",
+            "ephemeral",
+        )
+        .into_bytes(),
+    );
     // P4-S4: the hostile program's escape attempts, and the neighbour they
     // aim at; P4-S5: the two twins run at once. Each in a Wine
     // compartment of its own, as any Windows program is run.
@@ -1098,6 +1120,20 @@ const WINE_SEH: TestFixture = TestFixture {
     path: "apps/wine/test/seh.exe",
     file: "fixtures/seh/seh.exe",
     hash_file: "fixtures/seh/seh.sha256",
+    stdout: None,
+    host_via: None,
+};
+
+/// The manifest that runs `wine /test/pipes.exe` (Phase 4 acceptance), in
+/// the image.
+pub const WINE_PIPES_MANIFEST: &str = "apps/wine-pipes.toml";
+
+/// `pipes.exe` (Phase 4 acceptance): built by fixtures/pipes's Dockerfile
+/// with the MinGW-w64 packages the Wine build pins.
+const WINE_PIPES: TestFixture = TestFixture {
+    path: "apps/wine/test/pipes.exe",
+    file: "fixtures/pipes/pipes.exe",
+    hash_file: "fixtures/pipes/pipes.sha256",
     stdout: None,
     host_via: None,
 };
