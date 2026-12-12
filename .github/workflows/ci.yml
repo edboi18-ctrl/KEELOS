@@ -65,3 +65,52 @@ jobs:
         run: cargo xtask dist
       - name: Boot the release disk image
         run: cargo xtask boot-check target/dist/keel-0.0.0.img --kvm
+
+  # Reproducible images (SR-30, P4-S6, ADR 0066): "Two clean builds from
+  # the same commit produce byte-identical kernel and initramfs", judged
+  # between two independent jobs (spec section 7). Each job makes one
+  # clean release build and records its boot files' SHA-256; the third
+  # job checks the two records match. Builds only, no QEMU.
+  repro:
+    name: Reproducible build (${{ matrix.build }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        build: [a, b]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - name: One clean release build, and its files' hashes
+        run: cargo xtask repro --once target/repro-${{ matrix.build }}.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: repro-${{ matrix.build }}
+          path: target/repro-${{ matrix.build }}.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  repro-compare:
+    name: Reproducible build (compare)
+    needs: repro
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: repro-a
+          path: target/repro-hashes/a
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: repro-b
+          path: target/repro-hashes/b
+      - name: The two builds are byte-identical
+        run: cargo xtask repro --compare target/repro-hashes/a/repro-a.sha256 target/repro-hashes/b/repro-b.sha256

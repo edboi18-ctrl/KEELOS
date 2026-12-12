@@ -89,6 +89,26 @@ fn target_flags(root: &Path) -> Vec<String> {
     flags
 }
 
+/// Where builds go: `target/` in the workspace, unless
+/// [`set_build_dir`] chose another (`cargo xtask repro`, P4-S6).
+static BUILD_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Sends every later build (kernel, system programs, test programs) to
+/// `dir`, each in its usual place below it.
+pub fn set_build_dir(dir: &Path) {
+    *BUILD_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_path_buf());
+}
+
+/// The directory builds go to: `target/`, or the one [`set_build_dir`]
+/// set.
+pub fn build_dir(root: &Path) -> PathBuf {
+    BUILD_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| root.join("target"))
+}
+
 /// Compiles the kernel with `features` and returns the path of the ELF
 /// file.
 pub fn build_kernel(root: &Path, features: &[&str]) -> Result<PathBuf> {
@@ -99,13 +119,14 @@ pub fn build_kernel(root: &Path, features: &[&str]) -> Result<PathBuf> {
         .current_dir(root)
         .args(["build", "--release", "--locked", "--package", "keel-kernel"])
         .args(["--target", KERNEL_TARGET])
+        .arg("--target-dir")
+        .arg(build_dir(root))
         .env("CARGO_ENCODED_RUSTFLAGS", target_flags(root).join("\x1f"));
     if !features.is_empty() {
         command.args(["--features", &features.join(",")]);
     }
     util::run(&mut command)?;
-    Ok(root
-        .join("target")
+    Ok(build_dir(root)
         .join(KERNEL_TARGET)
         .join("release")
         .join("keel-kernel"))
@@ -1211,7 +1232,7 @@ pub fn load_fixture(root: &Path, fixture: &TestFixture) -> Result<Vec<u8>> {
 /// They use their own target directory: their flags differ from the
 /// kernel's, and sharing one would rebuild both every time.
 pub fn build_user_tests(root: &Path) -> Result<Vec<PathBuf>> {
-    let target_dir = root.join("target").join("user");
+    let target_dir = build_dir(root).join("user");
     let mut flags = target_flags(root);
     // Fixed-address executables (ET_EXEC): no load bias until ASLR
     // (P1-S5). Debug info is stripped; symbols stay for backtraces.
@@ -1256,7 +1277,7 @@ pub const SYSTEM_PROGRAMS: &[(&str, &str)] = &[
 /// the same target directory and flags) and returns the path of each, in
 /// `SYSTEM_PROGRAMS` order.
 pub fn build_system_programs(root: &Path) -> Result<Vec<PathBuf>> {
-    let target_dir = root.join("target").join("user");
+    let target_dir = build_dir(root).join("user");
     let mut flags = target_flags(root);
     flags.push("-Crelocation-model=static".to_string());
     flags.push("-Cstrip=debuginfo".to_string());
@@ -1314,7 +1335,7 @@ pub const STD_PROGRAMS: &[StdProgram] = &[StdProgram {
 /// (rustc `-Clink-self-contained`, on by default for this target), so no
 /// C toolchain is needed and the build works on Windows too.
 pub fn build_std_tests(root: &Path) -> Result<Vec<PathBuf>> {
-    let target_dir = root.join("target").join("std");
+    let target_dir = build_dir(root).join("std");
     let mut flags = target_flags(root);
     flags.push("-Clinker=rust-lld".to_string());
     flags.push("-Clinker-flavor=ld.lld".to_string());
