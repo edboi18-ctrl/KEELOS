@@ -2214,6 +2214,8 @@ fn phase3(t: &mut Runner) {
     );
 
     phase3_side_by_side(t);
+    phase3_pty_kept(t);
+    phase3_cache_charged(t);
     phase3_profiles(t);
     phase3_under_load(t);
     phase3_tracing(t);
@@ -3036,6 +3038,208 @@ type Round = (
     alloc::vec::Vec<Option<(i64, Option<sched::UserFault>)>>,
     u32,
 );
+
+/// Review 3, finding 1 (`user/tests/src/bin/ptykeep.rs`): compartment A,
+/// granted /dev/ptmx, renames its pty's `/dev/pts/<n>` node to `/keep` and
+/// closes the master, so index n is free and A still holds a node that
+/// says "pty n". Compartment B then opens /dev/ptmx, gets index n, unlocks
+/// it and types a line into it. A's open of `/keep` must fail with EIO: a
+/// pty node opens only the pair that made it, as a Linux devpts inode
+/// points at its own tty. Before the fix it opened B's slave and read B's
+/// line.
+fn phase3_pty_kept(t: &mut Runner) {
+    use keel_core::compartment::Limits;
+    use keel_core::vfs::{Device, ROOT};
+    use keel_linux_abi::{compartment, fs, process};
+    const PROBE: &[u8] = b"/test/ptykeep";
+    let setup = |name: &[u8]| {
+        let made = fs::with(|f| {
+            let comp = f.lookup(ROOT, ROOT, b"/comp")?;
+            let dir = f.create_dir(comp, name, 0o755)?;
+            let dev = f.create_dir(dir, b"dev", 0o755)?;
+            f.create_device(dev, b"ptmx", Device::Ptmx)?;
+            f.create_dir(dev, b"pts", 0o755)
+        });
+        let mut root = alloc::vec::Vec::from(&b"/comp/"[..]);
+        root.extend_from_slice(name);
+        let limits = Limits {
+            processes: 4,
+            ..Limits::UNLIMITED
+        };
+        made.ok()
+            .and_then(|_| compartment::create(&root, limits).ok())
+            .map(|c| (c, root))
+    };
+    let start = |c: &alloc::sync::Arc<keel_core::compartment::Compartment>, mode: &[u8]| {
+        let file = fs::read_file(PROBE).ok()?;
+        let args: [&[u8]; 2] = [PROBE, mode];
+        let loaded = keel_linux_abi::exec::load_in(c.root(), &file, PROBE, &args, &[]).ok()?;
+        process::spawn_in(c, "ptykeep", &loaded).ok()
+    };
+    // The number a probe wrote to `<root>/<file>`, waiting up to 10 s.
+    let number = |root: &[u8], file: &[u8], thread: sched::ThreadId| {
+        let mut path = alloc::vec::Vec::from(root);
+        path.push(b'/');
+        path.extend_from_slice(file);
+        for _ in 0..1000 {
+            if let Ok(data) = fs::read_file(&path)
+                && !data.is_empty()
+            {
+                return core::str::from_utf8(&data).ok()?.parse::<u32>().ok();
+            }
+            if sched::exit_status(thread).is_some() {
+                return None;
+            }
+            sched::sleep_ms(10);
+        }
+        None
+    };
+    let place = |root: &[u8], name: &[u8]| {
+        fs::with(|f| {
+            let d = f.lookup(ROOT, ROOT, root)?;
+            f.create_file(d, name, 0o644)
+        })
+        .is_ok()
+    };
+    let (Some((a, root_a)), Some((b, root_b))) = (setup(b"ptyk-a"), setup(b"ptyk-b")) else {
+        t.check("compartment.pty_kept", false, "setting up the compartments");
+        return;
+    };
+    let keeper = start(&a, b"keep");
+    let kept = keeper
+        .as_ref()
+        .and_then(|k| number(&root_a, b"kept", k.thread));
+    let victim = kept.and_then(|_| start(&b, b"victim"));
+    let used = victim
+        .as_ref()
+        .and_then(|v| number(&root_b, b"victim", v.thread));
+    // Only meaningful if B was given the index A's node names.
+    let same = kept.is_some() && kept == used;
+    let went = same && place(&root_a, b"go");
+    let keep_status = keeper.as_ref().and_then(|k| {
+        sched::join_timeout(k.thread, 10_000)
+            .then(|| sched::exit_status(k.thread))
+            .flatten()
+    });
+    place(&root_b, b"done");
+    place(&root_a, b"stop");
+    place(&root_b, b"stop");
+    let victim_status = victim.as_ref().and_then(|v| {
+        sched::join_timeout(v.thread, 10_000)
+            .then(|| sched::exit_status(v.thread))
+            .flatten()
+    });
+    for c in [&a, &b] {
+        process::kill_every(c, |_| true);
+    }
+    let ok = same && went && keep_status == Some((0, None)) && victim_status == Some((0, None));
+    t.check(
+        "compartment.pty_kept",
+        ok,
+        "a pty node kept by renaming it away from /dev/pts outlives its pair; when another compartment's new pty gets the same index, opening the kept node is EIO, never that pty",
+    );
+    if !ok {
+        kprintln!(
+            "  kept index {kept:?}, victim's index {used:?}, keeper {keep_status:?}, victim {victim_status:?}"
+        );
+    }
+}
+
+/// Review 3, finding 2 (`user/tests/src/bin/cacheleak.rs`): a page-cache
+/// frame stays only while some address space maps that page, and so pays
+/// for it. A compartment with a 160-frame limit keeps the first page of a
+/// 2 MiB file mapped and maps, reads and unmaps pages 1 to 255; then its
+/// children read pages 256 to 511 until the limit ends each; then, at the
+/// limit itself, it has write(2) copy from 128 untouched file pages, each
+/// refused (EFAULT) while it lives on. After each step the cache holds at
+/// most the one page still mapped. Before the fix it held every page read
+/// and the page each refused fault had made, while the file stayed
+/// mapped: 255 and then 83 more frames charged to no compartment.
+fn phase3_cache_charged(t: &mut Runner) {
+    use keel_core::compartment::Limits;
+    use keel_core::vfs::ROOT;
+    use keel_linux_abi::{compartment, fs, process};
+    const PROBE: &[u8] = b"/test/cacheleak";
+    const ROOT_PATH: &[u8] = b"/comp/cache";
+    let made = fs::with(|f| {
+        let comp = f.lookup(ROOT, ROOT, b"/comp")?;
+        let dir = f.create_dir(comp, b"cache", 0o755)?;
+        let big = f.create_file(dir, b"big", 0o644)?;
+        let page = alloc::vec![0x42u8; 4096];
+        for i in 0..512u64 {
+            f.write_as(big, i * 4096, &page, None)?;
+        }
+        Ok(())
+    });
+    let limits = Limits {
+        processes: 4,
+        memory_frames: 160,
+        ..Limits::UNLIMITED
+    };
+    let Some(c) = made
+        .ok()
+        .and_then(|_| compartment::create(ROOT_PATH, limits).ok())
+    else {
+        t.check(
+            "compartment.cache_charged",
+            false,
+            "setting up the compartment",
+        );
+        return;
+    };
+    let baseline = keel_hal::vm::shared_pages();
+    let started = fs::read_file(PROBE).ok().and_then(|file| {
+        let loaded = keel_linux_abi::exec::load_in(c.root(), &file, PROBE, &[PROBE], &[]).ok()?;
+        process::spawn_in(&c, "cacheleak", &loaded).ok()
+    });
+    let wait = |name: &[u8]| {
+        let mut path = alloc::vec::Vec::from(ROOT_PATH);
+        path.push(b'/');
+        path.extend_from_slice(name);
+        (0..6000).any(|_| {
+            let found = fs::lookup(&path).is_ok();
+            if !found {
+                sched::sleep_ms(10);
+            }
+            found
+        })
+    };
+    let place = |name: &[u8]| {
+        fs::with(|f| {
+            let d = f.lookup(ROOT, ROOT, ROOT_PATH)?;
+            f.create_file(d, name, 0o644)
+        })
+        .is_ok()
+    };
+    let cached = || keel_hal::vm::shared_pages().saturating_sub(baseline);
+    let a = (started.is_some() && wait(b"a")).then(cached);
+    let b = (a.is_some() && place(b"b-go") && wait(b"b")).then(cached);
+    let c_step = (b.is_some() && place(b"c-go") && wait(b"c")).then(cached);
+    place(b"stop");
+    let status = started.as_ref().and_then(|s| {
+        sched::join_timeout(s.thread, 10_000)
+            .then(|| sched::exit_status(s.thread))
+            .flatten()
+    });
+    process::kill_every(&c, |_| true);
+    sched::sleep_ms(50);
+    let after = cached();
+    let ok = a.is_some_and(|n| n <= 1)
+        && b.is_some_and(|n| n <= 1)
+        && c_step.is_some_and(|n| n <= 1)
+        && status == Some((0, None))
+        && after == 0;
+    t.check(
+        "compartment.cache_charged",
+        ok,
+        "a cached file page stays only while an address space maps it, so a page unmapped while its file stays mapped, and a fault refused at the memory limit, leave nothing in the cache charged to no compartment",
+    );
+    if !ok {
+        kprintln!(
+            "  cached pages beyond the start: after unmapping {a:?}, after the children {b:?}, after refused copies {c_step:?}, after the end {after}; probe {status:?}"
+        );
+    }
+}
 
 fn phase3_side_by_side(t: &mut Runner) {
     use keel_core::compartment::Limits;

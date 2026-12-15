@@ -261,11 +261,18 @@ impl Drop for TtyOpen {
                 // and SIGCONT); devpts_pty_kill removes its node.
                 line.pty.lock().master_closed = true;
                 hang_up(&Ctty::Pty(Arc::downgrade(line)), false);
+                // Only its own node: a compartment may have renamed it and
+                // put something else under its name (review 3, finding 1).
                 let node = line.node.lock().take();
                 let dir = line.dir.lock().take();
-                if let (Some(_), Some(dir)) = (node, dir) {
+                if let (Some(node), Some(dir)) = (node, dir) {
                     let name = line.index.to_string();
-                    let _ = crate::fs::with(|fs| fs.unlink(dir, name.as_bytes()));
+                    let _ = crate::fs::with(|fs| {
+                        if fs.child(dir, name.as_bytes())? == node {
+                            fs.unlink(dir, name.as_bytes())?;
+                        }
+                        Ok(())
+                    });
                 }
             }
             End::Slave => {
@@ -281,24 +288,25 @@ impl Drop for TtyOpen {
     }
 }
 
-/// The terminal `device` opens with open(2) `flags`, or None if it is not
-/// one. /dev/ptmx makes a new pair (ENOSPC past [`PTY_MAX`]); a slave
-/// opens only while its master is open and it is unlocked (EIO, as
+/// The terminal `device`, opened through tmpfs node `node`, opens with
+/// open(2) `flags`, or None if it is not one. /dev/ptmx makes a new pair
+/// (ENOSPC past [`PTY_MAX`]); a slave opens only through the node its own
+/// pair made, only while its master is open and it is unlocked (EIO, as
 /// `pty_open`); /dev/tty is the caller's controlling terminal (ENXIO
 /// without one, `tty_open_current_tty`). Opening a terminal can make it
 /// the caller's controlling terminal (`tty_open_proc_set_tty`).
-pub fn open(device: Device, flags: u64) -> Result<Option<Arc<TtyOpen>>, Errno> {
+pub fn open(device: Device, node: Ino, flags: u64) -> Result<Option<Arc<TtyOpen>>, Errno> {
     let line = match device {
         Device::Console => Line::Console,
         Device::Ptmx => Line::Pty(new_pty()?, End::Master),
-        Device::Pts(n) => Line::Pty(open_slave(n)?, End::Slave),
+        Device::Pts(n) => Line::Pty(open_slave(pty_by_node(n, node)?)?, End::Slave),
         Device::Tty => {
             let ctty = caller().and_then(|p| p.lock().ctty.clone());
             match ctty {
                 Some(Ctty::Console) => Line::Console,
                 Some(Ctty::Pty(w)) => {
                     let line = w.upgrade().ok_or(Errno::ENXIO)?;
-                    Line::Pty(open_slave(line.index)?, End::Slave)
+                    Line::Pty(open_slave(line)?, End::Slave)
                 }
                 None => return Err(Errno::ENXIO),
             }
@@ -354,13 +362,28 @@ fn new_pty() -> Result<Arc<PtyLine>, Errno> {
     Ok(line)
 }
 
-fn open_slave(n: u32) -> Result<Arc<PtyLine>, Errno> {
+/// The pair whose slave `node`, a `/dev/pts/<n>` node, is. A node names
+/// its own pair, not whichever pair has index `n` now: the index is
+/// system-wide and reused, and a node can outlive its pair (renamed or
+/// linked away from `/dev/pts` before the master closed). Linux's devpts
+/// inode points at its own tty for the same reason. Review 3, finding 1.
+fn pty_by_node(n: u32, node: Ino) -> Result<Arc<PtyLine>, Errno> {
     // pts_unix98_lookup: no pair is EIO.
     let line = PTYS
         .lock()
         .get(n as usize)
         .and_then(Weak::upgrade)
         .ok_or(Errno::EIO)?;
+    // Before anything about the pair is touched: another pair's node
+    // must not even set its TTY_IO_ERROR.
+    if *line.node.lock() != Some(node) {
+        return Err(Errno::EIO);
+    }
+    Ok(line)
+}
+
+/// Opens `line`'s slave end.
+fn open_slave(line: Arc<PtyLine>) -> Result<Arc<PtyLine>, Errno> {
     {
         let mut pty = line.pty.lock();
         if pty.master_closed || pty.locked {
@@ -1512,7 +1535,7 @@ pub fn peer(open: &TtyOpen, flags: u64) -> Result<(Arc<TtyOpen>, Ino), Errno> {
         return Err(Errno::EIO);
     };
     let ino = (*line.node.lock()).ok_or(Errno::EIO)?;
-    let slave = open_slave(line.index)?;
+    let slave = open_slave(line.clone())?;
     let slave = Arc::new(TtyOpen {
         line: Line::Pty(slave, End::Slave),
     });

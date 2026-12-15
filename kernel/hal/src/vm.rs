@@ -115,6 +115,36 @@ pub fn set_object_hook(hook: ObjectHook) {
     *OBJECT_HOOK.lock() = Some(hook);
 }
 
+/// Told that an address space may have stopped mapping the pages of file
+/// `object` at file offsets `[from, to)`: unmapped, replaced, or given up
+/// by a fault (review 3, finding 2). The owner of the files frees the
+/// cached pages of that part that no address space maps any more
+/// ([`shared_write_back_range`]), so every cached page is mapped, and
+/// charged, somewhere. Called without any address-space lock held; it may
+/// take the filesystem lock.
+pub type ReleaseHook = fn(object: u64, from: u64, to: u64);
+
+static RELEASE_HOOK: IrqMutex<Option<ReleaseHook>> = IrqMutex::new(None);
+
+pub fn set_release_hook(hook: ReleaseHook) {
+    *RELEASE_HOOK.lock() = Some(hook);
+}
+
+/// Reports the file parts one operation released. Before the operation's
+/// [`report_objects`]: an unmapped file may be unpinned and freed there,
+/// after which its pages could no longer be written back.
+fn report_released(parts: alloc::vec::Vec<(u64, u64, u64)>) {
+    if parts.is_empty() {
+        return;
+    }
+    let Some(hook) = *RELEASE_HOOK.lock() else {
+        return;
+    };
+    for (object, from, to) in parts {
+        hook(object, from, to);
+    }
+}
+
 /// Reports one operation's changes, netted per file (MAP_FIXED over a
 /// mapping of the same file removes and adds it in one operation, which
 /// must not look like an unmap): the hook sees a file only if the
@@ -250,10 +280,29 @@ pub fn shared_truncate(object: u64, len: u64) {
 ///
 /// Lock order: the filesystem's (taken by `put`), then the cache's, as
 /// everywhere else.
-pub fn shared_write_back(object: u64, mut put: impl FnMut(u64, &mut WriteBackPage)) {
+pub fn shared_write_back(object: u64, put: impl FnMut(u64, &mut WriteBackPage)) {
+    shared_write_back_range(object, 0, u64::MAX, put);
+}
+
+/// As [`shared_write_back`], for the cached pages of `object` at file
+/// offsets in `[from, to)` that no address space maps (review 3, finding
+/// 2): every cached page is then mapped somewhere, and charged to each
+/// address space that maps it. Only pages held by the cache alone are
+/// handed to `put`; `take` checks again under the cache's lock.
+pub fn shared_write_back_range(
+    object: u64,
+    from: u64,
+    to: u64,
+    mut put: impl FnMut(u64, &mut WriteBackPage),
+) {
+    if from >= to {
+        return;
+    }
+    let first = from & !(PAGE - 1);
     let offsets: alloc::vec::Vec<u64> = SHARED_PAGES
         .lock()
-        .range((object, 0)..=(object, u64::MAX))
+        .range((object, first)..(object, to))
+        .filter(|(_, frame)| memory::references(**frame) == 1)
         .map(|(&(_, offset), _)| offset)
         .collect();
     #[cfg(feature = "test-hooks")]
@@ -620,7 +669,9 @@ impl AddressSpace {
             self.unmap_pages(&mut inner, from, to);
         }
         let changes = inner.layout.take_object_changes();
+        let released = inner.layout.take_released();
         drop(inner);
+        report_released(released);
         report_objects(changes);
         Ok(start)
     }
@@ -639,7 +690,9 @@ impl AddressSpace {
             self.unmap_pages(&mut inner, from, to);
         }
         let changes = inner.layout.take_object_changes();
+        let released = inner.layout.take_released();
         drop(inner);
+        report_released(released);
         report_objects(changes);
         Ok(())
     }
@@ -720,6 +773,11 @@ impl AddressSpace {
             }
         }
         self.sync_user_view();
+        // A split notes its parts released; their pages stay mapped, so
+        // nothing is freed, but the notes must not wait for a later call.
+        let released = inner.layout.take_released();
+        drop(inner);
+        report_released(released);
         Ok(())
     }
 
@@ -749,9 +807,18 @@ impl AddressSpace {
     }
 
     /// Resolves a fault at `address`; returns whether the access can now
-    /// be retried.
+    /// be retried. A cached file page the fault gave up is reported once
+    /// the lock is released (review 3, finding 2).
     fn resolve_fault(&self, address: u64, error_code: u64) -> bool {
         let mut inner = self.inner.lock();
+        let resolved = self.resolve_fault_in(&mut inner, address, error_code);
+        let released = inner.layout.take_released();
+        drop(inner);
+        report_released(released);
+        resolved
+    }
+
+    fn resolve_fault_in(&self, inner: &mut Inner, address: u64, error_code: u64) -> bool {
         let page = address & !(PAGE - 1);
         let action = vm::classify_fault(
             &inner.layout,
@@ -762,22 +829,22 @@ impl AddressSpace {
         );
         match action {
             FaultAction::Violation => false,
-            FaultAction::DemandZero(prot) => self.populate(&mut inner, page, prot, None),
+            FaultAction::DemandZero(prot) => self.populate(inner, page, prot, None),
             FaultAction::FromFile {
                 prot,
                 object,
                 offset,
-            } => self.populate(&mut inner, page, prot, Some((object, offset))),
+            } => self.populate(inner, page, prot, Some((object, offset))),
             FaultAction::Shared {
                 prot,
                 object,
                 offset,
-            } => self.map_shared(&mut inner, page, prot, object, offset),
+            } => self.map_shared(inner, page, prot, object, offset),
             FaultAction::PrivateCached {
                 prot,
                 object,
                 offset,
-            } => self.map_file_page(&mut inner, page, user_flags(prot, false), object, offset),
+            } => self.map_file_page(inner, page, user_flags(prot, false), object, offset),
             FaultAction::CopyOnWrite(prot) => {
                 let Some(old) = paging::translate(&mut DirectMapTables, self.root, page) else {
                     return false;
@@ -795,6 +862,15 @@ impl AddressSpace {
                         return false;
                     }
                     let _ = memory::release(old_frame);
+                    // The page of a private file mapping was the cache's
+                    // frame until now: it may be mapped nowhere else.
+                    if let Some(vma) = inner.layout.find(page)
+                        && let Some(b) = vma.backing
+                    {
+                        inner
+                            .layout
+                            .note_released(b.object, b.offset + (page - vma.start));
+                    }
                     copy
                 };
                 let replaced = paging::replace_small(
@@ -903,14 +979,17 @@ impl AddressSpace {
         object: u64,
         offset: u64,
     ) -> bool {
-        // Referenced for this mapping already (`shared_frame`).
-        let Some(frame) = shared_frame(object, offset) else {
-            return false;
-        };
+        // Charged first: a fault refused at the memory limit must not
+        // leave a frame in the cache that no one pays for (review 3,
+        // finding 2).
         if !inner.account.charge(1) {
-            let _ = memory::release(frame);
             return false;
         }
+        // Referenced for this mapping already (`shared_frame`).
+        let Some(frame) = shared_frame(object, offset) else {
+            inner.account.uncharge(1);
+            return false;
+        };
         let mapped = paging::map(
             &mut UserTables(DirectMapTables, &mut inner.account),
             self.root,
@@ -922,6 +1001,8 @@ impl AddressSpace {
         if mapped.is_err() {
             let _ = memory::release(frame);
             inner.account.uncharge(1);
+            // The cache's frame may now be mapped nowhere.
+            inner.layout.note_released(object, offset);
         }
         self.sync_user_view();
         matches!(mapped, Ok(()) | Err(paging::MapError::AlreadyMapped))

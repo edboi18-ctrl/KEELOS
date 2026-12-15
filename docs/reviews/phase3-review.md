@@ -618,3 +618,10 @@ fn probe_image_symlinks_stay_in_the_root() {
     }
 }
 ```
+
+## Fixes (added after the review)
+
+| # | Status | Record |
+| --- | --- | --- |
+| 1 | Fixed; reproduced first (the kept node read the other compartment's typed line) | F-0030, `compartment.pty_kept` |
+| 2 | Fixed; reproduced first (256, then 339 cached pages charged to no one) | F-0031, `compartment.cache_charged` |

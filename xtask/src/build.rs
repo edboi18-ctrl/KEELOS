@@ -482,6 +482,24 @@ pub const TEST_PROGRAMS: &[TestProgram] = &[
         stdin: b"",
         host: false,
     },
+    // Review 3, finding 1: a kept pty node and another compartment's pty.
+    TestProgram {
+        path: "test/ptykeep",
+        binary: "ptykeep",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: false,
+    },
+    // Review 3, finding 2: page-cache frames left charged to no one.
+    TestProgram {
+        path: "test/cacheleak",
+        binary: "cacheleak",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: false,
+    },
     TestProgram {
         path: "test/fifoprobe",
         binary: "fifoprobe",

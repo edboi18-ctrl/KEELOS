@@ -180,6 +180,11 @@ pub struct Layout {
     /// Files this layout started mapping (true) or stopped mapping
     /// (false) since the last [`Layout::take_object_changes`].
     object_changes: Vec<(u64, bool)>,
+    /// Parts of files whose pages this layout may have stopped mapping
+    /// since the last [`Layout::take_released`]: `(file, from, to)` in
+    /// file offsets. The owner frees the cached pages of those parts that
+    /// no address space maps any more (review 3, finding 2).
+    released: Vec<(u64, u64, u64)>,
 }
 
 impl Default for Layout {
@@ -191,6 +196,7 @@ impl Default for Layout {
             map_limit: MAX_MAP_COUNT,
             objects: BTreeMap::new(),
             object_changes: Vec::new(),
+            released: Vec::new(),
         }
     }
 }
@@ -247,6 +253,18 @@ impl Layout {
         core::mem::take(&mut self.object_changes)
     }
 
+    /// Parts of files released since the last call (`released`).
+    pub fn take_released(&mut self) -> Vec<(u64, u64, u64)> {
+        core::mem::take(&mut self.released)
+    }
+
+    /// Notes that the page at file offset `offset` of `object` may no
+    /// longer be mapped here: a fault replaced or gave up its frame.
+    pub fn note_released(&mut self, object: u64, offset: u64) {
+        self.released
+            .push((object, offset, offset.saturating_add(PAGE)));
+    }
+
     fn count_object(&mut self, vma: &Vma, up: bool) {
         let Some(b) = vma.backing else {
             return;
@@ -273,6 +291,11 @@ impl Layout {
         self.count_object(&vma, true);
         if let Some(old) = self.vmas.insert(vma.start, vma) {
             self.count_object(&old, false);
+            if let Some(b) = old.backing {
+                let length = old.end - old.start;
+                self.released
+                    .push((b.object, b.offset, b.offset.saturating_add(length)));
+            }
         }
     }
 
@@ -280,6 +303,14 @@ impl Layout {
     fn remove_vma(&mut self, start: u64) -> Option<Vma> {
         let old = self.vmas.remove(&start)?;
         self.count_object(&old, false);
+        // Its file pages may now be mapped nowhere (a split puts parts
+        // back, and their pages stay mapped: the owner frees only pages
+        // no address space maps).
+        if let Some(b) = old.backing {
+            let length = old.end - old.start;
+            self.released
+                .push((b.object, b.offset, b.offset.saturating_add(length)));
+        }
         Some(old)
     }
 
@@ -914,6 +945,42 @@ mod tests {
             shared: true,
             may_write,
         })
+    }
+
+    /// Review 3, finding 2: every file part a layout stops mapping is
+    /// reported, also while the file stays mapped, so its cached pages
+    /// that nothing maps can go.
+    #[test]
+    fn layouts_report_the_file_parts_they_release() {
+        let mut l = Layout::new();
+        l.map_backed(
+            Placement::Fixed(0x10_0000),
+            0x4000,
+            RO,
+            file(7, 0x2000, false),
+        )
+        .unwrap();
+        assert_eq!(l.take_released(), alloc::vec![]);
+        assert_eq!(l.take_object_changes(), alloc::vec![(7, true)]);
+        // Part of it unmapped: file 7 is still mapped, and that part of it
+        // (file offsets 0x3000 to 0x4000) is reported.
+        l.unmap(0x10_1000, 0x1000).unwrap();
+        assert_eq!(l.take_object_changes(), alloc::vec![]);
+        let released = l.take_released();
+        assert!(released.contains(&(7, 0x2000, 0x6000)), "{released:?}");
+        // MAP_FIXED over the rest releases it too.
+        l.map_backed(Placement::Fixed(0x10_0000), 0x1000, RO, None)
+            .unwrap();
+        assert!(l.take_released().iter().any(|&(o, _, _)| o == 7));
+        // A fault's own note.
+        l.note_released(9, 0x5000);
+        assert_eq!(l.take_released(), alloc::vec![(9, 0x5000, 0x6000)]);
+        assert_eq!(l.take_released(), alloc::vec![]);
+        // Anonymous memory releases nothing.
+        l.map_backed(Placement::Fixed(0x20_0000), 0x2000, RW, None)
+            .unwrap();
+        l.unmap(0x20_0000, 0x2000).unwrap();
+        assert_eq!(l.take_released(), alloc::vec![]);
     }
 
     #[test]

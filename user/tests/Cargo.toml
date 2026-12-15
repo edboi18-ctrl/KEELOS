@@ -242,6 +242,16 @@ test = false
 bench = false
 
 [[bin]]
+name = "ptykeep"
+test = false
+bench = false
+
+[[bin]]
+name = "cacheleak"
+test = false
+bench = false
+
+[[bin]]
 name = "profileprobe"
 test = false
 bench = false
