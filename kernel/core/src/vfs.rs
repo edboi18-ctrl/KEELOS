@@ -965,6 +965,31 @@ impl Fs {
     /// cannot be linked (EPERM, as `vfs_link`). The new name costs one
     /// slot, charged to the node's owner, as tmpfs reserves an inode for
     /// each hard link.
+    /// link(2) for a caller charged to `quota`: the new name is paid for
+    /// by the node's owner, so only a node that quota owns (or, for a
+    /// caller charged to none, a node no quota owns) may get one. Any
+    /// other is EXDEV, Linux's answer for a link to another filesystem,
+    /// as each quota's nodes are here. Without this, links to a node no
+    /// quota owns (`/dev/null`, a file the launcher placed) cost nothing,
+    /// up to the filesystem's own node limit (review 3, finding 3).
+    pub fn link_as(
+        &mut self,
+        ino: Ino,
+        dir: Ino,
+        name: &[u8],
+        quota: Option<&Arc<Quota>>,
+    ) -> Result<(), Errno> {
+        let same = match (&self.node(ino)?.owner, quota) {
+            (Some(owner), Some(quota)) => Arc::ptr_eq(owner, quota),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            return Err(Errno::EXDEV);
+        }
+        self.link(ino, dir, name)
+    }
+
     pub fn link(&mut self, ino: Ino, dir: Ino, name: &[u8]) -> Result<(), Errno> {
         let node = self.node(ino)?;
         if matches!(node.contents, Contents::Directory(_)) {
@@ -1426,9 +1451,17 @@ impl Fs {
         {
             return Err(Errno::ENOSPC);
         }
-        // Who pays: the owner, or a kernel-made file's first grower.
-        if growth > 0 && node.owner.is_none() {
-            node.owner = quota.cloned();
+        // Who pays: the owner, or a kernel-made file's first grower,
+        // which also takes on its names: unlinking them gives that quota
+        // the nodes back, so it pays for them now (review 3, finding 3).
+        if growth > 0
+            && node.owner.is_none()
+            && let Some(quota) = quota
+        {
+            if !quota.nodes.try_charge(node.links as usize) {
+                return Err(Errno::ENOSPC);
+            }
+            node.owner = Some(quota.clone());
         }
         let payer = node.owner.clone();
         if growth > 0
@@ -2532,6 +2565,78 @@ mod tests {
             bytes: crate::compartment::Budget::new(bytes),
             nodes: crate::compartment::Budget::new(nodes),
         })
+    }
+
+    /// Review 3, finding 3 (a): a link is paid for by the node's owner,
+    /// so a compartment may link only nodes its own quota owns. Links to
+    /// a node no quota owns were free, up to the filesystem's own limit.
+    #[test]
+    fn links_only_to_nodes_the_callers_quota_owns() {
+        let mut fs = Fs::new(1 << 20);
+        let _ = fs.set_node_limit(200);
+        let root = fs.create_dir(ROOT, b"c", 0o755).unwrap();
+        let dev = fs.create_dir(root, b"dev", 0o755).unwrap();
+        // What compartment_grant_device does: no owner.
+        fs.create_device(dev, b"null", Device::Null).unwrap();
+        let null = fs.lookup(root, root, b"/dev/null").unwrap();
+        let q = quota(1 << 20, 4);
+        let tmp = fs.create_dir_as(root, b"tmp", 0o755, Some(&q)).unwrap();
+        let own = fs.create_file_as(tmp, b"own", 0o644, Some(&q)).unwrap();
+        assert_eq!(q.nodes.used(), 2);
+        // Another quota's node, and one no quota owns: EXDEV.
+        assert_eq!(fs.link_as(null, tmp, b"l", Some(&q)), Err(Errno::EXDEV));
+        let other = quota(1 << 20, 4);
+        let theirs = fs
+            .create_file_as(root, b"theirs", 0o644, Some(&other))
+            .unwrap();
+        assert_eq!(fs.link_as(theirs, tmp, b"t", Some(&q)), Err(Errno::EXDEV));
+        assert_eq!(q.nodes.used(), 2);
+        // Its own node: charged, up to its quota.
+        fs.link_as(own, tmp, b"own2", Some(&q)).unwrap();
+        fs.link_as(own, tmp, b"own3", Some(&q)).unwrap();
+        assert_eq!(q.nodes.used(), 4);
+        assert_eq!(fs.link_as(own, tmp, b"own4", Some(&q)), Err(Errno::ENOSPC));
+        // A caller charged to none links nodes no quota owns.
+        fs.link_as(null, dev, b"null2", None).unwrap();
+        assert_eq!(fs.link_as(own, dev, b"own5", None), Err(Errno::EXDEV));
+        // The other tree can still create: nothing used the shared room.
+        assert!(
+            fs.create_file_as(ROOT, b"victim", 0o644, Some(&other))
+                .is_ok()
+        );
+    }
+
+    /// Review 3, finding 3 (b): a quota that takes on an unowned file by
+    /// growing it pays for the file's names then, so unlinking them gives
+    /// back only what it paid.
+    #[test]
+    fn taking_on_a_file_pays_for_its_names() {
+        let mut fs = Fs::new(1 << 20);
+        let root = fs.create_dir(ROOT, b"c", 0o755).unwrap();
+        // A file the launcher or the boot image put in the tree, with
+        // two more names the launcher gave it.
+        let f = fs.create_file(root, b"given", 0o644).unwrap();
+        fs.link(f, root, b"l0").unwrap();
+        fs.link(f, root, b"l1").unwrap();
+        let q = quota(1 << 20, 4);
+        fs.create_file_as(root, b"own", 0o644, Some(&q)).unwrap();
+        assert_eq!(q.nodes.used(), 1);
+        // Growing it: the quota takes it on, and its three names.
+        fs.write_as(f, 0, b"x", Some(&q)).unwrap();
+        assert_eq!(q.nodes.used(), 4);
+        for name in [&b"given"[..], b"l0", b"l1"] {
+            fs.unlink(root, name).unwrap();
+        }
+        // Back to what it holds: its own file.
+        assert_eq!(q.nodes.used(), 1);
+        // Without room for the names, the write that would take it on
+        // fails and it stays unowned.
+        let g = fs.create_file(root, b"given2", 0o644).unwrap();
+        for i in 0..4 {
+            fs.link(g, root, alloc::format!("m{i}").as_bytes()).unwrap();
+        }
+        assert_eq!(fs.write_as(g, 0, b"x", Some(&q)), Err(Errno::ENOSPC));
+        assert_eq!(q.nodes.used(), 1);
     }
 
     #[test]

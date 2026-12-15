@@ -215,3 +215,15 @@ These are the descriptor-level calls in the Wine traces
 - **Evidence:** `compartment.image_locks`: A fills its list to the cap,
   and B, over the same image, still takes its lock and sees none of A's.
   With one shared list, B's F_GETLK reports A's lock (exit 50).
+
+## Amended: nodes held only through a handed descriptor (F-0035, 2026-12-15)
+
+A node outside the caller's tree, which it can hold only because it was
+given a descriptor (the console as stdio, a file passed over a socket):
+- has a record-lock list of each compartment's own, as a frozen node does
+  (J2), so one compartment can neither see another's locks, block its
+  F_SETLKW nor fill its 4,096-record cap; a file two compartments share
+  this way cannot be used by them to coordinate with locks;
+- cannot have its mode or times changed through the descriptor (`fchmod`,
+  `utimensat` with an empty path or none: EPERM).
+The Phase 3 independent review, finding 6.

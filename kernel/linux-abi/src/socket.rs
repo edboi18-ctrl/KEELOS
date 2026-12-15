@@ -231,6 +231,10 @@ enum Conn {
 struct State {
     conn: Conn,
     name: Option<Name>,
+    /// The compartment whose table holds its abstract name: the one that
+    /// bound it, which need not be the one that made the socket (review
+    /// 3, finding 5).
+    name_in: u32,
     /// The socket node it is bound to, pinned while bound.
     node: Option<Ino>,
     recv: Queue,
@@ -351,6 +355,7 @@ impl Socket {
                 sndbuf: un::BUF_DEFAULT,
                 rcvbuf: un::BUF_DEFAULT,
                 peercred: None,
+                name_in: 0,
             }),
         });
         SOCKETS.lock().insert(socket.ino, Arc::downgrade(&socket));
@@ -482,11 +487,12 @@ impl Socket {
 impl Drop for Socket {
     fn drop(&mut self) {
         let me: *const Socket = self;
-        let (name, node, conn, unread, embryo) = {
+        let (name, name_in, node, conn, unread, embryo) = {
             let mut s = self.state.lock();
             s.shutdown = SHUTDOWN_MASK;
             (
                 s.name.take(),
+                s.name_in,
                 s.node.take(),
                 core::mem::replace(&mut s.conn, Conn::Unconnected),
                 !s.recv.is_empty(),
@@ -496,7 +502,7 @@ impl Drop for Socket {
         {
             let mut names = NAMES.lock();
             if let Some(Name::Abstract(a)) = &name {
-                let key = (self.compartment, self.kind, a.clone());
+                let key = (name_in, self.kind, a.clone());
                 if names
                     .abstract_names
                     .get(&key)
@@ -542,13 +548,28 @@ impl Drop for Socket {
 }
 
 /// The socket behind `fd`: EBADF if not open, ENOTSOCK if not a socket
-/// (`sockfd_lookup_light`). Socket calls need no right beyond the handle
-/// (the data calls check READ and WRITE as read and write do).
+/// (`sockfd_lookup_light`). Socket calls need no right beyond the handle,
+/// except the data calls ([`socket_with`]).
 fn socket_of(p: &ProcessRef, fd: i32) -> Result<Arc<Socket>, Errno> {
     match p.lock().handles.get(fd, Rights::NONE)? {
         Object::Socket(s) => Ok(s.clone()),
         _ => Err(Errno::ENOTSOCK),
     }
+}
+
+/// As [`socket_of`], for a call that also needs `rights` on the handle:
+/// the data calls need READ or WRITE as read(2) and write(2) on the same
+/// handle do, and without it are EBADF as they are (SR-1; ADR 0027).
+/// Checked after ENOTSOCK, so a descriptor that is not a socket gets
+/// Linux's answer whatever it was opened for. Review 3, finding 4: the
+/// data calls checked no right, so a handle restricted to reading could
+/// still send, descriptors included.
+fn socket_with(p: &ProcessRef, fd: i32, rights: Rights) -> Result<Arc<Socket>, Errno> {
+    let s = socket_of(p, fd)?;
+    if !p.lock().handles.rights(fd)?.contains(rights) {
+        return Err(Errno::EBADF);
+    }
+    Ok(s)
 }
 
 fn compartment_of(p: &ProcessRef) -> u32 {
@@ -681,7 +702,7 @@ fn addr_out(sockaddr: &[u8], addr: u64, len_at: u64) -> Result<(), Errno> {
 
 /// `unix_autobind`: an unused abstract name of five hex digits, from a
 /// random start (ENOSPC if all 2^20 are taken).
-fn autobind(s: &Arc<Socket>) -> Result<(), Errno> {
+fn autobind(s: &Arc<Socket>, compartment: u32) -> Result<(), Errno> {
     if s.state.lock().name.is_some() {
         return Ok(());
     }
@@ -694,7 +715,7 @@ fn autobind(s: &Arc<Socket>) -> Result<(), Errno> {
         let Name::Abstract(bytes) = &name else {
             continue;
         };
-        let key = (s.compartment, s.kind, bytes.clone());
+        let key = (compartment, s.kind, bytes.clone());
         if names
             .abstract_names
             .get(&key)
@@ -704,7 +725,9 @@ fn autobind(s: &Arc<Socket>) -> Result<(), Errno> {
         }
         names.abstract_names.insert(key, Arc::downgrade(s));
         drop(names);
-        s.state.lock().name = Some(name);
+        let mut st = s.state.lock();
+        st.name = Some(name);
+        st.name_in = compartment;
         return Ok(());
     }
     Err(Errno::ENOSPC)
@@ -722,7 +745,7 @@ pub fn bind(p: &ProcessRef, fd: i32, addr: u64, len: i32) -> SysResult {
     let s = socket_of(p, fd)?;
     let raw = addr_in(addr, len)?;
     match un::parse(&raw, true)? {
-        Target::Autobind => autobind(&s)?,
+        Target::Autobind => autobind(&s, compartment_of(p))?,
         Target::Name(Name::Path(path)) => bind_path(p, &s, path)?,
         Target::Name(name @ Name::Abstract(_)) => {
             let Name::Abstract(bytes) = &name else {
@@ -731,7 +754,11 @@ pub fn bind(p: &ProcessRef, fd: i32, addr: u64, len: i32) -> SysResult {
             if s.state.lock().name.is_some() {
                 return Err(Errno::EINVAL);
             }
-            let key = (s.compartment, s.kind, bytes.clone());
+            // In the binder's compartment, which `find` searches: a
+            // socket made elsewhere and handed in gets its name here, not
+            // in its maker's table (review 3, finding 5).
+            let compartment = compartment_of(p);
+            let key = (compartment, s.kind, bytes.clone());
             let mut names = NAMES.lock();
             if names
                 .abstract_names
@@ -742,7 +769,9 @@ pub fn bind(p: &ProcessRef, fd: i32, addr: u64, len: i32) -> SysResult {
             }
             names.abstract_names.insert(key, Arc::downgrade(&s));
             drop(names);
-            s.state.lock().name = Some(name);
+            let mut st = s.state.lock();
+            st.name = Some(name);
+            st.name_in = compartment;
         }
     }
     Ok(0)
@@ -887,7 +916,7 @@ pub fn connect(p: &ProcessRef, fd: i32, addr: u64, len: i32) -> SysResult {
         return Err(Errno::EINVAL);
     };
     if s.state.lock().passcred {
-        autobind(&s)?;
+        autobind(&s, compartment_of(p))?;
     }
     let nonblock = s.nonblocking();
     let sndtimeo = s.state.lock().sndtimeo;
@@ -980,7 +1009,7 @@ fn connect_dgram(p: &ProcessRef, s: &Arc<Socket>, raw: &[u8]) -> SysResult {
             return Err(Errno::EINVAL);
         };
         if s.state.lock().passcred {
-            autobind(s)?;
+            autobind(s, compartment_of(p))?;
         }
         let other = find(p, &name, s.kind)?;
         if !may_send(s, &other) {
@@ -1139,6 +1168,16 @@ pub fn shutdown(p: &ProcessRef, fd: i32, how: i32) -> SysResult {
     if !(un::SHUT_RD..=un::SHUT_RDWR).contains(&how) {
         return Err(Errno::EINVAL);
     }
+    // Shutting a direction down needs the right to use it (review 3,
+    // finding 4).
+    let needed = match how {
+        un::SHUT_RD => Rights::READ,
+        un::SHUT_WR => Rights::WRITE,
+        _ => Rights::READ | Rights::WRITE,
+    };
+    if !p.lock().handles.rights(fd)?.contains(needed) {
+        return Err(Errno::EBADF);
+    }
     let mode = (how + 1) as u8;
     {
         let mut st = s.state.lock();
@@ -1170,7 +1209,8 @@ pub struct Ancillary {
 
 /// `scm_send`: the control data parsed ([`un::parse_control`]: EINVAL);
 /// each descriptor must be open with DUPLICATE (EBADF: passing one is
-/// duplicating it, and a handle without DUPLICATE may not be, SR-1);
+/// duplicating it, and a handle without DUPLICATE may not be, SR-1), and
+/// not a launch handle (EPERM);
 /// SCM_CREDENTIALS must name a process of the sender's compartment
 /// (ESRCH, `find_get_pid`), with any uid and gid (Keel's processes are
 /// root, which may claim them: `scm_check_creds`).
@@ -1184,6 +1224,17 @@ fn ancillary(p: &ProcessRef, control: &[u8]) -> Result<Ancillary, Errno> {
                 return Err(Errno::EBADF);
             }
             let object = process.handles.get(fd, Rights::DUPLICATE)?.clone();
+            // Launch handles never travel in a message: a factory, a
+            // compartment or the audit log reaches another process only as
+            // the native calls hand it on, never by accident over a socket
+            // the launcher shares (EPERM, as spawn refuses them as stdio;
+            // review 3, finding 5).
+            if matches!(
+                object,
+                Object::Factory(_) | Object::Compartment(_) | Object::Audit(_)
+            ) {
+                return Err(Errno::EPERM);
+            }
             let rights = process.handles.rights(fd)?;
             out.fds.push(Passed {
                 object,
@@ -1466,7 +1517,7 @@ fn send_dgram(
         }
     };
     if s.state.lock().passcred {
-        autobind(s)?;
+        autobind(s, compartment_of(p))?;
     }
     let len = crate::ready::total(segs) as usize;
     let (sndbuf, sndtimeo, passcred) = {
@@ -1605,14 +1656,17 @@ fn ucred_of(read: Option<Option<un::Creds>>, me: u32) -> [u8; 12] {
 }
 
 /// recvmsg's work for either type.
-pub fn recv(s: &Arc<Socket>, segs: &[(u64, u64)], flags: u32) -> Result<Received, Errno> {
+/// `me` is the reader's compartment: a sender's PID is shown only to a
+/// reader in the sender's compartment (review 3, finding 5: it was the
+/// socket's maker's).
+pub fn recv(s: &Arc<Socket>, segs: &[(u64, u64)], flags: u32, me: u32) -> Result<Received, Errno> {
     let flags = if s.nonblocking() {
         flags | MSG_DONTWAIT
     } else {
         flags
     };
     if s.kind == SOCK_DGRAM {
-        return recv_dgram(s, segs, flags);
+        return recv_dgram(s, segs, flags, me);
     }
     if !matches!(s.state.lock().conn, Conn::Connected { .. }) {
         return Err(Errno::EINVAL);
@@ -1620,7 +1674,7 @@ pub fn recv(s: &Arc<Socket>, segs: &[(u64, u64)], flags: u32) -> Result<Received
     if flags & MSG_OOB != 0 {
         return Err(Errno::EOPNOTSUPP);
     }
-    recv_stream(s, segs, flags)
+    recv_stream(s, segs, flags, me)
 }
 
 /// `unix_stream_read_generic` into the user segments `segs`:
@@ -1633,7 +1687,12 @@ pub fn recv(s: &Arc<Socket>, segs: &[(u64, u64)], flags: u32) -> Result<Received
 ///   reading shut down (0), then EAGAIN if non-blocking, else a wait (up
 ///   to SO_RCVTIMEO; EINTR on a signal);
 /// - bytes that fault on the way out stay; a fault before any EFAULT.
-fn recv_stream(s: &Arc<Socket>, segs: &[(u64, u64)], flags: u32) -> Result<Received, Errno> {
+fn recv_stream(
+    s: &Arc<Socket>,
+    segs: &[(u64, u64)],
+    flags: u32,
+    me: u32,
+) -> Result<Received, Errno> {
     let size = crate::ready::total(segs);
     let peek = flags & MSG_PEEK != 0;
     let target = if flags & MSG_WAITALL != 0 {
@@ -1730,7 +1789,7 @@ fn recv_stream(s: &Arc<Socket>, segs: &[(u64, u64)], flags: u32) -> Result<Recei
     out.from = from.unwrap_or_default();
     out.fds = fds.unwrap_or_default();
     if passcred {
-        out.creds = Some(ucred_of(rs.creds, s.compartment));
+        out.creds = Some(ucred_of(rs.creds, me));
     }
     Ok(out)
 }
@@ -1745,7 +1804,12 @@ fn recv_stream(s: &Arc<Socket>, segs: &[(u64, u64)], flags: u32) -> Result<Recei
 /// - a fault copying it out loses it (it was taken): EFAULT;
 /// - the sender's name if it had one; descriptors; credentials with
 ///   SO_PASSCRED.
-fn recv_dgram(s: &Arc<Socket>, segs: &[(u64, u64)], flags: u32) -> Result<Received, Errno> {
+fn recv_dgram(
+    s: &Arc<Socket>,
+    segs: &[(u64, u64)],
+    flags: u32,
+    me: u32,
+) -> Result<Received, Errno> {
     if flags & MSG_OOB != 0 {
         return Err(Errno::EOPNOTSUPP);
     }
@@ -1815,7 +1879,7 @@ fn recv_dgram(s: &Arc<Socket>, segs: &[(u64, u64)], flags: u32) -> Result<Receiv
         },
         from: from_name.map_or_else(Vec::new, |n| n.sockaddr()),
         fds: fds.unwrap_or_default(),
-        creds: passcred.then(|| ucred_of(Some(creds), s.compartment)),
+        creds: passcred.then(|| ucred_of(Some(creds), me)),
         truncated: data.len() > size,
     })
 }
@@ -1854,7 +1918,7 @@ pub fn read(s: &Arc<Socket>, segs: &[(u64, u64)]) -> SysResult {
     if crate::ready::total(segs) == 0 {
         return Ok(0);
     }
-    recv(s, segs, 0).map(|r| r.n)
+    recv(s, segs, 0, s.compartment).map(|r| r.n)
 }
 
 /// write(2) and writev(2) on a socket (`sock_write_iter`): send with no
@@ -1875,7 +1939,7 @@ pub fn sendto(
     addr: u64,
     alen: i32,
 ) -> SysResult {
-    let s = socket_of(p, fd)?;
+    let s = socket_with(p, fd, Rights::WRITE)?;
     let to = if addr != 0 {
         let raw = addr_in(addr, alen)?;
         (alen != 0).then_some(raw)
@@ -1903,8 +1967,8 @@ pub fn recvfrom(
     addr: u64,
     len_at: u64,
 ) -> SysResult {
-    let s = socket_of(p, fd)?;
-    let r = recv(&s, &[(buf, len)], flags)?;
+    let s = socket_with(p, fd, Rights::READ)?;
+    let r = recv(&s, &[(buf, len)], flags, compartment_of(p))?;
     if addr != 0 {
         addr_out(&r.from, addr, len_at)?;
     }
@@ -1959,7 +2023,7 @@ const OPTMEM_MAX: u64 = 128 * 1024;
 /// length of `optmem_max` or more ENOBUFS; the control data copied in
 /// (EFAULT) and checked ([`ancillary`]); then the send.
 pub fn sendmsg(p: &ProcessRef, fd: i32, msg: u64, flags: u32) -> SysResult {
-    let s = socket_of(p, fd)?;
+    let s = socket_with(p, fd, Rights::WRITE)?;
     let m = msghdr(msg)?;
     let to = if m.namelen > 0 {
         Some(addr_in(m.name, m.namelen)?)
@@ -1996,9 +2060,9 @@ pub fn sendmsg(p: &ProcessRef, fd: i32, msg: u64, flags: u32) -> SysResult {
 ///   kept, MSG_TRUNC, MSG_CTRUNC).
 pub fn recvmsg(p: &ProcessRef, fd: i32, msg: u64, flags: u32) -> SysResult {
     const MSG_CTRUNC: u32 = 0x8;
-    let s = socket_of(p, fd)?;
+    let s = socket_with(p, fd, Rights::READ)?;
     let m = msghdr(msg)?;
-    let r = recv(&s, &m.iov, flags)?;
+    let r = recv(&s, &m.iov, flags, compartment_of(p))?;
     if m.name != 0 {
         let k = (m.namelen as usize).min(r.from.len());
         copy_to_user(m.name, &r.from[..k]).map_err(|_| Errno::EFAULT)?;

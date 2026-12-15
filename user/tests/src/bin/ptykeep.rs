@@ -13,6 +13,12 @@
 //! - Told to go, A opens `/keep`. It must fail with EIO, as for a pair
 //!   that is gone; if it opens, A reads what B's master wrote.
 //!
+//! - `ptykeep lockcons` (a compartment whose standard output is the
+//!   console, shared with the whole system): reading the console's locked
+//!   settings works, but locking them (TIOCSLCKTRMIOS) is EPERM: that
+//!   binds everyone who uses the console (review 3, finding 6). It sets
+//!   back what it read, so a kernel without the check changes nothing.
+//!
 //! Exit 0, or the number of the check that failed. Keel only.
 #![no_std]
 #![no_main]
@@ -23,6 +29,9 @@ use keel_rt::Startup;
 use keel_rt::sys::{self, AT_FDCWD, O_CREAT, O_RDONLY, O_RDWR, O_WRONLY};
 
 const EIO: i64 = -5;
+const EPERM: i64 = -1;
+const TIOCGLCKTRMIOS: u64 = 0x5456;
+const TIOCSLCKTRMIOS: u64 = 0x5457;
 const O_NOCTTY: u64 = 0o400;
 const O_NONBLOCK: u64 = 0o4000;
 const TIOCGPTN: u64 = 0x8004_5430;
@@ -187,6 +196,19 @@ fn main(startup: &Startup) -> i32 {
     match startup.args().nth(1) {
         Some(b"keep") => keep(),
         Some(b"victim") => victim(),
+        Some(b"lockcons") => {
+            let mut locked = [0u8; 64];
+            if sys::ioctl(1, TIOCGLCKTRMIOS, &mut locked) != 0 {
+                return 31;
+            }
+            match sys::ioctl(1, TIOCSLCKTRMIOS, &mut locked) {
+                EPERM => 0,
+                r => {
+                    say(b"ptykeep: a compartment locked the console's settings\n");
+                    32 + (r != 0) as i32
+                }
+            }
+        }
         _ => 90,
     }
 }

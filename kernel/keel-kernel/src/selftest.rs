@@ -2216,6 +2216,16 @@ fn phase3(t: &mut Runner) {
     phase3_side_by_side(t);
     phase3_pty_kept(t);
     phase3_cache_charged(t);
+    phase3_handed_locks(t);
+    let status = run_test_program(b"/test/sockrights", &[b"/test/sockrights"]);
+    t.check(
+        "socket.rights",
+        status == Some((0, None)),
+        "a socket handle's rights bound the socket calls as they bound read and write: sendto and sendmsg need WRITE, recvfrom and recvmsg READ, shutdown the right for each direction it shuts (EBADF without), and a descriptor that is not a socket stays ENOTSOCK",
+    );
+    if status != Some((0, None)) {
+        kprintln!("  sockrights: {status:?}");
+    }
     phase3_profiles(t);
     phase3_under_load(t);
     phase3_tracing(t);
@@ -2656,6 +2666,82 @@ fn phase3_kernel_memory(t: &mut Runner) {
 /// `lockshare fill` takes read locks on the image's `/shared` until the
 /// per-file cap refuses one; in B, over the same image, `lockshare try`
 /// must still take its lock and see none of A's through F_GETLK.
+/// Review 3, finding 6: a file outside both compartments' trees, handed to
+/// each as its standard output, has a lock list of each compartment's
+/// own. `lockshare fill stdout` in A fills the per-file cap on fd 1;
+/// `lockshare try stdout` in B then takes a lock on it (0, not ENOLCK)
+/// and F_GETLK reports none of A's. Before the fix the list was one for
+/// everyone: B's lock was ENOLCK and A's were B's to see, a channel and a
+/// way to refuse another compartment's locks.
+fn phase3_handed_locks(t: &mut Runner) {
+    use keel_core::vfs::ROOT;
+    use keel_linux_abi::{compartment, fs, process};
+    const PROGRAM: &[u8] = b"/test/lockshare";
+    let made = fs::with(|f| {
+        let given = f.create_file(ROOT, b"lock-given", 0o644)?;
+        f.write_as(given, 0, &[0u8; 64], None)?;
+        let comp = f.lookup(ROOT, ROOT, b"/comp")?;
+        for name in [&b"hlock-a"[..], b"hlock-b"] {
+            f.create_dir(comp, name, 0o755)?;
+        }
+        Ok(given)
+    });
+    let limits = keel_core::compartment::Limits {
+        processes: 4,
+        ..keel_core::compartment::Limits::UNLIMITED
+    };
+    let (Ok(given), Ok(a), Ok(b), Ok(file)) = (
+        made,
+        compartment::create(b"/comp/hlock-a", limits),
+        compartment::create(b"/comp/hlock-b", limits),
+        fs::read_file(PROGRAM),
+    ) else {
+        t.check("compartment.handed_locks", false, "setting up");
+        return;
+    };
+    let start = |c: &alloc::sync::Arc<keel_core::compartment::Compartment>, mode: &[u8]| {
+        keel_linux_abi::exec::load_in(c.root(), &file, PROGRAM, &[PROGRAM, mode, b"stdout"], &[])
+            .ok()
+            .and_then(|loaded| {
+                process::spawn_in_with(c, "lockshare", &loaded, Some((given, given))).ok()
+            })
+    };
+    let filler = start(&a, b"fill");
+    let filled = filler.is_some()
+        && (0..6000).any(|_| {
+            let found = fs::lookup(b"/comp/hlock-a/filled").is_ok();
+            if !found {
+                sched::sleep_ms(10);
+            }
+            found
+        });
+    let tried = if filled {
+        start(&b, b"try").and_then(|s| {
+            sched::join_timeout(s.thread, 10_000)
+                .then(|| sched::exit_status(s.thread))
+                .flatten()
+        })
+    } else {
+        None
+    };
+    for c in [&a, &b] {
+        process::kill_every(c, |_| true);
+    }
+    if let Some(f) = &filler {
+        join(f.thread);
+    }
+    let _ = fs::with(|f| f.unlink(ROOT, b"lock-given"));
+    let ok = filled && tried == Some((0, None));
+    t.check(
+        "compartment.handed_locks",
+        ok,
+        "a file outside both compartments, handed to each as stdout, has a lock list of each one's own: one filling its cap leaves the other able to lock it, and seeing none of the first's locks",
+    );
+    if !ok {
+        kprintln!("  handed locks: filled {filled}, try {tried:?}");
+    }
+}
+
 fn phase3_image_locks(t: &mut Runner) {
     use keel_core::vfs::ROOT;
     use keel_linux_abi::{compartment, fs, process};
@@ -3129,9 +3215,21 @@ fn phase3_pty_kept(t: &mut Runner) {
             .then(|| sched::exit_status(v.thread))
             .flatten()
     });
+    // And the console, which a compartment may hold as stdio: it reads the
+    // locked settings but may not lock them for everyone (finding 6).
+    let lockcons = start(&a, b"lockcons").and_then(|s| {
+        sched::join_timeout(s.thread, 10_000)
+            .then(|| sched::exit_status(s.thread))
+            .flatten()
+    });
     for c in [&a, &b] {
         process::kill_every(c, |_| true);
     }
+    t.check(
+        "tty.lock_settings_system_only",
+        lockcons == Some((0, None)),
+        "a compartment holding the console reads its locked settings but cannot lock them for everyone (TIOCSLCKTRMIOS EPERM)",
+    );
     let ok = same && went && keep_status == Some((0, None)) && victim_status == Some((0, None));
     t.check(
         "compartment.pty_kept",
@@ -6658,7 +6756,7 @@ fn phase3_tmpfs_quota(t: &mut Runner) {
     t.check(
         "compartment.tmpfs_quota",
         ok,
-        "file bytes and nodes are capped per compartment (ENOSPC at exactly 64 KiB and 8 nodes, in each of two compartments); a kernel-made file is charged to the compartment that grows it; truncating gives bytes back",
+        "file bytes and nodes are capped per compartment (ENOSPC at exactly 64 KiB and 8 nodes, in each of two compartments); a kernel-made file is charged to the compartment that grows it, its name included, and cannot be linked to before (EXDEV); truncating gives bytes back",
     );
     if !ok {
         kprintln!(

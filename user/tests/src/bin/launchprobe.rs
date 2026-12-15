@@ -27,6 +27,11 @@ const EINVAL: i64 = -22;
 const EBUSY: i64 = -16;
 const EROFS: i64 = -30;
 const ENOSYS: i64 = -38;
+const ECONNREFUSED: i64 = -111;
+const AF_UNIX: i32 = 1;
+const SOCK_DGRAM: u32 = 2;
+/// The abstract name a socket handed to a compartment is bound to there.
+const HANDED: &[u8] = b"\0lp-handed";
 const O_DIRECTORY: u64 = 0o200000;
 const SIGKILL: i32 = 9;
 const FACTORY: i32 = 3;
@@ -83,6 +88,22 @@ impl<const N: usize> Buf<N> {
 /// Child mode: what a process in a compartment sees.
 fn child(mode: &[u8]) -> i32 {
     match mode {
+        // Review 3, finding 5: binds the socket it was given as stdin to
+        // an abstract name, which is then its own compartment's: a socket
+        // of its own reaches it.
+        b"bindstdin" => {
+            let mut addr = [0u8; 2 + HANDED.len()];
+            addr[0] = AF_UNIX as u8;
+            addr[2..].copy_from_slice(HANDED);
+            if sys::bind(0, &addr) != 0 {
+                return 61;
+            }
+            let mine = sys::socket(AF_UNIX, SOCK_DGRAM, 0) as i32;
+            if mine < 0 || sys::connect(mine, &addr) != 0 {
+                return 62;
+            }
+            0
+        }
         // It is PID 1, has fds 1 and 2 only (0 was given as -1), no
         // factory, sees only its own tree, and cannot use the native
         // calls without a handle.
@@ -393,6 +414,70 @@ fn checks(base: &Buf<128>, me: &CStr) -> i32 {
     {
         return 7;
     }
+    // 7b. Review 3, finding 5: a socket made here and handed to the
+    //     compartment as its stdin, bound there to an abstract name, has
+    //     that name in the compartment's table, not here; and a launch
+    //     handle never travels in a message (EPERM).
+    let handed = sys::socket(AF_UNIX, SOCK_DGRAM, 0) as i32;
+    if handed < 0 {
+        return 71;
+    }
+    // A compartment of its own, so the child is PID 1 and the wait reports
+    // its status.
+    let sock_dir = path(base, b"/s");
+    let sock_root = make_root(&sock_dir, me, false);
+    let cs = if sock_root < 0 {
+        -1
+    } else {
+        sys::compartment_create(derived, sock_root as i32, &limits.bytes())
+    };
+    if cs < 0 {
+        return 71;
+    }
+    let cs = cs as i32;
+    let argv = [c"/prog", c"child", c"bindstdin"];
+    if sys::compartment_spawn(cs, c"/prog", &argv, &[], [handed, -1, 2]) != 1 {
+        return 72;
+    }
+    let Ok(usage) = sys::compartment_wait(cs, 0) else {
+        return 73;
+    };
+    sys::close(cs);
+    sys::close(sock_root as i32);
+    if usage.status != 0 {
+        return 74;
+    }
+    // The socket is still alive here, bound; its name is the child's.
+    let probe = sys::socket(AF_UNIX, SOCK_DGRAM, 0) as i32;
+    let mut addr = [0u8; 2 + HANDED.len()];
+    addr[0] = AF_UNIX as u8;
+    addr[2..].copy_from_slice(HANDED);
+    if probe < 0 || sys::connect(probe, &addr) != ECONNREFUSED {
+        return 75;
+    }
+    sys::close(probe);
+    sys::close(handed);
+    let mut pair = [-1i32; 2];
+    if sys::socketpair(AF_UNIX, SOCK_DGRAM, 0, &mut pair) != 0 {
+        return 76;
+    }
+    // cmsghdr: cmsg_len 20 (CMSG_LEN of one int), SOL_SOCKET, SCM_RIGHTS,
+    // then the descriptor; padded to 24.
+    let mut control = [0u8; 24];
+    control[..8].copy_from_slice(&20u64.to_le_bytes());
+    control[8..12].copy_from_slice(&1i32.to_le_bytes());
+    control[12..16].copy_from_slice(&1i32.to_le_bytes());
+    control[16..20].copy_from_slice(&FACTORY.to_le_bytes());
+    if sys::sendmsg_full(pair[0], None, &[b"x"], Some(&control), 0) != EPERM {
+        return 77;
+    }
+    // An ordinary descriptor still travels.
+    control[16..20].copy_from_slice(&pair[1].to_le_bytes());
+    if sys::sendmsg_full(pair[0], None, &[b"x"], Some(&control), 0) != 1 {
+        return 78;
+    }
+    sys::close(pair[0]);
+    sys::close(pair[1]);
     // 8. kill: a sleeping PID 1 killed with SIGKILL; WNOHANG while it runs
     //    shows it; a handle with STAT only can look but not spawn or wait.
     let root2_dir = path(base, b"/b");
@@ -842,7 +927,12 @@ fn main(startup: &Startup) -> i32 {
         return 100;
     }
     let result = checks(&base, c"/test/launchprobe");
-    for (dir, dev) in [(&b"/a"[..], true), (b"/b", false), (b"/c", false)] {
+    for (dir, dev) in [
+        (&b"/a"[..], true),
+        (b"/b", false),
+        (b"/c", false),
+        (b"/s", false),
+    ] {
         let d = path(&base, dir);
         sys::unlink(path(&d, b"/prog").c());
         if dev {
@@ -854,7 +944,7 @@ fn main(startup: &Startup) -> i32 {
     }
     sys::rmdir(base.c());
     if result == 0 {
-        sys::write(1, b"launchprobe: 13 checks passed\n");
+        sys::write(1, b"launchprobe: 14 checks passed\n");
     }
     result
 }

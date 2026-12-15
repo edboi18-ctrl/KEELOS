@@ -1438,7 +1438,15 @@ pub fn ioctl(open: &TtyOpen, request: u32, arg: u64) -> SysResult {
             copy_to_user(arg, &open.run(true, |t, _, _| t.locked.to_bytes())).map_err(fault)?
         }
         TIOCSLCKTRMIOS => {
-            // CAP_CHECKPOINT_RESTORE, which every Keel process has.
+            // Linux asks for CAP_SYS_ADMIN (CAP_CHECKPOINT_RESTORE since
+            // 5.9): locking a terminal's settings binds everyone who uses
+            // it. Here only the system compartment has that authority; a
+            // compartment holding a shared terminal (the console as
+            // stdio) may not lock it for others (EPERM; review 3, finding
+            // 6).
+            if caller().is_some_and(|p| p.lock().member.compartment().id() != 0) {
+                return Err(Errno::EPERM);
+            }
             let mut b = [0u8; core_tty::TERMIOS_SIZE];
             copy_from_user(&mut b, arg).map_err(fault)?;
             open.run(true, |t, _, _| t.locked = t.locked.with_bytes(&b));

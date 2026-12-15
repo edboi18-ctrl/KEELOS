@@ -229,3 +229,11 @@ review, finding 1). Now a slave opens only through the node its own pair
 made (EIO otherwise), as a Linux devpts inode points at its own tty, and
 the master's close removes the name only if it still names that node.
 `compartment.pty_kept` covers it; `docs/SECURITY-FINDINGS.md`, F-0030.
+
+## Amended: locking a terminal's settings is the system's (F-0035, 2026-12-15)
+
+TIOCSLCKTRMIOS needs the system compartment (EPERM otherwise), Keel's
+counterpart of Linux's CAP_SYS_ADMIN: a compartment holding a shared
+terminal, such as the console as stdio, cannot lock its settings for
+everyone. Changing them (TCSETS and the rest) stays allowed to any
+holder, as on Linux. The Phase 3 independent review, finding 6.
