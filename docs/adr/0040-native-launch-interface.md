@@ -253,3 +253,13 @@ spec section 3, "Parser fuzzing on the host").
   keel-launch. A process cannot read another's rights, and keel-launch
   itself never copies or hands on its factory (spawn refuses one as
   stdio). It is checked by reading `launch` in keel-init.
+
+## Amended: an ephemeral root is removed by descriptor, once its compartment has ended (F-0036, 2026-12-15)
+
+keel-launch removes an ephemeral root only once its compartment is seen
+to have ended: a failed wait kills it and waits again, and otherwise the
+tree is kept. No name inside the tree is resolved from the system's
+root, where a directory swapped for a symbolic link to an absolute path
+would have made it delete outside the tree: the root is opened once with
+O_NOFOLLOW and the kernel empties it through that descriptor (`discard`,
+ADR 0061). The Phase 3 independent review, finding 7.

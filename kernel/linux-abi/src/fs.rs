@@ -162,27 +162,54 @@ fn node_freed(ino: Ino) {
 /// outlives its last name and descriptor, as Linux's `vm_file` reference
 /// keeps it.
 ///
-/// When the last address space stops mapping a file, its cached shared
-/// pages are written back into it and freed (`shared_write_back`, Phase 3
-/// audit 2, G7), before the file is unpinned (which may free it).
+/// When an address space stops mapping a file, the file's cached pages
+/// that no address space maps any more are written back into it and freed
+/// (`write_back`), before the file is unpinned (which may free it). Phase
+/// 3 audit 2, G7, did this only when the last address space anywhere
+/// stopped; until then pages another space had stopped mapping stayed
+/// cached, charged to no compartment (review 3, finding 2).
 pub fn object_mapped(object: u64, mapped: bool) {
-    let last = {
+    {
         let mut counts = MAPPED.lock();
         let n = counts.entry(object).or_insert(0);
         if mapped {
             *n += 1;
-            false
         } else {
             *n = n.saturating_sub(1);
-            let last = *n == 0;
-            if last {
+            if *n == 0 {
                 counts.remove(&object);
             }
-            last
         }
-    };
-    if last && let Ok(ino) = keel_core::vfs::Ino::try_from(object) {
-        keel_hal::vm::shared_write_back(object, |offset, page| {
+    }
+    if !mapped {
+        write_back(object, 0, u64::MAX);
+    }
+    let _ = with(|fs| {
+        if mapped {
+            fs.pin(object);
+        } else {
+            fs.unpin(object);
+        }
+        Ok(())
+    });
+}
+
+/// The VM's release hook (review 3, finding 2): an address space may have
+/// stopped mapping `object`'s pages in `[from, to)` while still mapping
+/// the file. Those pages no address space maps leave the cache.
+pub fn object_released(object: u64, from: u64, to: u64) {
+    write_back(object, from, to);
+}
+
+/// Writes the cached pages of `object` at file offsets `[from, to)` that
+/// no address space maps back into the file, and frees them
+/// (`shared_write_back_range`). Pages still mapped stay: each address
+/// space that maps one is charged for it.
+fn write_back(object: u64, from: u64, to: u64) {
+    // The VM names a file by its inode number.
+    let ino: keel_core::vfs::Ino = object;
+    {
+        keel_hal::vm::shared_write_back_range(object, from, to, |offset, page| {
             // Under the filesystem's lock: the page leaves the cache and
             // its bytes reach the file in one step (Phase 3 audit 3, H1),
             // or it goes back into the cache if they cannot (audit 4, J1).
@@ -212,14 +239,6 @@ pub fn object_mapped(object: u64, mapped: bool) {
             });
         });
     }
-    let _ = with(|fs| {
-        if mapped {
-            fs.pin(object);
-        } else {
-            fs.unpin(object);
-        }
-        Ok(())
-    });
 }
 
 /// How many address spaces map each file (by `Backing::object`).

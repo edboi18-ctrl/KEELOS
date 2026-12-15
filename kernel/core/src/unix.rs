@@ -30,6 +30,7 @@ pub const MSG_NOSIGNAL: u32 = 0x4000;
 pub const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
 
 pub const SHUT_RD: i32 = 0;
+pub const SHUT_WR: i32 = 1;
 pub const SHUT_RDWR: i32 = 2;
 /// `sk_shutdown` bits (`include/net/sock.h`): SHUT_RD + 1 and SHUT_WR + 1.
 pub const RCV_SHUTDOWN: u8 = 1;

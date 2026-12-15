@@ -131,3 +131,13 @@ the image (Wine's alone is about 279 MB).
 
 - **tmpfs data is not in the memory limit.** A compartment's files are
   bounded by its quota, not its memory limit (ADR 0048).
+
+## Amended: links and taken-on files are paid for (F-0032, 2026-12-15)
+
+A name is paid for by its node's owner. A hard link now needs the
+caller's quota to own the node (EXDEV otherwise, as for a link to
+another filesystem), so links to a node no quota owns no longer cost
+nothing; and a quota that takes on an unowned file by growing it pays
+for the file's names then (ENOSPC without room), so unlinking them gives
+back only what it paid. The Phase 3 independent review, finding 3;
+`docs/SECURITY-FINDINGS.md`, F-0032.

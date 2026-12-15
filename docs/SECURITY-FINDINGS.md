@@ -23,7 +23,204 @@ F-0022 are the second Phase 3 audit's findings G1, G4, G2, G3, G6 and G7
 (`docs/PHASE3-AUDIT-2.md`). F-0023 to F-0025 are the third Phase 3
 audit's H1, H2 and H3 (`docs/PHASE3-AUDIT-3.md`), and F-0026 to F-0028
 the fourth's J1, J2 and J3 (`docs/PHASE3-AUDIT-4.md`).
-F-0029 was found on 2026-12-05 by the nightly fuzzing run.
+F-0029 was found on 2026-12-05 by the nightly fuzzing run. F-0030 to
+F-0036 are the Phase 3 independent review's findings 1 to 7
+(`docs/reviews/phase3-review.md`): F-0030 and F-0031 reproduced on Keel
+before they were fixed, F-0032 to F-0035 by undoing their fixes, and
+F-0036 (a race) not reproduced.
+
+### F-0036: keel-launch removed an ephemeral root by path, also while it could still change
+
+Found 2026-12-15 by the Phase 3 independent review (finding 7, by reading
+only; the least certain of its findings). Not reproduced: it needs
+`compartment_wait` to fail with the compartment alive, and a directory
+swapped for a symbolic link in the window between a listing and an open.
+
+Cause. `remove_tree` reopened each subdirectory by its full path from
+the system's root, without O_NOFOLLOW; keel-launch runs in the system
+compartment, where a symbolic link to an absolute path resolves against
+the system's root. And it ran also when the wait had failed, with the
+compartment not killed.
+
+Fix: no name inside the tree is resolved from the system's root. The
+root is opened once with O_NOFOLLOW (a swapped link is ELOOP) and the
+kernel empties it through that descriptor (`discard`, ADR 0061, from
+P4-S1; the fix first landed as a walk by descriptor, each directory
+opened relative to its parent with O_NOFOLLOW, and the discard replaced
+the walk when the two met). And the tree is removed only once the
+compartment is seen to have ended: a failed wait kills it and waits
+again, and if it still cannot be seen to have ended, the tree stays.
+
+Regression tests: none for the race itself, which no test can time.
+Every launch's removal runs through this path (`exec.launch`,
+`launch.manifest`, phase 4's Wine runs, each checking that its ephemeral
+root is gone).
+
+### F-0035: shared nodes changed or locked through a handed descriptor
+
+Found 2026-12-15 by the Phase 3 independent review (finding 6, by reading
+only): `fchmod`, and `utimensat` through a descriptor, changed nodes
+outside the caller's tree; a node outside it, held only through a handed
+descriptor (the console as stdio, a file passed over a socket), had one
+lock list for everyone; and any compartment holding a terminal could lock
+its settings (TIOCSLCKTRMIOS).
+
+Reproduced on 2026-12-15 by undoing each part of the fix (the old code
+paths): `compartment.handed_locks` failed with B seeing A's write lock on
+the shared file (exit 50); escfs's `fchmod` of the outside secret
+succeeded (check 61); a compartment locked the console's settings
+(`tty.lock_settings_system_only`).
+
+Fix:
+- `fchmod`, and `utimensat` or any other change through a descriptor
+  with an empty path, are EPERM on a node outside the caller's tree, as
+  Linux answers a caller that does not own the file.
+- Such a node's record locks go on a list of each compartment's own, as
+  a frozen node's do (J2, F-0027).
+- TIOCSLCKTRMIOS needs the system compartment, Keel's counterpart of
+  Linux's CAP_SYS_ADMIN check. Changing a shared terminal's settings
+  (TCSETS) stays allowed, as on Linux for any process holding a tty.
+
+Regression tests: `compartment.handed_locks` (two compartments handed
+one system file as stdout: one filling its lock cap leaves the other
+able to lock it and seeing none of its locks); escfs checks 61 to 63
+(fchmod and futimens of its stdin, the outside secret, EPERM);
+`tty.lock_settings_system_only`.
+
+### F-0034: a socket kept its maker's compartment; SCM_RIGHTS carried launch handles
+
+Found 2026-12-15 by the Phase 3 independent review (finding 5, by reading
+only): a socket handed to a compartment bound its abstract names in its
+maker's table, and its received credentials were judged against its
+maker's compartment; and a factory, compartment or audit handle could be
+sent over a socket, though `spawn` refuses them as stdio.
+
+Reproduced on 2026-12-15 by undoing each part of the fix: a socket made
+by the system and bound to an abstract name in a compartment was put in
+the system's table, so the compartment's own socket could not reach it
+(launchprobe 74); a factory handle travelled over a socket pair
+(launchprobe 77).
+
+Fix: an abstract name goes in the binding process's compartment's table
+(the socket records which, to remove it there), a received sender's PID
+is shown only to a reader in the sender's compartment, and SCM_RIGHTS
+refuses launch handles (EPERM, as `spawn` does).
+
+Regression tests: `exec.launch` (launchprobe step 7b: a socket made by
+the system, handed to a compartment as stdin and bound there, cannot be
+reached by its name from the system, while the compartment's own socket
+reaches it; sending the factory over a socket pair is EPERM, an ordinary
+descriptor still travels).
+
+### F-0033: socket data calls did not check the handle's rights
+
+Found 2026-12-15 by the Phase 3 independent review (finding 4, by reading
+only): a handle restricted to reading could still send (descriptors
+included), one restricted to writing could still receive, and one with
+neither could shut the socket down. ADR 0027 states the rule; the code
+looked the socket up with no right.
+
+Reproduced on 2026-12-15 by undoing the fix: `sendto` through a handle
+restricted to reading succeeded (`socket.rights`, check 10).
+
+Fix: sendto and sendmsg need WRITE, recvfrom and recvmsg READ, and
+shutdown the right for each direction it shuts, EBADF without, as read
+and write already did; checked after ENOTSOCK, so a descriptor that is
+not a socket still gets Linux's answer.
+
+Regression test: `socket.rights` (`user/tests/src/bin/sockrights.rs`).
+
+### F-0032: the tmpfs node quota could be passed
+
+Found 2026-12-15 by the Phase 3 independent review (finding 3, with host
+probes): links to a node no quota owns cost nothing (195 links to a
+device node with a quota of 4, until another quota's creates failed with
+ENOSPC), and a quota that took on an unowned file by growing it got
+back, on unlinking its names, nodes it had never paid for.
+
+Cause. A name is charged to its node's owner. `link` charged nobody for
+an unowned node, and the first growth of an unowned file made the
+grower's quota its owner without charging it for the names it already
+had.
+
+Fix: a hard link needs the caller's quota to own the node (`link_as`;
+EXDEV otherwise, Linux's answer for a link to another filesystem, as each
+quota's nodes are here); and a quota taking on a file pays for its names
+then (ENOSPC if it has no room for them, and the file stays unowned).
+
+Regression tests: host tests `links_only_to_nodes_the_callers_quota_owns`
+and `taking_on_a_file_pays_for_its_names` (the review's two probes, now
+expecting the fix; each part of the fix undone fails its test);
+`compartment.tmpfs_quota` (a link to the kernel's unowned `/given` is
+EXDEV; growing `/given` takes on its name, so 7 new files fit in 8
+nodes). Undone, `linkat` to `/given` succeeds (tmpquota check 8) and
+taking it on is free (8 new files fit, check 5).
+
+### F-0031: page-cache frames outlived the mappings that paid for them
+
+Found 2026-12-15 by the Phase 3 independent review
+(`docs/reviews/phase3-review.md`, finding 2, by reading only), and
+reproduced on 2026-12-15 by `compartment.cache_charged` before the fix:
+a compartment with a 160-frame memory limit kept one page of a 2 MiB
+file mapped and mapped, read and unmapped pages 1 to 255; the cache then
+held 256 pages, 255 of them mapped by no one. Its children then read
+pages 256 to 511 until the limit ended each; the cache held 339.
+
+Cause. A cached file page left the cache only when no address space
+anywhere mapped any part of its file (G7's write-back, F-0022). Each
+mapping is charged for the pages it maps, and uncharged when it unmaps
+them, so a page unmapped while the file stayed mapped (by the same
+process, or by another compartment, as every Wine compartment maps the
+same image) stayed in the cache charged to no one. And a fault at the
+memory limit made the cached frame before the charge was refused, and
+left it there. PR #24 widened this: every read fault on a private file
+mapping uses the cache (`PrivateCached`).
+
+Fix: every cached page is mapped somewhere, and so charged.
+- A fault charges the address space before it makes the cached frame
+  (`AddressSpace::map_file_page`).
+- `Layout` notes each file part whose mapping goes (`take_released`):
+  unmapped, replaced by MAP_FIXED, or split; a copy-on-write fault notes
+  the page whose cached frame it gave up. The VM reports them outside
+  the address-space lock (`set_release_hook`), and the file's cached
+  pages in that part that no address space maps are written back and
+  freed (`shared_write_back_range`, only pages the cache alone holds).
+- When an address space stops mapping a file (teardown included), the
+  same is done for the whole file, not only when the last mapping
+  anywhere goes (`fs::object_mapped`).
+
+Regression tests: `compartment.cache_charged` (at most the one page
+still mapped stays cached at each step, and none after the end); the
+host test `layouts_report_the_file_parts_they_release`. Each part of the
+fix undone fails the boot test: making the frame before the charge leaves 129 pages cached after 128
+refused copies; a release hook that does nothing leaves 256 after the
+unmaps; write-back only when the last mapping anywhere goes leaves 84
+after the children.
+
+### F-0030: a kept pty node opened whichever pty later had its index
+
+Found 2026-12-15 by the Phase 3 independent review
+(`docs/reviews/phase3-review.md`, finding 1, the terminal half by
+reading), and reproduced on 2026-12-15 by `compartment.pty_kept` before
+the fix: compartment A renamed its pty's `/dev/pts/0` to `/keep` and
+closed the master; compartment B's next `/dev/ptmx` was given index 0,
+unlocked it and typed `secret`; A opened `/keep` and read B's line.
+
+Cause. A `/dev/pts/<n>` node was only a number: `open_slave` looked the
+pair up by index in the system-wide table, which reuses the lowest free
+index. The master's close removed the node by name, ignoring a failure,
+so a node renamed or linked away from `/dev/pts` outlived its pair.
+
+Fix: a pty node opens only the pair that made it, as a Linux devpts
+inode points at its own tty. `tty::open` is given the inode being
+opened, and a slave opens only if it is its pair's own node (EIO
+otherwise, before anything about the pair is touched, so another pair's
+node cannot even set its TTY_IO_ERROR). A kept node from a dead pair is
+still allocated, so its inode is never a later pair's. The master's close
+removes the name only if it still names the pair's own node.
+
+Regression test: `compartment.pty_kept`. On the kernel before the fix
+it fails as above (the keeper reads B's line, exit 10).
 
 ### F-0029: the HPET clock could jump 42.9 s ahead and then back
 

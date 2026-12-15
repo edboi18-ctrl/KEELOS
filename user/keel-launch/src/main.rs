@@ -124,6 +124,10 @@ impl PathBuf {
 }
 
 const EEXIST: i64 = -17;
+/// O_NOFOLLOW (Linux x86-64): a last component that is a symbolic link
+/// is ELOOP, never followed.
+const O_NOFOLLOW: u64 = 0o400000;
+const SIGKILL: i32 = 9;
 const AT_REMOVEDIR: u32 = 0x200;
 /// Where a compartment's private tree is kept (ADR 0046): one that keeps
 /// its changes under /var/keel, a fresh one for each launch under
@@ -142,8 +146,14 @@ fn ensure_dir(path: &CStr) -> Result<(), i64> {
 /// Removes the tree at `path` (an ephemeral root, after its compartment
 /// has ended, or one left over): the kernel empties it, sealed base
 /// included (`discard`, ADR 0061), and then the directory goes.
+///
+/// No name inside the tree is resolved from the system's root: the kernel
+/// empties it through the one descriptor, and that is opened with
+/// O_NOFOLLOW, so a root swapped for a symbolic link is refused (ELOOP)
+/// rather than followed (review 3, finding 7). `launch` removes the tree
+/// only once the compartment has no processes left.
 fn remove_tree(path: &mut PathBuf) -> Result<(), i64> {
-    let dir = sys::open(path.c(), sys::O_RDONLY | O_DIRECTORY, 0);
+    let dir = sys::open(path.c(), sys::O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
     if dir < 0 {
         return Err(dir);
     }
@@ -375,25 +385,39 @@ fn launch(m: &Manifest, stdio: [i32; 3], err: i32) -> i32 {
     if pid < 0 {
         return refused(err, b"starting the program", pid);
     }
-    let status = match sys::compartment_wait(c, 0) {
+    let (status, ended) = match sys::compartment_wait(c, 0) {
         Ok(usage) if usage.status >= 0 => {
             let raw = usage.status;
-            if raw & 0x7f == 0 {
+            let status = if raw & 0x7f == 0 {
                 (raw >> 8) & 0xff
             } else {
                 128 + (raw & 0x7f)
-            }
+            };
+            (status, usage.processes == 0)
         }
-        Ok(_) => 2,
-        Err(e) => refused(err, b"waiting", e),
+        Ok(usage) => (2, usage.processes == 0),
+        Err(e) => (refused(err, b"waiting", e), false),
+    };
+    // The tree is removed only once nothing in the compartment can still
+    // change it (review 3, finding 7): a failed wait ends the compartment
+    // first, and if it cannot be seen to have ended, the tree stays.
+    let ended = ended || {
+        sys::compartment_kill(c, SIGKILL);
+        (0..8).any(|_| matches!(sys::compartment_wait(c, 0), Ok(u) if u.processes == 0))
     };
     sys::close(c);
     // "ephemeral discards on exit".
     if m.writable == keel_manifest::Writable::Ephemeral
         && let Some(mut path) = layered
-        && let Err(e) = remove_tree(&mut path)
     {
-        refused(err, b"removing the ephemeral root", e);
+        if !ended {
+            say_to(
+                err,
+                &[b"the compartment did not end; its ephemeral root is kept\n"],
+            );
+        } else if let Err(e) = remove_tree(&mut path) {
+            refused(err, b"removing the ephemeral root", e);
+        }
     }
     status
 }

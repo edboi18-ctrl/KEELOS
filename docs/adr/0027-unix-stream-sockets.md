@@ -301,3 +301,14 @@ sockets. Neither is P3-T11's.
   as on Linux, except for the descriptor passing part 2 adds.
 - Bound path names are tmpfs nodes like any other: unlink removes them,
   and quotas charge them.
+
+## Amended: the data calls check the rights; names go where they are bound (2026-12-15)
+
+- sendto and sendmsg need WRITE on the handle, recvfrom and recvmsg READ,
+  and shutdown the right for each direction it shuts (EBADF without), as
+  this ADR always said and read and write always did; a descriptor that
+  is not a socket stays ENOTSOCK first (F-0033).
+- An abstract name is bound in the binding process's compartment's
+  table, which is where `find` looks; a socket made elsewhere and handed
+  in no longer binds in its maker's table (F-0034).
+The Phase 3 independent review, findings 4 and 5.
