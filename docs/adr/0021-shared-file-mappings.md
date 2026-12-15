@@ -179,6 +179,22 @@ memory.
 - Every `read` and `write` of a regular file now also looks up the
   shared page cache: one lock and a range lookup.
 
+## Amended: a cached page lives only while it is mapped (F-0031, 2026-12-15)
+
+The Phase 3 independent review (finding 2) found cached pages left
+charged to no one: a page stayed in the cache while any address space
+mapped any part of its file, and a fault refused at the memory limit had
+already made its frame. Now every cached page is mapped somewhere, and
+each address space that maps it is charged for it:
+- a fault charges before it makes the cached frame;
+- whenever a mapping of part of a file goes (munmap, MAP_FIXED, a split,
+  teardown, or a copy-on-write fault giving up the cached frame), that
+  part's cached pages that no address space maps are written back and
+  freed (`shared_write_back_range`, through the VM's release hook), as
+  the whole file's were only once its last mapping went.
+`compartment.cache_charged` covers each route; `docs/SECURITY-FINDINGS.md`,
+F-0031.
+
 ## Amended: private pages share the cached frame (2026-12-07)
 
 Decision 2's private-page point changes with ADR 0056: a private

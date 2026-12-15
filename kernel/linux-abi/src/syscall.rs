@@ -92,6 +92,7 @@ pub fn init() {
     keel_hal::syscall::set_handler(handle);
     keel_hal::vm::set_file_reader(read_mapped_page);
     keel_hal::vm::set_object_hook(crate::fs::object_mapped);
+    keel_hal::vm::set_release_hook(crate::fs::object_released);
     sched::set_exit_hook(process::on_thread_exit);
     crate::signal::init();
 }
@@ -1549,7 +1550,7 @@ fn openat(p: &Arc<IrqMutex<Process>>, dirfd: i32, path: u64, flags: u64, mode: u
     // A terminal: its end (a new pty pair for /dev/ptmx). On failure the
     // description is dropped, which unpins the node.
     if let Kind::Device(device) = kind {
-        open.tty = crate::tty::open(device, flags)?;
+        open.tty = crate::tty::open(device, node, flags)?;
     }
     let handle = Handle {
         object: Object::File(Arc::new(IrqMutex::new(open))),

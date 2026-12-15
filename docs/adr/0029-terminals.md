@@ -218,3 +218,14 @@ the signals ISIG raises are part 2 (ADR 0030).
 - Wine and other programs can use ptys and the termios calls as on Linux.
 - What the console shows stays text: no escape sequences reach the
   screen or COM1 from a program.
+
+## Amended: a pty node opens only its own pair (F-0030, 2026-12-15)
+
+A `/dev/pts/<n>` node named only an index, looked up again on every
+open, and the index is system-wide and reused; a node renamed or linked
+away before its master closed outlived the pair, and later opened
+whichever pair had index n, in any compartment (the Phase 3 independent
+review, finding 1). Now a slave opens only through the node its own pair
+made (EIO otherwise), as a Linux devpts inode points at its own tty, and
+the master's close removes the name only if it still names that node.
+`compartment.pty_kept` covers it; `docs/SECURITY-FINDINGS.md`, F-0030.

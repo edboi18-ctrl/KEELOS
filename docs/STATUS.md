@@ -350,6 +350,12 @@ yet clear:
   `compartment.image_locks` covers it. J3 (F-0028): a lower tmpfs limit
   shrank a tree's reservation below what it held; now never less,
   `compartment.tree_quota_shrink` covers it.
+- The Phase 3 independent review (`docs/reviews/phase3-review.md`)
+  found seven defects. Its two High ones are fixed, each reproduced on
+  Keel first: finding 1 (F-0030), a kept pty node opened another
+  compartment's later pty (`compartment.pty_kept`); finding 2
+  (F-0031), page-cache frames outlived the mappings that paid for them
+  (`compartment.cache_charged`).
 - The nightly security run on `main` (46432650622) failed one fuzzing
   shard on a race in the fuzzer's own check, not a leak: it read a run's
   memory charge after its last process had left the count but before its

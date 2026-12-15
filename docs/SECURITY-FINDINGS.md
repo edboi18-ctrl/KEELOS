@@ -23,7 +23,76 @@ F-0022 are the second Phase 3 audit's findings G1, G4, G2, G3, G6 and G7
 (`docs/PHASE3-AUDIT-2.md`). F-0023 to F-0025 are the third Phase 3
 audit's H1, H2 and H3 (`docs/PHASE3-AUDIT-3.md`), and F-0026 to F-0028
 the fourth's J1, J2 and J3 (`docs/PHASE3-AUDIT-4.md`).
-F-0029 was found on 2026-12-05 by the nightly fuzzing run.
+F-0029 was found on 2026-12-05 by the nightly fuzzing run. F-0030 and
+F-0031 are the Phase 3 independent review's findings 1 and 2
+(`docs/reviews/phase3-review.md`), each reproduced on Keel before it
+was fixed.
+
+### F-0031: page-cache frames outlived the mappings that paid for them
+
+Found 2026-12-15 by the Phase 3 independent review
+(`docs/reviews/phase3-review.md`, finding 2, by reading only), and
+reproduced on 2026-12-15 by `compartment.cache_charged` before the fix:
+a compartment with a 160-frame memory limit kept one page of a 2 MiB
+file mapped and mapped, read and unmapped pages 1 to 255; the cache then
+held 256 pages, 255 of them mapped by no one. Its children then read
+pages 256 to 511 until the limit ended each; the cache held 339.
+
+Cause. A cached file page left the cache only when no address space
+anywhere mapped any part of its file (G7's write-back, F-0022). Each
+mapping is charged for the pages it maps, and uncharged when it unmaps
+them, so a page unmapped while the file stayed mapped (by the same
+process, or by another compartment, as every Wine compartment maps the
+same image) stayed in the cache charged to no one. And a fault at the
+memory limit made the cached frame before the charge was refused, and
+left it there. PR #24 widened this: every read fault on a private file
+mapping uses the cache (`PrivateCached`).
+
+Fix: every cached page is mapped somewhere, and so charged.
+- A fault charges the address space before it makes the cached frame
+  (`AddressSpace::map_file_page`).
+- `Layout` notes each file part whose mapping goes (`take_released`):
+  unmapped, replaced by MAP_FIXED, or split; a copy-on-write fault notes
+  the page whose cached frame it gave up. The VM reports them outside
+  the address-space lock (`set_release_hook`), and the file's cached
+  pages in that part that no address space maps are written back and
+  freed (`shared_write_back_range`, only pages the cache alone holds).
+- When an address space stops mapping a file (teardown included), the
+  same is done for the whole file, not only when the last mapping
+  anywhere goes (`fs::object_mapped`).
+
+Regression tests: `compartment.cache_charged` (at most the one page
+still mapped stays cached at each step, and none after the end); the
+host test `layouts_report_the_file_parts_they_release`. Each part of the
+fix undone fails the boot test: making the frame before the charge leaves 129 pages cached after 128
+refused copies; a release hook that does nothing leaves 256 after the
+unmaps; write-back only when the last mapping anywhere goes leaves 84
+after the children.
+
+### F-0030: a kept pty node opened whichever pty later had its index
+
+Found 2026-12-15 by the Phase 3 independent review
+(`docs/reviews/phase3-review.md`, finding 1, the terminal half by
+reading), and reproduced on 2026-12-15 by `compartment.pty_kept` before
+the fix: compartment A renamed its pty's `/dev/pts/0` to `/keep` and
+closed the master; compartment B's next `/dev/ptmx` was given index 0,
+unlocked it and typed `secret`; A opened `/keep` and read B's line.
+
+Cause. A `/dev/pts/<n>` node was only a number: `open_slave` looked the
+pair up by index in the system-wide table, which reuses the lowest free
+index. The master's close removed the node by name, ignoring a failure,
+so a node renamed or linked away from `/dev/pts` outlived its pair.
+
+Fix: a pty node opens only the pair that made it, as a Linux devpts
+inode points at its own tty. `tty::open` is given the inode being
+opened, and a slave opens only if it is its pair's own node (EIO
+otherwise, before anything about the pair is touched, so another pair's
+node cannot even set its TTY_IO_ERROR). A kept node from a dead pair is
+still allocated, so its inode is never a later pair's. The master's close
+removes the name only if it still names the pair's own node.
+
+Regression test: `compartment.pty_kept`. On the kernel before the fix
+it fails as above (the keeper reads B's line, exit 10).
 
 ### F-0029: the HPET clock could jump 42.9 s ahead and then back
 
