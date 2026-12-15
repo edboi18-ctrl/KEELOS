@@ -10,6 +10,11 @@
 //!   whole file reports nothing (exit 50 if it reports a lock: A's would
 //!   be visible to B).
 //!
+//! With a second argument `stdout`, both lock their standard output
+//! instead: a file of the system's tree that the kernel hands both
+//! compartments (review 3, finding 6, `compartment.handed_locks`), whose
+//! lock list must also be each compartment's own.
+//!
 //! `struct flock` on x86-64: `l_type` at 0, `l_whence` at 2, `l_start`
 //! at 8, `l_len` at 16 (`include/uapi/asm-generic/fcntl.h`); F_RDLCK 0,
 //! F_WRLCK 1, F_UNLCK 2, F_GETLK 5, F_SETLK 6.
@@ -34,16 +39,23 @@ fn flock(kind: i16, start: i64, len: i64) -> [u8; 32] {
 }
 
 fn main(startup: &Startup) -> i32 {
-    let fd = sys::openat(AT_FDCWD, c"/shared", O_RDONLY, 0);
-    if fd < 0 {
-        return 90;
-    }
-    let fd = fd as i32;
+    let stdout = startup.args().nth(2) == Some(b"stdout");
+    // Standard output is open for writing only: write locks on it.
+    let kind = if stdout { F_WRLCK } else { F_RDLCK };
+    let fd = if stdout {
+        1
+    } else {
+        let fd = sys::openat(AT_FDCWD, c"/shared", O_RDONLY, 0);
+        if fd < 0 {
+            return 90;
+        }
+        fd as i32
+    };
     match startup.args().nth(1) {
         Some(b"fill") => {
             let mut taken = 0u32;
             loop {
-                let mut fl = flock(F_RDLCK, 2 * taken as i64, 1);
+                let mut fl = flock(kind, 2 * taken as i64, 1);
                 if sys::fcntl_lock(fd, F_SETLK, &mut fl) != 0 {
                     break;
                 }
@@ -71,7 +83,7 @@ fn main(startup: &Startup) -> i32 {
             if i16::from_le_bytes([probe[0], probe[1]]) != F_UNLCK {
                 return 50;
             }
-            let mut fl = flock(F_RDLCK, 1, 1);
+            let mut fl = flock(kind, 1, 1);
             (-sys::fcntl_lock(fd, F_SETLK, &mut fl)) as i32
         }
         _ => 94,

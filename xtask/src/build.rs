@@ -500,6 +500,15 @@ pub const TEST_PROGRAMS: &[TestProgram] = &[
         stdin: b"",
         host: false,
     },
+    // Review 3, finding 4: socket calls and the handle's rights.
+    TestProgram {
+        path: "test/sockrights",
+        binary: "sockrights",
+        args: &[],
+        env: &[],
+        stdin: b"",
+        host: false,
+    },
     TestProgram {
         path: "test/fifoprobe",
         binary: "fifoprobe",

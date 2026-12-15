@@ -142,7 +142,7 @@ pub(crate) fn node_at(
 /// image named from the compartment's private tree is copied up first
 /// (ADR 0046), charged to its quota. An empty path names the descriptor's
 /// node as it is: a change through a descriptor of an image's node is
-/// EROFS.
+/// EROFS, and of a node outside the caller's tree EPERM ([`own_node`]).
 pub(crate) fn node_for_write_at(
     p: &ProcessRef,
     dirfd: i32,
@@ -151,7 +151,9 @@ pub(crate) fn node_for_write_at(
     empty: bool,
 ) -> Result<Ino, Errno> {
     if path.is_empty() {
-        return node_at(p, dirfd, path, follow, empty);
+        let node = node_at(p, dirfd, path, follow, empty)?;
+        own_node(p, node)?;
+        return Ok(node);
     }
     let (root, base) = start(p, dirfd, path, false)?;
     let quota = crate::syscall::quota_of(p);
@@ -647,9 +649,10 @@ pub fn linkat(
         flags & AT_EMPTY_PATH != 0,
     )?;
     let parent = parent_of(p, newdirfd, &new)?;
+    let quota = quota_of(p);
     fs::with(|fs| {
         let name = new_name(fs, &parent)?;
-        fs.link(source, parent.dir, name)
+        fs.link_as(source, parent.dir, name, quota.as_ref())
     })?;
     Ok(0)
 }
@@ -705,6 +708,7 @@ pub fn fchmodat(p: &ProcessRef, dirfd: i32, path: u64, mode: u32) -> SysResult {
 /// fchmod(2): as chmod, of the file open on `fd`, which needs STAT.
 pub fn fchmod(p: &ProcessRef, fd: i32, mode: u32) -> SysResult {
     let node = file(p, fd, Rights::STAT)?.lock().node;
+    own_node(p, node)?;
     fs::with(|fs| fs.set_permissions(node, mode & 0o7777))?;
     Ok(0)
 }
@@ -765,7 +769,9 @@ pub fn utimensat(p: &ProcessRef, dirfd: i32, path: u64, times: u64, flags: u32) 
         if flags != 0 {
             return Err(Errno::EINVAL);
         }
-        file(p, dirfd, Rights::STAT)?.lock().node
+        let node = file(p, dirfd, Rights::STAT)?.lock().node;
+        own_node(p, node)?;
+        node
     } else {
         if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
             return Err(Errno::EINVAL);
@@ -885,9 +891,30 @@ pub fn release_locks(owner: u64, file: Option<keel_core::lock::FileKey>) {
 /// in ([`keel_core::lock::FileKey`]): its own for a file of a read-only
 /// image, so one compartment's records cannot fill another's cap or be
 /// seen through `F_GETLK` (Phase 3 audit 4, J2); the shared one otherwise.
-fn lock_file(node: Ino, compartment: u32) -> keel_core::lock::FileKey {
-    let frozen = fs::with(|fs| fs.is_frozen(node)).unwrap_or(false);
-    (node, if frozen { compartment } else { 0 })
+/// The lock list `node`'s locks go on for a process of `compartment`
+/// whose root is `root`: the node's own list, shared by everyone, for a
+/// node in the caller's tree; a list of the compartment's own for a
+/// frozen node (shared by every tree over its image, J2) and for a node
+/// outside the caller's tree, which it can hold only because it was given
+/// a descriptor (the console as stdio, a file passed over a socket).
+/// Sharing that list let one compartment see another's locks (F_GETLK),
+/// block its F_SETLKW and fill its 4,096-record cap (review 3, finding 6).
+fn lock_file(node: Ino, compartment: u32, root: Ino) -> keel_core::lock::FileKey {
+    let own = fs::with(|fs| Ok(!fs.is_frozen(node)? && fs.is_beneath(root, node))).unwrap_or(false);
+    (node, if own { 0 } else { compartment })
+}
+
+/// Whether `node` is in `p`'s tree: changing the node itself (its mode,
+/// its times) through a descriptor is for nodes the caller's compartment
+/// holds, not ones it was handed from outside (EPERM, as Linux answers a
+/// caller that does not own the file; review 3, finding 6).
+fn own_node(p: &ProcessRef, node: Ino) -> Result<(), Errno> {
+    let root = p.lock().root;
+    if fs::with(|fs| Ok(fs.is_beneath(root, node)))? {
+        Ok(())
+    } else {
+        Err(Errno::EPERM)
+    }
 }
 
 /// What closing a handle does beyond dropping it: if it was a file, the
@@ -896,11 +923,15 @@ fn lock_file(node: Ino, compartment: u32) -> keel_core::lock::FileKey {
 pub fn closed(p: &ProcessRef, handle: keel_core::handle::Handle<crate::process::Object>) {
     if let Object::File(file) = &handle.object {
         let node = file.lock().node;
-        let (owner, compartment) = {
+        let (owner, compartment, root) = {
             let process = p.lock();
-            (process.lock_owner, process.member.compartment().id())
+            (
+                process.lock_owner,
+                process.member.compartment().id(),
+                process.root,
+            )
         };
-        release_locks(owner, Some(lock_file(node, compartment)));
+        release_locks(owner, Some(lock_file(node, compartment, root)));
     }
     drop(handle);
 }
@@ -1076,15 +1107,16 @@ fn record_lock(p: &ProcessRef, fd: i32, cmd: u32, arg: u64) -> SysResult {
         _ => return Err(Errno::EINVAL),
     };
     let (start, end) = range(base, l_start, l_len)?;
-    let (owner, pid, compartment) = {
+    let (owner, pid, compartment, root) = {
         let process = p.lock();
         (
             process.lock_owner,
             process.pid(),
             process.member.compartment().id(),
+            process.root,
         )
     };
-    let file = lock_file(node, compartment);
+    let file = lock_file(node, compartment, root);
     if cmd == F_GETLK {
         let exclusive = match l_type {
             F_RDLCK => false,

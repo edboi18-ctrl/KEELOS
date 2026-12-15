@@ -217,3 +217,12 @@ by those parts.
   credentials to it, as on Linux.
 - A descriptor sent through a socket keeps exactly the rights its handle
   had: the capability model holds across processes.
+
+## Amended: no launch handles in messages; credentials for the reader (F-0034, 2026-12-15)
+
+SCM_RIGHTS refuses factory, compartment and audit handles (EPERM), as
+`compartment_spawn` refuses them as stdio (ADR 0040), so a launcher that
+shares a socket with a compartment cannot hand it one by accident. A
+received sender's PID is shown only to a reader in the sender's
+compartment (it was judged by the socket's maker's). The Phase 3
+independent review, finding 5.

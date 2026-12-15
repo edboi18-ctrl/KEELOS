@@ -625,3 +625,8 @@ fn probe_image_symlinks_stay_in_the_root() {
 | --- | --- | --- |
 | 1 | Fixed; reproduced first (the kept node read the other compartment's typed line) | F-0030, `compartment.pty_kept` |
 | 2 | Fixed; reproduced first (256, then 339 cached pages charged to no one) | F-0031, `compartment.cache_charged` |
+| 3 | Fixed; probes 1 and 2 kept as host tests, expecting the fix | F-0032, host tests, `compartment.tmpfs_quota` |
+| 4 | Fixed; reproduced by undoing the fix | F-0033, `socket.rights` |
+| 5 | Fixed; reproduced by undoing the fix | F-0034, `exec.launch` (launchprobe step 7b) |
+| 6 | Fixed (locks, mode and times, the termios lock); TCSETS on a shared terminal stays allowed, as on Linux | F-0035, `compartment.handed_locks`, `tty.lock_settings_system_only`, escfs 61 to 63 |
+| 7 | Fixed by construction; not reproduced (a race) | F-0036 |

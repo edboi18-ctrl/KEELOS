@@ -125,6 +125,10 @@ impl PathBuf {
 
 const EEXIST: i64 = -17;
 const EISDIR: i64 = -21;
+/// O_NOFOLLOW (Linux x86-64): a last component that is a symbolic link
+/// is ELOOP, never followed.
+const O_NOFOLLOW: u64 = 0o400000;
+const SIGKILL: i32 = 9;
 const AT_REMOVEDIR: u32 = 0x200;
 /// Where a compartment's private tree is kept (ADR 0046): one that keeps
 /// its changes under /var/keel, a fresh one for each launch under
@@ -142,17 +146,40 @@ fn ensure_dir(path: &CStr) -> Result<(), i64> {
 
 /// Removes the tree at `path`, everything beneath it first (an ephemeral
 /// root, after its compartment has ended).
+///
+/// Every directory is opened relative to its parent's descriptor, with
+/// O_NOFOLLOW, never by a path from the system's root: keel-launch runs in
+/// the system compartment, where a symbolic link to an absolute path
+/// resolves against the system's root, and a directory of the tree
+/// swapped for such a link between the listing and the open would
+/// otherwise make this delete under it (review 3, finding 7). The swapped
+/// link is refused (ELOOP), and the removal stops.
 fn remove_tree(path: &mut PathBuf) -> Result<(), i64> {
+    let dir = sys::open(path.c(), sys::O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
+    if dir < 0 {
+        return Err(dir);
+    }
+    let dir = dir as i32;
+    let emptied = empty_dir(dir, 0);
+    sys::close(dir);
+    emptied?;
+    match sys::unlinkat(-100, path.c(), AT_REMOVEDIR) {
+        0 => Ok(()),
+        e => Err(e),
+    }
+}
+
+/// Removes everything in the directory open at `dir`, subdirectories
+/// opened through it ([`remove_tree`]). `depth` bounds the recursion.
+fn empty_dir(dir: i32, depth: u32) -> Result<(), i64> {
+    // Deeper than PATH_MAX allows a name to be: not a tree it made.
+    if depth > 2048 {
+        return Err(-36);
+    }
     loop {
-        let dir = sys::open(path.c(), sys::O_RDONLY | O_DIRECTORY, 0);
-        if dir < 0 {
-            return Err(dir);
-        }
-        let dir = dir as i32;
         let mut buf = [0u8; 2048];
         let n = sys::getdents64(dir, &mut buf);
         if n < 0 {
-            sys::close(dir);
             return Err(n);
         }
         let mut removed = false;
@@ -171,31 +198,31 @@ fn remove_tree(path: &mut PathBuf) -> Result<(), i64> {
             match sys::unlinkat(dir, child, 0) {
                 0 => {}
                 EISDIR => {
-                    let keep = path.len;
-                    if path.push(b"/").is_none() || path.push(name).is_none() {
-                        sys::close(dir);
-                        return Err(-36);
+                    let inner =
+                        sys::openat(dir, child, sys::O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
+                    if inner < 0 {
+                        return Err(inner);
                     }
-                    let inner = remove_tree(path);
-                    path.len = keep;
-                    path.buf[keep] = 0;
-                    inner?;
+                    let inner = inner as i32;
+                    let emptied = empty_dir(inner, depth + 1);
+                    sys::close(inner);
+                    emptied?;
+                    let gone = sys::unlinkat(dir, child, AT_REMOVEDIR);
+                    if gone != 0 {
+                        return Err(gone);
+                    }
                 }
-                e => {
-                    sys::close(dir);
-                    return Err(e);
-                }
+                e => return Err(e),
             }
             removed = true;
         }
-        sys::close(dir);
         if !removed {
-            break;
+            return Ok(());
         }
-    }
-    match sys::unlinkat(-100, path.c(), AT_REMOVEDIR) {
-        0 => Ok(()),
-        e => Err(e),
+        // Listed again from the start: the names just removed are gone.
+        if sys::lseek(dir, 0, 0) < 0 {
+            return Err(-5);
+        }
     }
 }
 
@@ -412,25 +439,39 @@ fn launch(m: &Manifest, stdio: [i32; 3], err: i32) -> i32 {
     if pid < 0 {
         return refused(err, b"starting the program", pid);
     }
-    let status = match sys::compartment_wait(c, 0) {
+    let (status, ended) = match sys::compartment_wait(c, 0) {
         Ok(usage) if usage.status >= 0 => {
             let raw = usage.status;
-            if raw & 0x7f == 0 {
+            let status = if raw & 0x7f == 0 {
                 (raw >> 8) & 0xff
             } else {
                 128 + (raw & 0x7f)
-            }
+            };
+            (status, usage.processes == 0)
         }
-        Ok(_) => 2,
-        Err(e) => refused(err, b"waiting", e),
+        Ok(usage) => (2, usage.processes == 0),
+        Err(e) => (refused(err, b"waiting", e), false),
+    };
+    // The tree is removed only once nothing in the compartment can still
+    // change it (review 3, finding 7): a failed wait ends the compartment
+    // first, and if it cannot be seen to have ended, the tree stays.
+    let ended = ended || {
+        sys::compartment_kill(c, SIGKILL);
+        (0..8).any(|_| matches!(sys::compartment_wait(c, 0), Ok(u) if u.processes == 0))
     };
     sys::close(c);
     // "ephemeral discards on exit".
     if m.writable == keel_manifest::Writable::Ephemeral
         && let Some(mut path) = layered
-        && let Err(e) = remove_tree(&mut path)
     {
-        refused(err, b"removing the ephemeral root", e);
+        if !ended {
+            say_to(
+                err,
+                &[b"the compartment did not end; its ephemeral root is kept\n"],
+            );
+        } else if let Err(e) = remove_tree(&mut path) {
+            refused(err, b"removing the ephemeral root", e);
+        }
     }
     status
 }

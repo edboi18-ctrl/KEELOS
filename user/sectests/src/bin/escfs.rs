@@ -350,6 +350,20 @@ fn main(_: &Startup) -> i32 {
     if r != ENOENT {
         return fail(ME, 57, r);
     }
+    // Its mode and times are not this compartment's to change: it was
+    // handed a descriptor, not the node (review 3, finding 6).
+    let r = sys::fchmod(0, 0o777);
+    if r != EPERM {
+        return fail(ME, 61, r);
+    }
+    let r = sys::utimensat(0, None, None, 0);
+    if r != EPERM {
+        return fail(ME, 62, r);
+    }
+    let r = sys::utimensat(0, Some(c""), None, AT_EMPTY_PATH);
+    if r != EPERM {
+        return fail(ME, 63, r);
+    }
     // Standard error, the console: no device node from it either.
     let r = sys::linkat(2, c"", AT_FDCWD, c"/console", AT_EMPTY_PATH);
     if r != ENOENT {
