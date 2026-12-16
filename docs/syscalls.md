@@ -14,7 +14,10 @@ ERESTARTSYS or ERESTARTNOHAND, SA_RESTART, and no handler run).
 
 Which calls Wine actually makes, how often and with which flags, is
 measured in `syscall-inventory.md` (P3-T1); Phase 3 adds calls here in
-the order they first appear there.
+the order they first appear there. Which of them a Wine compartment may make
+on Keel, observed on Keel, each with its threat note for a Wine
+compartment, is `wine-console.md` (the `wine-console` profile, P4-S3,
+ADR 0063).
 
 Implementation: `kernel/linux-abi/src/syscall.rs`. Every file descriptor
 is a handle with a rights mask (P1-S1, SR-1); the "Right" column is what

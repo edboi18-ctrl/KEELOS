@@ -18,8 +18,8 @@
 # The escape suite (`user/sectests`) also runs in every phase 3 boot of
 # ci.yml; here it runs alone as well, so a nightly failure points at it.
 #
-# Still to come here, as their pieces land: host parser fuzzing and the
-# two-build reproducibility check.
+# The two-build reproducibility check (SR-30) runs in ci.yml, on every
+# push (ADR 0066). Still to come here: host parser fuzzing.
 name: security
 
 on:

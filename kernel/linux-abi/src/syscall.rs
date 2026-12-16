@@ -449,6 +449,23 @@ pub fn unimplemented_lines() -> u64 {
     UNIMPLEMENTED_LINES.load(Ordering::Relaxed)
 }
 
+/// Whether Keel has a handler for Linux call `number`: one of the calls
+/// [`dispatch`] handles itself, or one in the table. Every other number
+/// is ENOSYS (P4-S3: `wine.console_record` checks the `wine-console`
+/// record against this).
+pub fn implemented(number: u64) -> bool {
+    matches!(
+        number,
+        nr::EXIT
+            | nr::EXIT_GROUP
+            | nr::CLONE
+            | nr::FORK
+            | nr::VFORK
+            | nr::RT_SIGRETURN
+            | nr::SIGALTSTACK
+    ) || (number < TABLE_SIZE && TABLE[number as usize].is_some())
+}
+
 /// A system call's name, or "unknown" (diagnostics).
 pub fn call_name(nr: u64) -> &'static str {
     names::name(nr).unwrap_or("unknown")
@@ -584,7 +601,10 @@ fn may_run_on_reserve(number: u64) -> bool {
 fn permitted(p: &Arc<IrqMutex<Process>>, number: u64, a: &[u64; 6]) -> Result<(), Errno> {
     use keel_core::profile::Denied;
     let profile = p.lock().member.compartment().profile();
-    let Err(denied) = profile.check(number, a) else {
+    let verdict = profile.check(number, a);
+    #[cfg(feature = "debug-tracing")]
+    crate::observe::note_call(p, number, a, verdict.is_ok());
+    let Err(denied) = verdict else {
         return Ok(());
     };
     let errno = match denied {
@@ -972,6 +992,8 @@ fn execve(p: &Arc<IrqMutex<Process>>, path: u64, argv: u64, envp: u64) -> SysRes
             if fs.kind(ino)? != Kind::File {
                 return Err(Errno::EACCES);
             }
+            // No application image runs from the system root (ADR 0062).
+            fs.check_launch_only(root, ino)?;
             fs.contents(ino)
         })?;
         let Some(line) = keel_core::script::interpreter(&file) else {
@@ -1433,6 +1455,9 @@ fn openat(p: &Arc<IrqMutex<Process>>, dirfd: i32, path: u64, flags: u64, mode: u
         let process = p.lock();
         (process.root, process.cwd)
     };
+    // The process's own root, for the launch-only check below (ADR 0062);
+    // `root` becomes the lookup's.
+    let process_root = root;
     // Where the lookup starts and where `..` stops (ADR 0012). With
     // AT_FDCWD or an absolute path: the process's working directory and
     // root, its ambient authority until compartments exist. Relative to a
@@ -1493,6 +1518,12 @@ fn openat(p: &Arc<IrqMutex<Process>>, dirfd: i32, path: u64, flags: u64, mode: u
             Err(error) => return Err(error),
         };
         let kind = fs.kind(node)?;
+        // A file of an application image is opened only from a
+        // compartment's own tree, never from the system root (C5, ADR
+        // 0062): so not read, copied, mapped or run in init.
+        if kind != Kind::Directory {
+            fs.check_launch_only(process_root, node)?;
+        }
         // O_NOFOLLOW on a symbolic link: ELOOP (open(2)).
         if kind == Kind::Symlink {
             return Err(Errno::ELOOP);
@@ -1600,6 +1631,9 @@ fn open_proc(p: &Arc<IrqMutex<Process>>, hit: crate::procfs::Hit, flags: u64) ->
             if write {
                 return Err(Errno::ETXTBSY);
             }
+            // As for any open of the file itself (ADR 0062).
+            let root = p.lock().root;
+            fs::with(|fs| fs.check_launch_only(root, ino))?;
             fs::with(|fs| {
                 fs.pin(ino);
                 Ok(())
@@ -1884,7 +1918,10 @@ fn ioctl(p: &Arc<IrqMutex<Process>>, fd: i32, request: u32, argument: u64) -> Sy
             _ => Class::Other,
         };
         let profile = p.lock().member.compartment().profile();
-        if !profile.allows_ioctl(class, request) {
+        let allowed = profile.allows_ioctl(class, request);
+        #[cfg(feature = "debug-tracing")]
+        crate::observe::note_ioctl(p, class, request, allowed);
+        if !allowed {
             note_denied(p, nr::IOCTL, Some(u64::from(request)), Errno::ENOTTY);
             return Err(Errno::ENOTTY);
         }

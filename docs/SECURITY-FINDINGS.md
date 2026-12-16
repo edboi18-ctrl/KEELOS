@@ -42,14 +42,17 @@ compartment, where a symbolic link to an absolute path resolves against
 the system's root. And it ran also when the wait had failed, with the
 compartment not killed.
 
-Fix: the tree is walked by descriptor, each directory opened relative to
-its parent with O_NOFOLLOW (a swapped link is ELOOP, and the removal
-stops); and the tree is removed only once the compartment is seen to
-have ended: a failed wait kills it and waits again, and if it still
-cannot be seen to have ended, the tree stays.
+Fix: no name inside the tree is resolved from the system's root. The
+root is opened once with O_NOFOLLOW (a swapped link is ELOOP) and the
+kernel empties it through that descriptor (`discard`, ADR 0061, from
+P4-S1; the fix first landed as a walk by descriptor, each directory
+opened relative to its parent with O_NOFOLLOW, and the discard replaced
+the walk when the two met). And the tree is removed only once the
+compartment is seen to have ended: a failed wait kills it and waits
+again, and if it still cannot be seen to have ended, the tree stays.
 
 Regression tests: none for the race itself, which no test can time.
-Every launch's removal runs through the new walk (`exec.launch`,
+Every launch's removal runs through this path (`exec.launch`,
 `launch.manifest`, phase 4's Wine runs, each checking that its ephemeral
 root is gone).
 

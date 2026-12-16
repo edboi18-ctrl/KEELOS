@@ -61,6 +61,17 @@ after installing. Stripping keeps the "Wine builtin DLL" mark at offset
   L"C:\\windows\\syswow64\\rundll32.exe": c0000135`. Expected: the build
   is 64-bit only, so there are no 32-bit (WoW64) programs to run.
 
+## Fetched first, then built offline (P4-S1)
+
+The `sources` stage fetches the pinned packages and the Wine source and
+checks every SHA-256; it is the only stage with a network. Every step
+after it runs as `RUN --network=none` and starts with `require-offline`,
+which fails the build unless the loopback is the step's only network
+interface, so a step that lost `--network=none` fails rather than passing
+quietly. The packages and the source are checked again after they are
+copied in, apk installs with `--no-network`, and `configure`, `make`, the
+strip and the trace all run offline (ADR 0061).
+
 ## Package pins
 
 Every package the build adds to the base image, dependencies included

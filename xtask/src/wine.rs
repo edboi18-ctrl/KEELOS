@@ -95,7 +95,7 @@ pub const ENV: [&str; 7] = [
 
 /// A manifest (ADR 0040) running `exec` with `args` in a Wine compartment:
 /// `base` and `prefix` laid as read-only images under a `writable` private
-/// tree (ADR 0046), with [`ENV`].
+/// tree (ADR 0046), with [`ENV`], and the `wine-console` profile (ADR 0063).
 pub fn manifest(
     name: &str,
     exec: &str,
@@ -113,7 +113,7 @@ pub fn manifest(
             .join(", ")
     };
     format!(
-        "name = \"{name}\"\nexec = \"{exec}\"\nargs = [{}]\nenv = [{}]\ndevices = [{}]\n[root]\nbase = \"{base}\"\nprefix = \"{prefix}\"\nwritable = \"{writable}\"\n",
+        "name = \"{name}\"\nexec = \"{exec}\"\nargs = [{}]\nenv = [{}]\ndevices = [{}]\nprofile = \"wine-console\"\n[root]\nbase = \"{base}\"\nprefix = \"{prefix}\"\nwritable = \"{writable}\"\n",
         list(args),
         list(&ENV),
         list(devices)
@@ -231,6 +231,12 @@ mod tests {
         let want: Vec<&[u8]> = ENV.iter().map(|e| e.as_bytes()).collect();
         assert_eq!(env, want);
         assert_eq!(parsed.root(), b"/apps/wine");
+        assert_eq!(parsed.profile, keel_manifest::Profile::WineConsole);
+        // keel-launch passes the profile's number; the kernel's is the same.
+        assert_eq!(
+            keel_core::profile::by_id(parsed.profile.id()).map(|p| p.name),
+            Some("wine-console")
+        );
         assert_eq!(
             parsed.devices().collect::<Vec<_>>(),
             [keel_manifest::Device::Null]

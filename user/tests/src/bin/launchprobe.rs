@@ -26,6 +26,7 @@ const ENOTDIR: i64 = -20;
 const EINVAL: i64 = -22;
 const EBUSY: i64 = -16;
 const EROFS: i64 = -30;
+const EACCES: i64 = -13;
 const ENOSYS: i64 = -38;
 const ECONNREFUSED: i64 = -111;
 const AF_UNIX: i32 = 1;
@@ -146,6 +147,12 @@ fn child(mode: &[u8]) -> i32 {
         // `layered-again` a later one of the same private tree (47).
         b"layered" | b"layered-again" => layered(mode == b"layered-again"),
         b"wineenv" => wine_env(),
+        // `winesealed` (P4-S1): Wine's base image cannot be changed or
+        // removed from inside its compartment (49).
+        b"winesealed" => wine_sealed(),
+        // `initapps` (P4-S2): from the init compartment, no application
+        // image's file can be run, opened or linked (51).
+        b"initapps" => init_apps(),
         b"manifest" | b"manifest-full" => {
             let full = mode == b"manifest-full";
             if (sys::getppid() == ENOSYS) == full {
@@ -318,10 +325,16 @@ fn checks(base: &Buf<128>, me: &CStr) -> i32 {
         processes: 0,
         ..limits
     };
-    // ADR 0041: an unknown profile EINVAL; beneath a ceiling with the
-    // default profile, a full one EPERM.
+    // ADR 0041: an unknown profile EINVAL (3, the first past
+    // wine-console's, ADR 0063); beneath a ceiling with the default
+    // profile, a full one EPERM, and so is wine-console, which has calls
+    // and ioctl requests the default does not.
     let unknown = Limits {
-        profile: 2,
+        profile: sys::PROFILE_WINE_CONSOLE + 1,
+        ..limits
+    };
+    let wine = Limits {
+        profile: sys::PROFILE_WINE_CONSOLE,
         ..limits
     };
     let narrow = Limits {
@@ -339,6 +352,7 @@ fn checks(base: &Buf<128>, me: &CStr) -> i32 {
     if narrow_factory < 0
         || sys::factory_derive(narrow_factory as i32, &limits.bytes()) != EPERM
         || sys::compartment_create(narrow_factory as i32, -1, &limits.bytes()) != EPERM
+        || sys::factory_derive(narrow_factory as i32, &wine.bytes()) != EPERM
     {
         return 3;
     }
@@ -671,17 +685,22 @@ fn layer_checks(base: &Buf<128>) -> i32 {
     let refusals_ok = held >= 0
         && image >= 0
         && private >= 0
-        && sys::native_layer(no_create, private, image) == EBADF
-        && sys::native_layer(FACTORY, file, image) == ENOTDIR
-        && sys::native_layer(FACTORY, private, private) == EINVAL
+        && sys::native_layer(no_create, private, image, 0) == EBADF
+        && sys::native_layer(FACTORY, file, image, 0) == ENOTDIR
+        && sys::native_layer(FACTORY, private, private, 0) == EINVAL
+        // A flag the call does not know, or discard with seal (ADR
+        // 0061): EINVAL.
+        && sys::native_layer(FACTORY, private, image, 4) == EINVAL
+        && sys::native_layer(FACTORY, private, image, sys::LAYER_SEAL | sys::LAYER_DISCARD)
+            == EINVAL
         // An open file in it: EBUSY, and it stays as it was.
-        && sys::native_layer(FACTORY, private, busy) == EBUSY
+        && sys::native_layer(FACTORY, private, busy, 0) == EBUSY
         && sys::write(held as i32, b"still mine") == 10
         // A private tree inside the image it would be laid from: EINVAL.
         && sys::mkdir(path(&busy_dir, b"/sub").c(), 0o755) == 0
         && {
             let sub = dir(path(&busy_dir, b"/sub").c());
-            let r = sys::native_layer(FACTORY, sub, busy);
+            let r = sys::native_layer(FACTORY, sub, busy, 0);
             sys::close(sub);
             r == EINVAL
         };
@@ -692,7 +711,7 @@ fn layer_checks(base: &Buf<128>) -> i32 {
     sys::unlink(path(&busy_dir, b"/f").c());
     sys::close(busy);
     sys::rmdir(busy_dir.c());
-    if !refusals_ok || sys::native_layer(FACTORY, private, image) != 0 {
+    if !refusals_ok || sys::native_layer(FACTORY, private, image, 0) != 0 {
         return 13;
     }
     // The private tree has the image's file, and writes its own copy; the
@@ -713,8 +732,10 @@ fn layer_checks(base: &Buf<128>) -> i32 {
             sys::O_WRONLY | sys::O_CREAT,
             0o644,
         ) == EROFS
-        && sys::native_layer(FACTORY, image, private) == EROFS
-        && sys::native_layer(FACTORY, inner, image) == EROFS;
+        && sys::native_layer(FACTORY, image, private, 0) == EROFS
+        && sys::native_layer(FACTORY, inner, image, 0) == EROFS
+        // An image cannot be discarded either (ADR 0061).
+        && sys::native_discard(FACTORY, image) == EROFS;
     sys::close(copy as i32);
     sys::close(inner);
     sys::close(image);
@@ -741,14 +762,15 @@ fn holds(path: &CStr, want: &[u8]) -> bool {
     contents(path).is_some_and(|(b, n)| &b[..n] == want)
 }
 
-/// The `layered` child modes (ADR 0046).
+/// The `layered` child modes (ADR 0046; the base sealed, ADR 0061).
 fn layered(again: bool) -> i32 {
     const O_TRUNC: u64 = 0o1000;
     if again {
-        // The private tree kept what the first launch did.
-        return if holds(c"/etc/keep", b"mine")
+        // The private tree kept what the first launch did, and the base
+        // is still the base's.
+        return if holds(c"/etc/keep", b"keep")
             && holds(c"/etc/new", b"")
-            && contents(c"/lib/x").is_none()
+            && holds(c"/lib/x", b"x")
             && holds(c"/etc/extra2", b"extra")
         {
             47
@@ -764,19 +786,31 @@ fn layered(again: bool) -> i32 {
     {
         return 72;
     }
-    // Writing a base file: the compartment's own copy.
-    let fd = sys::open(c"/etc/keep", sys::O_WRONLY | O_TRUNC, 0);
-    if fd < 0 || sys::write(fd as i32, b"mine") != 4 {
+    // The base is sealed: a file of it cannot be written (no copy-up),
+    // chmodded, removed, renamed or replaced, nor its directories removed,
+    // renamed or chmodded.
+    let made = sys::open(c"/etc/mine", sys::O_WRONLY | sys::O_CREAT, 0o644);
+    if made < 0 {
         return 73;
     }
-    sys::close(fd as i32);
-    if !holds(c"/etc/keep", b"mine") {
+    sys::close(made as i32);
+    if sys::open(c"/etc/keep", sys::O_WRONLY | O_TRUNC, 0) != EROFS
+        || sys::chmod(c"/etc/keep", 0o600) != EROFS
+        || sys::unlink(c"/lib/x") != EROFS
+        || sys::rename(c"/lib/x", c"/lib/y") != EROFS
+        || sys::rename(c"/etc/mine", c"/etc/keep") != EROFS
+        || sys::rename(c"/lib", c"/lib2") != EROFS
+        || sys::chmod(c"/lib", 0o700) != EROFS
+        || !holds(c"/etc/keep", b"keep")
+    {
         return 74;
     }
-    // New names, removed names, renamed names, changed modes.
+    // In the private tree: new names (in the base's directories too),
+    // removed and renamed names of its own and of the prefix, changed
+    // modes of the prefix's files (copied up).
     let made = sys::open(c"/etc/new", sys::O_WRONLY | sys::O_CREAT, 0o644);
     if made < 0
-        || sys::unlink(c"/lib/x") != 0
+        || sys::unlink(c"/etc/mine") != 0
         || sys::rename(c"/etc/extra", c"/etc/extra2") != 0
         || sys::chmod(c"/etc/greeting", 0o600) != 0
     {
@@ -786,11 +820,103 @@ fn layered(again: bool) -> i32 {
     let mut st = [0u8; 144];
     if sys::stat(c"/etc/greeting", &mut st) != 0
         || u32::from_le_bytes([st[24], st[25], st[26], st[27]]) & 0o7777 != 0o600
-        || contents(c"/lib/x").is_some()
+        || contents(c"/etc/mine").is_some()
     {
         return 76;
     }
     46
+}
+
+/// The `initapps` child mode (P4-S2, ADR 0062), run in the init
+/// compartment (the system root): the application images under `/apps`
+/// are launch-only, so none of their files can be executed (Wine, or
+/// launchprobe's own copy in Wine's image), opened in any mode (so not
+/// read, copied or mapped), or hard-linked out of the image (EACCES),
+/// while their directories can
+/// still be opened, listed and stat'ed, as keel-launch needs.
+fn init_apps() -> i32 {
+    let none: [&CStr; 0] = [];
+    if sys::execve(c"/apps/wine/opt/wine/bin/wine", None, &none) != EACCES
+        || sys::execve(c"/apps/wine/test/launchprobe", None, &none) != EACCES
+    {
+        return 100;
+    }
+    for path in [
+        c"/apps/wine/opt/wine/bin/wine",
+        c"/apps/wine/lib/ld-musl-x86_64.so.1",
+        c"/apps/wine/opt/wine/lib/wine/x86_64-unix/ntdll.so",
+        c"/apps/wine-prefix/home/wine/.wine/system.reg",
+    ] {
+        if sys::open(path, sys::O_RDONLY, 0) != EACCES {
+            return 101;
+        }
+    }
+    if sys::link(c"/apps/wine/opt/wine/bin/wine", c"/tmp/wine") != EACCES {
+        return 102;
+    }
+    if contents(c"/tmp/wine").is_some() {
+        return 103;
+    }
+    let mut st = [0u8; 144];
+    let dir = sys::open(c"/apps/wine", sys::O_RDONLY | O_DIRECTORY, 0);
+    if dir < 0 || sys::stat(c"/apps/wine/opt/wine/bin/wine", &mut st) != 0 {
+        return 104;
+    }
+    sys::close(dir as i32);
+    51
+}
+
+/// The `winesealed` child mode (P4-S1, ADR 0061), under the Wine
+/// manifest's root and allowlist: Wine's base image (`/opt/wine`, musl,
+/// libgcc) is sealed, so its files cannot be written, chmodded, removed,
+/// renamed or replaced, nor its directories renamed (EROFS), while the
+/// compartment's own files in `/tmp` and the prefix template's files
+/// (copied up) can be. Only calls the Wine trace has (`default`
+/// allowlist): open, chmod, unlink, rename.
+fn wine_sealed() -> i32 {
+    const O_TRUNC: u64 = 0o1000;
+    if sys::open(c"/opt/wine/bin/wine", sys::O_WRONLY, 0) != EROFS {
+        return 90;
+    }
+    if sys::open(c"/lib/ld-musl-x86_64.so.1", sys::O_WRONLY | O_TRUNC, 0) != EROFS
+        || sys::chmod(c"/opt/wine/bin/wine", 0o777) != EROFS
+    {
+        return 91;
+    }
+    if sys::unlink(c"/opt/wine/bin/wineserver") != EROFS
+        || sys::unlink(c"/usr/lib/libgcc_s.so.1") != EROFS
+    {
+        return 92;
+    }
+    if sys::rename(c"/opt/wine", c"/opt/other") != EROFS
+        || sys::rename(c"/opt/wine/bin/wine", c"/tmp/wine") != EROFS
+        || sys::chmod(c"/opt/wine/bin", 0o777) != EROFS
+    {
+        return 93;
+    }
+    // A file of the compartment's own cannot take Wine's place.
+    let made = sys::open(c"/tmp/replacement", sys::O_WRONLY | sys::O_CREAT, 0o755);
+    if made < 0 {
+        return 94;
+    }
+    sys::close(made as i32);
+    if sys::rename(c"/tmp/replacement", c"/opt/wine/bin/wine") != EROFS {
+        return 95;
+    }
+    // But it is the compartment's to remove, and the prefix is writable.
+    if sys::unlink(c"/tmp/replacement") != 0 {
+        return 96;
+    }
+    let fd = sys::open(
+        c"/home/wine/.wine/.update-timestamp",
+        sys::O_WRONLY | O_TRUNC,
+        0,
+    );
+    if fd < 0 || sys::write(fd as i32, b"disable\n") != 8 {
+        return 97;
+    }
+    sys::close(fd as i32);
+    49
 }
 
 /// The `wineenv` child mode (P4-T4): what Wine needs of its compartment,

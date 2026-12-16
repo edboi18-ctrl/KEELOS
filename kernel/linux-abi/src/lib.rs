@@ -35,6 +35,10 @@ pub mod jobs;
 /// The native launch interface (P3-S2, ADR 0040).
 #[cfg(target_os = "none")]
 pub mod native;
+/// What Wine asks of the kernel, for its allowlist (P4-S3, ADR 0063);
+/// only in `debug-tracing` builds (SR-21, ADR 0043).
+#[cfg(all(target_os = "none", feature = "debug-tracing"))]
+pub mod observe;
 #[cfg(target_os = "none")]
 pub mod process;
 #[cfg(target_os = "none")]

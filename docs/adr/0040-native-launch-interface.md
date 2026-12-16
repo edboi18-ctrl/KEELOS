@@ -258,8 +258,8 @@ spec section 3, "Parser fuzzing on the host").
 
 keel-launch removes an ephemeral root only once its compartment is seen
 to have ended: a failed wait kills it and waits again, and otherwise the
-tree is kept. It walks the tree by descriptor, each directory opened
-relative to its parent with O_NOFOLLOW, never by a path from the system's
+tree is kept. No name inside the tree is resolved from the system's
 root, where a directory swapped for a symbolic link to an absolute path
-would have made it delete outside the tree. The Phase 3 independent
-review, finding 7.
+would have made it delete outside the tree: the root is opened once with
+O_NOFOLLOW and the kernel empties it through that descriptor (`discard`,
+ADR 0061). The Phase 3 independent review, finding 7.

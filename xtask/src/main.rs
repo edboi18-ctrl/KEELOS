@@ -14,6 +14,7 @@ mod fuzzpe;
 mod limine;
 mod perf;
 mod qemu;
+mod repro;
 mod syscalls;
 mod tar;
 mod util;
@@ -60,6 +61,11 @@ Commands:
   fuzz-pe [--minutes N] [--seed S]
                             Fuzz the PE parser on the host for N minutes
                             (default 30); fails on a parser panic
+  repro [--once FILE | --compare A B]
+                            Two clean release builds, which must be
+                            byte-identical (SR-30); --once: one clean
+                            build, its hashes written to FILE; --compare:
+                            two such files must match
   dist  [--version V] [--allow-dirty]
                             Build release artifacts into target/dist
   perf  [--kvm] [--accel NAME]
@@ -265,6 +271,21 @@ fn dispatch(mut args: Vec<String>) -> Result<()> {
             };
             no_extra_args(&args)?;
             fuzzpe::fuzz_pe(minutes, seed)
+        }
+        "repro" => {
+            let once = take_value(&mut args, "--once")?;
+            let compare = take_flag(&mut args, "--compare");
+            if compare {
+                let [a, b] = args.as_slice() else {
+                    return Err(format!("--compare needs two hash files\n\n{USAGE}").into());
+                };
+                return repro::compare(std::path::Path::new(a), std::path::Path::new(b));
+            }
+            no_extra_args(&args)?;
+            match once {
+                Some(file) => repro::once(std::path::Path::new(&file)),
+                None => repro::twice(),
+            }
         }
         "dist" => {
             let version = take_value(&mut args, "--version")?;

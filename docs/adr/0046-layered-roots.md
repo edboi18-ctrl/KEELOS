@@ -189,3 +189,15 @@ is one in-memory tree whose file data is already reference-counted
   frozen at boot instead.
 - **Removing an image,** to replace it, is not possible. A new version
   goes at a new path.
+
+## Amended: the base is sealed (2026-12-11)
+
+ADR 0061 (P4-S1) changes the copy-up rule for the manifest's `base`:
+keel-launch lays it sealed (`layer`'s `LAYER_SEAL` flag), so a
+compartment can neither change a base file (no copy-up: EROFS) nor
+remove, rename or replace it, nor remove, rename or chmod a directory
+the base laid; it can still add names to those directories. The
+`prefix` template is laid as before, its files copied up when written.
+keel-launch removes an ephemeral root with `layer`'s `LAYER_DISCARD`
+flag, which empties the tree seals notwithstanding. The P3-S5 test now
+expects EROFS for the base file it used to copy up.

@@ -35,24 +35,48 @@ RUN apk info -v | sort > /before \
 FROM scratch AS pins
 COPY --from=lock /pins/packages.lock /
 
-# Installs exactly the pinned files: apk fetches each package by name,
-# sha256sum -c then requires every pinned file name (so every version) and
-# hash, no other file may be present, and apk installs from those files
-# alone with no network (so every dependency must be among them). apk also
-# checks each package's Alpine signature, as for any install.
-FROM base AS build
+# Everything the build needs from the network is fetched and verified in
+# this stage, and only here (P4-S1, SR-29; ADR 0061):
+# - the pinned packages: apk fetches each by name, then sha256sum -c
+#   requires every pinned file name (so every version) and hash, and no
+#   other file may be present;
+# - the Wine source, checked against its pinned SHA-256 (its upstream
+#   signature was checked when the pin was made, wine/build/README.md).
+FROM base AS sources
 WORKDIR /pkgs
 COPY packages.lock .
 RUN apk fetch --no-cache $(sed -e 's/^[0-9a-f]*  //' -e 's/-[^-]*-r[0-9]*\.apk$//' packages.lock) \
  && sha256sum -c packages.lock \
- && test "$(ls *.apk | wc -l)" = "$(wc -l < packages.lock)" \
+ && test "$(ls *.apk | wc -l)" = "$(wc -l < packages.lock)"
+ARG WINE_VERSION=11.0
+ARG WINE_SHA256=c07a6857933c1fc60dff5448d79f39c92481c1e9db5aa628db9d0358446e0701
+WORKDIR /src
+RUN wget -q "https://dl.winehq.org/wine/source/11.0/wine-${WINE_VERSION}.tar.xz" \
+ && echo "${WINE_SHA256}  wine-${WINE_VERSION}.tar.xz" | sha256sum -c -
+
+# From here on every step runs with no network (RUN --network=none: only
+# the loopback interface; Dockerfile reference, RUN --network, minimum
+# Dockerfile version 1.3, in the frontend BuildKit bundles). Each such
+# step starts with require-offline, which fails the build unless the
+# loopback is the only network interface, so a step that lost its
+# --network=none cannot pass unnoticed.
+FROM base AS build
+COPY require-offline /usr/local/bin/require-offline
+COPY --from=sources /pkgs /pkgs
+COPY --from=sources /src /src
+# The pinned files are checked again after the copy, and apk installs from
+# them alone (--no-network: every dependency must be among them). apk also
+# checks each package's Alpine signature, as for any install.
+RUN --network=none require-offline \
+ && cd /pkgs \
+ && sha256sum -c packages.lock \
  && apk add --no-cache --no-network ./*.apk \
  && cd / && rm -rf /pkgs
 
 ARG WINE_VERSION=11.0
 ARG WINE_SHA256=c07a6857933c1fc60dff5448d79f39c92481c1e9db5aa628db9d0358446e0701
 WORKDIR /src
-RUN wget -q "https://dl.winehq.org/wine/source/11.0/wine-${WINE_VERSION}.tar.xz" \
+RUN --network=none require-offline \
  && echo "${WINE_SHA256}  wine-${WINE_VERSION}.tar.xz" | sha256sum -c - \
  && tar -xJf "wine-${WINE_VERSION}.tar.xz"
 
@@ -76,7 +100,8 @@ RUN wget -q "https://dl.winehq.org/wine/source/11.0/wine-${WINE_VERSION}.tar.xz"
 # ($$ is make's literal $, the quotes keep the shell from expanding it).
 # The loader and wineserver get it too, which changes nothing for them.
 WORKDIR /src/wine-${WINE_VERSION}
-RUN ./configure --prefix=/opt/wine \
+RUN --network=none require-offline \
+ && ./configure --prefix=/opt/wine \
       --enable-archs=x86_64 --disable-tests --disable-win16 \
       --without-x --without-wayland \
       --without-alsa --without-capi --without-coreaudio --without-cups \
@@ -110,7 +135,8 @@ RUN ./configure --prefix=/opt/wine \
 #   keeps the symbol tables and the "Wine builtin DLL" mark at offset
 #   0x40 of each PE file, which Wine uses to tell its own DLLs from
 #   native ones (checked on the stripped tree; checked again below).
-RUN strip --strip-debug /opt/wine/bin/wine /opt/wine/bin/wineserver \
+RUN --network=none require-offline \
+ && strip --strip-debug /opt/wine/bin/wine /opt/wine/bin/wineserver \
       /opt/wine/lib/wine/x86_64-unix/* \
  && x86_64-w64-mingw32-strip --strip-debug /opt/wine/lib/wine/x86_64-windows/* \
  && head -c 80 /opt/wine/lib/wine/x86_64-windows/ntdll.dll | tail -c 16 | grep -F 'Wine builtin DLL' \
@@ -137,7 +163,8 @@ RUN strip --strip-debug /opt/wine/bin/wine /opt/wine/bin/wineserver \
 FROM build AS trace
 ENV WINEPREFIX=/tmp/prefix WINEDEBUG=-all PATH=/opt/wine/bin:$PATH
 WORKDIR /trace
-RUN strace -f -s 256 -o prefix-trace.txt wineboot --init > prefix-stdout.txt 2>&1; \
+RUN --network=none require-offline || exit 1; \
+    strace -f -s 256 -o prefix-trace.txt wineboot --init > prefix-stdout.txt 2>&1; \
     echo "exit $?" >> prefix-stdout.txt; \
     wineserver -w; \
     cd /tmp && tar -cf - prefix | xz -9 > /trace/wine-prefix-11.0-musl-x86_64.tar.xz; cd /trace; \

@@ -91,6 +91,9 @@ pub enum Profile {
     Default,
     /// Every call Keel implements.
     Full,
+    /// What Wine's console programs were observed to ask for on Keel
+    /// (P4-S3, ADR 0063).
+    WineConsole,
 }
 
 impl Profile {
@@ -99,6 +102,7 @@ impl Profile {
         match self {
             Profile::Default => 0,
             Profile::Full => 1,
+            Profile::WineConsole => 2,
         }
     }
 }
@@ -449,7 +453,8 @@ impl<'a> Parser<'a> {
                 self.m.profile = match raw {
                     b"default" => Profile::Default,
                     b"full" => Profile::Full,
-                    _ => return Err(self.err("unknown profile (default, full)")),
+                    b"wine-console" => Profile::WineConsole,
+                    _ => return Err(self.err("unknown profile (default, full, wine-console)")),
                 };
             }
             (Table::Root, b"base", Value::Str(raw)) => {
@@ -689,6 +694,10 @@ processes = 8
         let full =
             parse(b"name = \"x\"\nexec = \"/x\"\nprofile = \"full\"\n[root]\nbase = \"/r\"\n");
         assert_eq!(full.map(|m| m.profile), Ok(Profile::Full));
+        let wine = parse(
+            b"name = \"x\"\nexec = \"/x\"\nprofile = \"wine-console\"\n[root]\nbase = \"/r\"\n",
+        );
+        assert_eq!(wine.map(|m| m.profile.id()), Ok(2));
         assert_eq!(m.args().count() + m.env().count() + m.devices().count(), 0);
     }
 
@@ -715,7 +724,7 @@ processes = 8
         fails(
             &with("name = \"x\"\nprofile = \"wine-gui\""),
             2,
-            "unknown profile (default, full)",
+            "unknown profile (default, full, wine-console)",
         );
         fails(
             &with("name = \"x\"\ndevices = [\"mem\"]"),

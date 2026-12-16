@@ -89,6 +89,26 @@ fn target_flags(root: &Path) -> Vec<String> {
     flags
 }
 
+/// Where builds go: `target/` in the workspace, unless
+/// [`set_build_dir`] chose another (`cargo xtask repro`, P4-S6).
+static BUILD_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Sends every later build (kernel, system programs, test programs) to
+/// `dir`, each in its usual place below it.
+pub fn set_build_dir(dir: &Path) {
+    *BUILD_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_path_buf());
+}
+
+/// The directory builds go to: `target/`, or the one [`set_build_dir`]
+/// set.
+pub fn build_dir(root: &Path) -> PathBuf {
+    BUILD_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| root.join("target"))
+}
+
 /// Compiles the kernel with `features` and returns the path of the ELF
 /// file.
 pub fn build_kernel(root: &Path, features: &[&str]) -> Result<PathBuf> {
@@ -99,13 +119,14 @@ pub fn build_kernel(root: &Path, features: &[&str]) -> Result<PathBuf> {
         .current_dir(root)
         .args(["build", "--release", "--locked", "--package", "keel-kernel"])
         .args(["--target", KERNEL_TARGET])
+        .arg("--target-dir")
+        .arg(build_dir(root))
         .env("CARGO_ENCODED_RUSTFLAGS", target_flags(root).join("\x1f"));
     if !features.is_empty() {
         command.args(["--features", &features.join(",")]);
     }
     util::run(&mut command)?;
-    Ok(root
-        .join("target")
+    Ok(build_dir(root)
         .join(KERNEL_TARGET)
         .join("release")
         .join("keel-kernel"))
@@ -949,6 +970,19 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Option<Vec<u8
         load_fixture(root, &WINE_SEH)?,
         0o644,
     );
+    // Phase 4 acceptance: a child Windows process read through a pipe
+    // (fixtures/pipes).
+    archive.add_file_mode(
+        "apps/wine/test/pipes.exe",
+        load_fixture(root, &WINE_PIPES)?,
+        0o644,
+    );
+    // P4-S4 and P4-S5: the hostile Windows program (fixtures/hostile).
+    archive.add_file_mode(
+        "apps/wine/test/hostile.exe",
+        load_fixture(root, &WINE_HOSTILE)?,
+        0o644,
+    );
     // P4-T7: a C program built with MinGW-w64 (fixtures/hello-crt), which
     // Wine reads as a file, so it needs no execute bit.
     archive.add_file_mode(
@@ -962,6 +996,20 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Option<Vec<u8
             "wine-env",
             "/test/launchprobe",
             &["child", "wineenv"],
+            &[],
+            "/apps/wine",
+            "/apps/wine-prefix",
+            "ephemeral",
+        )
+        .into_bytes(),
+    );
+    // P4-S1: Wine's base image is sealed in its compartment (ADR 0061).
+    archive.add_file(
+        WINE_SEALED_MANIFEST,
+        crate::wine::manifest(
+            "wine-sealed",
+            "/test/launchprobe",
+            &["child", "winesealed"],
             &[],
             "/apps/wine",
             "/apps/wine-prefix",
@@ -1045,6 +1093,41 @@ fn add_wine(root: &Path, archive: &mut cpio::Archive, launchprobe: Option<Vec<u8
         )
         .into_bytes(),
     );
+    // Phase 4 acceptance: pipes.exe starts itself as a child and reads its
+    // output through a pipe.
+    archive.add_file(
+        WINE_PIPES_MANIFEST,
+        crate::wine::manifest(
+            "wine-pipes",
+            "/opt/wine/bin/wine",
+            &["/test/pipes.exe"],
+            &["null"],
+            "/apps/wine",
+            "/apps/wine-prefix",
+            "ephemeral",
+        )
+        .into_bytes(),
+    );
+    // P4-S4: the hostile program's escape attempts, and the neighbour they
+    // aim at; P4-S5: the two twins run at once. Each in a Wine
+    // compartment of its own, as any Windows program is run.
+    for (manifest, name, args) in WINE_HOSTILE_MANIFESTS {
+        let mut argv = vec!["/test/hostile.exe"];
+        argv.extend_from_slice(args);
+        archive.add_file(
+            manifest,
+            crate::wine::manifest(
+                name,
+                "/opt/wine/bin/wine",
+                &argv,
+                &["null"],
+                "/apps/wine",
+                "/apps/wine-prefix",
+                "ephemeral",
+            )
+            .into_bytes(),
+        );
+    }
     Ok(())
 }
 
@@ -1072,6 +1155,10 @@ pub fn busybox() -> Result<Vec<u8>> {
 /// The manifest that runs `wine cmd /c echo hello` (P4-T6), in the image.
 pub const WINE_HELLO_MANIFEST: &str = "apps/wine-hello.toml";
 
+/// The manifest that runs launchprobe's `winesealed` check in Wine's
+/// compartment (P4-S1), in the image.
+pub const WINE_SEALED_MANIFEST: &str = "apps/wine-sealed.toml";
+
 /// The manifest that runs `wine /test/seh.exe` (P4-T9), in the image.
 pub const WINE_SEH_MANIFEST: &str = "apps/wine-seh.toml";
 
@@ -1084,6 +1171,40 @@ const WINE_SEH: TestFixture = TestFixture {
     stdout: None,
     host_via: None,
 };
+
+/// The manifest that runs `wine /test/pipes.exe` (Phase 4 acceptance), in
+/// the image.
+pub const WINE_PIPES_MANIFEST: &str = "apps/wine-pipes.toml";
+
+/// `pipes.exe` (Phase 4 acceptance): built by fixtures/pipes's Dockerfile
+/// with the MinGW-w64 packages the Wine build pins.
+const WINE_PIPES: TestFixture = TestFixture {
+    path: "apps/wine/test/pipes.exe",
+    file: "fixtures/pipes/pipes.exe",
+    hash_file: "fixtures/pipes/pipes.sha256",
+    stdout: None,
+    host_via: None,
+};
+
+/// `hostile.exe` (P4-S4, P4-S5): built by fixtures/hostile's Dockerfile
+/// with the MinGW-w64 packages the Wine build pins.
+const WINE_HOSTILE: TestFixture = TestFixture {
+    path: "apps/wine/test/hostile.exe",
+    file: "fixtures/hostile/hostile.exe",
+    hash_file: "fixtures/hostile/hostile.sha256",
+    stdout: None,
+    host_via: None,
+};
+
+/// The hostile program's manifests (P4-S4, P4-S5): the path in the image,
+/// the manifest's name (its ephemeral root is `/run/keel/<name>-<pid>`,
+/// which the kernel's tests find by name) and `hostile.exe`'s arguments.
+pub const WINE_HOSTILE_MANIFESTS: [(&str, &str, &[&str]); 4] = [
+    ("apps/wine-neighbour.toml", "wine-neighbour", &["neighbour"]),
+    ("apps/wine-hostile.toml", "wine-hostile", &["escape"]),
+    ("apps/wine-twin-a.toml", "wine-twin-a", &["twin", "a"]),
+    ("apps/wine-twin-b.toml", "wine-twin-b", &["twin", "b"]),
+];
 
 /// The manifest that runs `wine /test/hello.exe` (P4-T8), in the image.
 pub const WINE_CONSOLE_MANIFEST: &str = "apps/wine-console.toml";
@@ -1138,7 +1259,7 @@ pub fn load_fixture(root: &Path, fixture: &TestFixture) -> Result<Vec<u8>> {
 /// They use their own target directory: their flags differ from the
 /// kernel's, and sharing one would rebuild both every time.
 pub fn build_user_tests(root: &Path) -> Result<Vec<PathBuf>> {
-    let target_dir = root.join("target").join("user");
+    let target_dir = build_dir(root).join("user");
     let mut flags = target_flags(root);
     // Fixed-address executables (ET_EXEC): no load bias until ASLR
     // (P1-S5). Debug info is stripped; symbols stay for backtraces.
@@ -1183,7 +1304,7 @@ pub const SYSTEM_PROGRAMS: &[(&str, &str)] = &[
 /// the same target directory and flags) and returns the path of each, in
 /// `SYSTEM_PROGRAMS` order.
 pub fn build_system_programs(root: &Path) -> Result<Vec<PathBuf>> {
-    let target_dir = root.join("target").join("user");
+    let target_dir = build_dir(root).join("user");
     let mut flags = target_flags(root);
     flags.push("-Crelocation-model=static".to_string());
     flags.push("-Cstrip=debuginfo".to_string());
@@ -1241,7 +1362,7 @@ pub const STD_PROGRAMS: &[StdProgram] = &[StdProgram {
 /// (rustc `-Clink-self-contained`, on by default for this target), so no
 /// C toolchain is needed and the build works on Windows too.
 pub fn build_std_tests(root: &Path) -> Result<Vec<PathBuf>> {
-    let target_dir = root.join("target").join("std");
+    let target_dir = build_dir(root).join("std");
     let mut flags = target_flags(root);
     flags.push("-Clinker=rust-lld".to_string());
     flags.push("-Clinker-flavor=ld.lld".to_string());

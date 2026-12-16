@@ -124,7 +124,6 @@ impl PathBuf {
 }
 
 const EEXIST: i64 = -17;
-const EISDIR: i64 = -21;
 /// O_NOFOLLOW (Linux x86-64): a last component that is a symbolic link
 /// is ELOOP, never followed.
 const O_NOFOLLOW: u64 = 0o400000;
@@ -144,85 +143,28 @@ fn ensure_dir(path: &CStr) -> Result<(), i64> {
     }
 }
 
-/// Removes the tree at `path`, everything beneath it first (an ephemeral
-/// root, after its compartment has ended).
+/// Removes the tree at `path` (an ephemeral root, after its compartment
+/// has ended, or one left over): the kernel empties it, sealed base
+/// included (`discard`, ADR 0061), and then the directory goes.
 ///
-/// Every directory is opened relative to its parent's descriptor, with
-/// O_NOFOLLOW, never by a path from the system's root: keel-launch runs in
-/// the system compartment, where a symbolic link to an absolute path
-/// resolves against the system's root, and a directory of the tree
-/// swapped for such a link between the listing and the open would
-/// otherwise make this delete under it (review 3, finding 7). The swapped
-/// link is refused (ELOOP), and the removal stops.
+/// No name inside the tree is resolved from the system's root: the kernel
+/// empties it through the one descriptor, and that is opened with
+/// O_NOFOLLOW, so a root swapped for a symbolic link is refused (ELOOP)
+/// rather than followed (review 3, finding 7). `launch` removes the tree
+/// only once the compartment has no processes left.
 fn remove_tree(path: &mut PathBuf) -> Result<(), i64> {
     let dir = sys::open(path.c(), sys::O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
     if dir < 0 {
         return Err(dir);
     }
-    let dir = dir as i32;
-    let emptied = empty_dir(dir, 0);
-    sys::close(dir);
-    emptied?;
+    let emptied = sys::native_discard(FACTORY, dir as i32);
+    sys::close(dir as i32);
+    if emptied < 0 {
+        return Err(emptied);
+    }
     match sys::unlinkat(-100, path.c(), AT_REMOVEDIR) {
         0 => Ok(()),
         e => Err(e),
-    }
-}
-
-/// Removes everything in the directory open at `dir`, subdirectories
-/// opened through it ([`remove_tree`]). `depth` bounds the recursion.
-fn empty_dir(dir: i32, depth: u32) -> Result<(), i64> {
-    // Deeper than PATH_MAX allows a name to be: not a tree it made.
-    if depth > 2048 {
-        return Err(-36);
-    }
-    loop {
-        let mut buf = [0u8; 2048];
-        let n = sys::getdents64(dir, &mut buf);
-        if n < 0 {
-            return Err(n);
-        }
-        let mut removed = false;
-        let mut at = 0;
-        while at < n as usize {
-            let reclen = u16::from_le_bytes([buf[at + 16], buf[at + 17]]) as usize;
-            let raw = &buf[at + 19..at + reclen];
-            let name = &raw[..raw.iter().position(|&b| b == 0).unwrap_or(raw.len())];
-            at += reclen;
-            if name == b"." || name == b".." {
-                continue;
-            }
-            let mut child = [0u8; 256];
-            child[..name.len()].copy_from_slice(name);
-            let child = CStr::from_bytes_until_nul(&child[..=name.len()]).unwrap_or(c"");
-            match sys::unlinkat(dir, child, 0) {
-                0 => {}
-                EISDIR => {
-                    let inner =
-                        sys::openat(dir, child, sys::O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
-                    if inner < 0 {
-                        return Err(inner);
-                    }
-                    let inner = inner as i32;
-                    let emptied = empty_dir(inner, depth + 1);
-                    sys::close(inner);
-                    emptied?;
-                    let gone = sys::unlinkat(dir, child, AT_REMOVEDIR);
-                    if gone != 0 {
-                        return Err(gone);
-                    }
-                }
-                e => return Err(e),
-            }
-            removed = true;
-        }
-        if !removed {
-            return Ok(());
-        }
-        // Listed again from the start: the names just removed are gone.
-        if sys::lseek(dir, 0, 0) < 0 {
-            return Err(-5);
-        }
     }
 }
 
@@ -269,7 +211,11 @@ fn layered_root(m: &Manifest, err: i32) -> Result<PathBuf, i32> {
         if into < 0 {
             return Err(refused(err, b"opening the private root", into));
         }
-        for image in [m.root(), m.prefix()] {
+        // The base is sealed, so the compartment can neither change nor
+        // remove what it lays (spec section 3: "A compartment cannot
+        // modify Wine itself", ADR 0061); the prefix template is not, so
+        // its files are copied up when written.
+        for (image, flags) in [(m.root(), sys::LAYER_SEAL), (m.prefix(), 0)] {
             if image.is_empty() {
                 continue;
             }
@@ -281,7 +227,7 @@ fn layered_root(m: &Manifest, err: i32) -> Result<PathBuf, i32> {
                 sys::close(into as i32);
                 return Err(refused(err, b"opening an image", from));
             }
-            let r = sys::native_layer(FACTORY, into as i32, from as i32);
+            let r = sys::native_layer(FACTORY, into as i32, from as i32, flags);
             sys::close(from as i32);
             if r < 0 {
                 sys::close(into as i32);

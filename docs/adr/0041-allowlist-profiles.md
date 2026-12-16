@@ -37,12 +37,13 @@ A profile (`keel_core::profile`, host-tested, no `unsafe`) holds:
   - a socket;
   - anything else.
 
-Two profiles exist:
+Two profiles exist (P4-S3 adds a third, `wine-console`):
 
 | Profile | Number | Holds | Used by |
 | --- | --- | --- | --- |
 | `default` | 0 | The calls of the Wine trace (`docs/syscall-inventory.md`); of the multiplexers, only the operations the trace shows | A manifest that names no profile |
 | `full` | 1 | Every call except the never-implemented ones; any operation the call implements | The system compartment, compartments the kernel makes for its tests, and a manifest that asks for it |
+| `wine-console` | 2 | Added by P4-S3 (ADR 0063): what Wine's console programs were observed to ask for on Keel | Every Wine manifest |
 
 **`default`** is the trace's 87 calls with two changes:
 - **Removed:** `userfaultfd`, which is never implemented. Wine probes it,
@@ -85,8 +86,9 @@ the host's headers by compiling them:
 - `include/uapi/asm-generic/ioctls.h`;
 - `include/uapi/linux/prctl.h`.
 
-P4-S3 later reduces `default` to the operations Wine is observed to use
-across more programs, each with its threat note.
+P4-S3 later reduces Wine's allowlist to the operations Wine is observed
+to use across more programs, each with its threat note (done as the
+separate `wine-console` profile: see the amendment below).
 
 ### Where a profile lives
 
@@ -239,3 +241,13 @@ IA32_SYSENTER_CS. The kernel now clears that MSR at boot, so
   before.
 - A denied call costs one profile check per call: a bit test, and for
   the multiplexers a short list.
+
+## Amended: the `wine-console` profile (P4-S3, ADR 0063)
+
+A third profile, `wine-console` (number 2), is what Wine's console
+programs were observed to ask for on Keel, rather than in the Linux
+trace: 84 calls plus the mechanism calls, the same operations of
+`clone`, `fcntl` and `prctl`, and five ioctl pairs, each with its
+threat note in `docs/wine-console.md`. Every Wine manifest names it.
+`default` is unchanged and stays the profile of a manifest that names
+none. See ADR 0063.
